@@ -1178,6 +1178,8 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct HeldKey { uint32_t code; int source; };
+std::vector<HeldKey> g_held_keys;  // active HID consumer keys by panel connection (under g_hid_lock)
 
 // The service of a node (made on first use), or of a usage page. Lock held.
 HidService* hid_service(int node) {
@@ -1408,17 +1410,28 @@ void key_from_host(HidService& d, uint32_t usage_page, uint32_t usage, bool down
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
-  if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
-    HidService* d = hid_service_for_page(kUsagePageDigitizer);
-    if (!d) return;
-    if (in.kind == hostlink::Input::kDisconnected) {
+  if (in.kind == hostlink::Input::kDisconnected) {
+    if (HidService* d = hid_service_for_page(kUsagePageDigitizer)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
         if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
       }
-      return;
     }
-    if (in.a >= 5) return;
+    HidService* kd = hid_service_for_page(kUsagePageConsumer);
+    for (size_t i = 0; i < g_held_keys.size(); ) {
+      if (g_held_keys[i].source == in.source) {
+        uint32_t code = g_held_keys[i].code;
+        g_held_keys.erase(g_held_keys.begin() + static_cast<ptrdiff_t>(i));
+        if (kd) key_from_host(*kd, code >> 16, code & 0xffff, false);
+      } else {
+        ++i;
+      }
+    }
+    return;
+  }
+  if (in.kind == hostlink::Input::kTouch) {
+    HidService* d = hid_service_for_page(kUsagePageDigitizer);
+    if (!d || in.a >= 5) return;
     auto& f = g_fingers[in.a];
     if (in.b == 0) {
       // A new panel may already be taking input while the old connection is closing.
@@ -1427,7 +1440,30 @@ void input_from_host(const hostlink::Input& in) {
     } else if (f.source != in.source) return;
     touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for_page(kUsagePageConsumer)) key_from_host(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    HidService* d = hid_service_for_page(kUsagePageConsumer);
+    if (!d) return;
+    const uint32_t code = in.a;
+    const bool down = in.b != 0;
+    size_t idx = g_held_keys.size();
+    for (size_t i = 0; i < g_held_keys.size(); ++i) {
+      if (g_held_keys[i].code == code) {
+        idx = i;
+        break;
+      }
+    }
+    if (down) {
+      if (idx < g_held_keys.size()) {
+        if (g_held_keys[idx].source == in.source) return;
+        key_from_host(*d, code >> 16, code & 0xffff, false);
+        g_held_keys[idx].source = in.source;
+      } else {
+        g_held_keys.push_back({code, in.source});
+      }
+      key_from_host(*d, code >> 16, code & 0xffff, true);
+    } else if (idx < g_held_keys.size() && g_held_keys[idx].source == in.source) {
+      g_held_keys.erase(g_held_keys.begin() + static_cast<ptrdiff_t>(idx));
+      key_from_host(*d, code >> 16, code & 0xffff, false);
+    }
   }
 }
 

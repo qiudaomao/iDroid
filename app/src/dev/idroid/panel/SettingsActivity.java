@@ -35,15 +35,31 @@ public final class SettingsActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
+    private static final String UI_PREFS = "ui", KEY_BEZEL = "bezel";
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
+
+    /**
+     * Whether to frame the panel with a bezel and Home / App Switcher buttons. Defaults on for
+     * tablets and wider screens that already show side margins around the 1170x2532 panel, and
+     * off on tall phones (where edge-to-edge is the default, with opt-in here).
+     */
+    static boolean bezelEnabled(android.content.Context c) {
+        android.content.SharedPreferences p = c.getSharedPreferences(UI_PREFS, MODE_PRIVATE);
+        if (p.contains(KEY_BEZEL)) return p.getBoolean(KEY_BEZEL, false);
+        android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+        int shortSide = Math.min(dm.widthPixels, dm.heightPixels);
+        int longSide = Math.max(dm.widthPixels, dm.heightPixels);
+        return c.getResources().getConfiguration().smallestScreenWidthDp >= 600
+                || (longSide > 0 && (float) shortSide / longSide > 0.58f);
+    }
 
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, logsDetail, bezelDetail;
     private boolean checking, collecting;
 
     @Override
@@ -123,7 +139,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = bezelDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -137,6 +153,8 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
+        bezelDetail = row(g, getString(R.string.settings_bezel), bezelDetailText(), v -> toggleBezel());
+        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(null);
@@ -226,6 +244,16 @@ public final class SettingsActivity extends Activity {
     }
 
     // ---- what the rows do ----
+
+    private String bezelDetailText() {
+        return getString(bezelEnabled(this) ? R.string.settings_bezel_on : R.string.settings_bezel_off);
+    }
+
+    private void toggleBezel() {
+        boolean next = !bezelEnabled(this);
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putBoolean(KEY_BEZEL, next).apply();
+        if (bezelDetail != null) bezelDetail.setText(bezelDetailText());
+    }
 
     private void checkUpdate() {
         if (checking) return;

@@ -123,7 +123,12 @@
 
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
+    <string name="nav_home">主屏幕</string>
+    <string name="nav_switcher">多任务切换</string>
     <string name="settings_title">设置</string>
+    <string name="settings_bezel">边框与导航按钮</string>
+    <string name="settings_bezel_on">开启 — 显示边框及主屏幕、多任务按钮</string>
+    <string name="settings_bezel_off">关闭 — 全屏贴边显示</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_feedback">反馈问题</string>

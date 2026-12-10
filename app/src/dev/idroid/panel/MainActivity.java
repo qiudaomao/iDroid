@@ -3,13 +3,17 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.res.Configuration;
+import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.DisplayCutout;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -26,6 +30,7 @@ public final class MainActivity extends Activity {
     private PanelLink link;
     private AudioLink sound;
     private PanelView panel;
+    private BezelOverlay bezel;
     private HomeReady homeReady;
     private final Runnable reapplyImmersive = () -> {
         if (!hasWindowFocus() || isFinishing() || isInMultiWindowMode()) return;
@@ -52,9 +57,23 @@ public final class MainActivity extends Activity {
         link = new PanelLink(panel);
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
-        setContentView(panel);
+        bezel = new BezelOverlay(this, panel::pressHome, panel::pressAppSwitcher);
+        panel.setLayoutListener((s, f) -> bezel.setBounds(s, f));
+
+        FrameLayout root = new FrameLayout(this);
+        root.addView(panel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.addView(bezel, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            applyInsets(insets);
+            return insets;
+        });
+        applyBezelPreference();
+        setContentView(root);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
+        root.requestApplyInsets();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
@@ -208,6 +227,13 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (panel != null && bezel != null) applyBezelPreference();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (hasWindowFocus() && !isInMultiWindowMode()) applyImmersiveMode();
     }
 
     @Override
@@ -225,6 +251,31 @@ public final class MainActivity extends Activity {
         } else {
             View decor = getWindow().peekDecorView();
             if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        }
+    }
+
+    private void applyBezelPreference() {
+        boolean enabled = SettingsActivity.bezelEnabled(this);
+        panel.setBezelEnabled(enabled);
+        bezel.setVisibility(enabled ? View.VISIBLE : View.GONE);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyInsets(WindowInsets insets) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
+            Insets gestures = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures());
+            panel.setSystemInsets(cutout.top, cutout.left, cutout.right,
+                    gestures.left, gestures.right, gestures.bottom);
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            DisplayCutout dc = insets.getDisplayCutout();
+            int cTop = dc != null ? dc.getSafeInsetTop() : 0;
+            int cLeft = dc != null ? dc.getSafeInsetLeft() : 0;
+            int cRight = dc != null ? dc.getSafeInsetRight() : 0;
+            int gLeft = Build.VERSION.SDK_INT >= 29 ? insets.getSystemGestureInsets().left : 0;
+            int gRight = Build.VERSION.SDK_INT >= 29 ? insets.getSystemGestureInsets().right : 0;
+            int gBottom = Build.VERSION.SDK_INT >= 29 ? insets.getSystemGestureInsets().bottom : 0;
+            panel.setSystemInsets(cTop, cLeft, cRight, gLeft, gRight, gBottom);
         }
     }
 
@@ -248,6 +299,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        panel.cancelPendingKeys();
         sound.stop();
         link.stop();
         homeReady.stop();

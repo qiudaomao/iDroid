@@ -14,9 +14,14 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- appCategory="game" tells Android 12+ and OEM gesture managers (ColorOS, One UI, HyperOS)
+         to enable immersive double-swipe mistouch protection alongside
+         BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE, so a single bottom/top swipe reaches iOS
+         instead of exiting straight to the Android launcher. -->
     <application
         android:label="iDroid"
         android:icon="@mipmap/ic_launcher"
+        android:appCategory="game"
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:enableOnBackInvokedCallback="true"

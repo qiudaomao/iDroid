@@ -125,7 +125,12 @@
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
+    <string name="nav_home">Home Screen</string>
+    <string name="nav_switcher">App Switcher</string>
     <string name="settings_title">Settings</string>
+    <string name="settings_bezel">Frame &amp; navigation buttons</string>
+    <string name="settings_bezel_on">On — bezel with Home and App Switcher buttons</string>
+    <string name="settings_bezel_off">Off — edge-to-edge panel</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
     <string name="settings_feedback">Report a problem</string>
