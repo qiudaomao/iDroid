@@ -75,6 +75,11 @@ int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
+// Live guest threads of this process, by their Mach thread ports (for task_threads).
+uint32_t thread_list_ports(uint32_t* out, uint32_t cap);
+// thread_info flavors (THREAD_BASIC_INFO, THREAD_IDENTIFIER_INFO, THREAD_EXTENDED_INFO)
+// for a thread of this process named by its port; `*count` becomes the 32-bit words written.
+int thread_info_port(uint32_t port, int32_t flavor, int32_t* out, uint32_t* count);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 

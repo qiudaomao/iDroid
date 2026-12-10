@@ -85,6 +85,9 @@ bool sandboxed(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);
+// dyld_all_image_infos address & size registered via proc_info(SET_DYLD_IMAGES), for TASK_DYLD_INFO.
+void set_dyld_info(int32_t pid, uint64_t addr, uint64_t size);
+bool dyld_info_of_task(int task, uint64_t* addr, uint64_t* size);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).

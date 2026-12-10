@@ -161,8 +161,10 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL
-    case 0xf: // SET_DYLD_IMAGES
     case 0xe: // UDATA_INFO
+      return Sys::ok();
+    case 0xf: // SET_DYLD_IMAGES: buffer = all_image_info_addr, buffersize = all_image_info_size
+      proc::set_dyld_info(pid, buf, cap);
       return Sys::ok();
     default:
       ILOG(kMissing, "proc_info call %d flavor %d", call, flavor);

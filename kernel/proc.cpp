@@ -78,6 +78,8 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   char container[512];            // sandbox data container path, if containerized
+  uint64_t dyld_info_addr;        // dyld_all_image_infos address (proc_info SET_DYLD_IMAGES)
+  uint64_t dyld_info_size;        // dyld_all_image_infos size
 };
 
 struct Table {
@@ -274,6 +276,11 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
+  {
+    shm::Hold h(g->lock);
+    self().dyld_info_addr = 0;
+    self().dyld_info_size = 0;
+  }
   iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -926,6 +933,26 @@ int task_suspend_resume(int task, bool suspend) {
   }
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
+}
+
+void set_dyld_info(int32_t pid, uint64_t addr, uint64_t size) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  if (!p) return;
+  p->dyld_info_addr = addr;
+  p->dyld_info_size = size;
+}
+
+bool dyld_info_of_task(int task, uint64_t* addr, uint64_t* size) {
+  shm::Hold h(g->lock);
+  for (auto& p : g->procs) {
+    if (p.used && !p.exited && p.task == task) {
+      if (addr) *addr = p.dyld_info_addr;
+      if (size) *size = p.dyld_info_size;
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace idroid::proc

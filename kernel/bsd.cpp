@@ -1358,20 +1358,34 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_madvise: {
       // MADV_ZERO (11): exactly [addr, addr+len) reads as zeroes afterwards (xzm relies
       // on it). Whole host pages inside the range are dropped (anonymous private memory
-      // comes back zero); the rest is cleared by hand.
+      // comes back zero); the rest is cleared by hand without faulting on PROT_NONE pages.
       if (a[2] == 11 && a[1]) {
         uint64_t lo = a[0], hi = a[0] + a[1];
         if (!vm::range_in_guest(lo, a[1])) return Sys::fail(d::EINVAL_);
         memobj::prepare_write(lo, a[1]);
+        auto zero_safe = [](uint64_t dst, uint64_t n) {
+          static const uint8_t kZeros[4096] = {};
+          while (n) {
+            uint64_t chunk = n < sizeof kZeros ? n : sizeof kZeros;
+            iovec lv{const_cast<uint8_t*>(kZeros), static_cast<size_t>(chunk)};
+            iovec rv{reinterpret_cast<void*>(dst), static_cast<size_t>(chunk)};
+            if (process_vm_writev(getpid(), &lv, 1, &rv, 1, 0) <= 0) break;
+            dst += chunk;
+            n -= chunk;
+          }
+        };
         uint64_t plo = (lo + 4095) & ~4095ull, phi = hi & ~4095ull;
         if (plo < phi) {
-          if (madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED) != 0 ||
-              *reinterpret_cast<volatile uint8_t*>(plo) != 0)
-            memset(reinterpret_cast<void*>(plo), 0, phi - plo);
-          memset(reinterpret_cast<void*>(lo), 0, plo - lo);
-          memset(reinterpret_cast<void*>(phi), 0, hi - phi);
+          int mr = madvise(reinterpret_cast<void*>(plo), phi - plo, MADV_DONTNEED);
+          uint8_t probe = 0;
+          iovec lv{&probe, 1}, rv{reinterpret_cast<void*>(plo), 1};
+          bool readable = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0) == 1;
+          if ((mr != 0 && readable) || (readable && probe != 0))
+            zero_safe(plo, phi - plo);
+          if (plo > lo) zero_safe(lo, plo - lo);
+          if (hi > phi) zero_safe(phi, hi - phi);
         } else {
-          memset(reinterpret_cast<void*>(lo), 0, a[1]);
+          zero_safe(lo, a[1]);
         }
       }
       // MADV_FREE (5), MADV_FREE_REUSABLE (7): the contents are not needed any more (how

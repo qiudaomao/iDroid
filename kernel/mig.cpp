@@ -225,8 +225,18 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, 32);
       return 8;
     }
-    case 17:  // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
-      return cap < 5 ? cap : 5;
+    case 17: {  // TASK_DYLD_INFO: all_image_info_addr, all_image_info_size, all_image_info_format
+      uint64_t addr = 0, size = 0;
+      if (!proc::dyld_info_of_task(task, &addr, &size)) return 0;
+      uint32_t n = cap < 5 ? cap : 5;
+      uint8_t v[20] = {};
+      int32_t fmt = 1;  // TASK_DYLD_ALL_IMAGE_INFO_64
+      memcpy(v, &addr, 8);
+      memcpy(v + 8, &size, 8);
+      memcpy(v + 16, &fmt, 4);
+      memcpy(out, v, n * 4);
+      return n;
+    }
     case 20: {  // MACH_TASK_BASIC_INFO
       uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
       memcpy(out, v, 40);
@@ -339,6 +349,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       memcpy(payload, &got, 4);
       memcpy(payload + 4, buf, got * 4);
       n = r.simple(KERN_SUCCESS, payload, 4 + got * 4);
+      return 0;
+    }
+    case gen::MIG_task_threads_from_user: {
+      // () -> act_list (OOL ports, COPY_SEND), act_listCnt
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        ILOG(kMissing, "task_threads on task %llu", (unsigned long long)rq.kobj_data);
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      static thread_local uint32_t names[1024];
+      uint32_t raw[1024];
+      uint32_t got = thread_list_ports(raw, 1024);
+      uint32_t count = 0;
+      for (uint32_t i = 0; i < got; ++i)
+        if (ipc::kobject_of(raw[i]) == Kobj::kThread) names[count++] = raw[i];
+      n = r.ool_ports(names, count, MACH_MSG_TYPE_COPY_SEND, &count, 4);
       return 0;
     }
     case gen::MIG_mach_voucher_attr_command: {
@@ -732,6 +758,23 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int kr = thread_get_state_port(rq.remote, flavor, reply + 1, &count);
       reply[0] = count;
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, reply, 4 * (1 + count));
+      return 0;
+    }
+    case gen::MIG_thread_info: {
+      // (flavor, thread_info_outCnt) -> thread_info_outCnt, thread_info_out[...]
+      int32_t flavor = arg<int32_t>(rq, 0);
+      uint32_t cnt = arg<uint32_t>(rq, 4);
+      if (cnt > 32) cnt = 32;
+      int32_t info[32];
+      int kr = thread_info_port(rq.remote, flavor, info, &cnt);
+      if (kr) {
+        n = r.simple(kr);
+      } else {
+        uint8_t payload[4 + 32 * 4];
+        memcpy(payload, &cnt, 4);
+        memcpy(payload + 4, info, cnt * 4);
+        n = r.simple(KERN_SUCCESS, payload, 4 + cnt * 4);
+      }
       return 0;
     }
     case gen::MIG_thread_policy_get: {

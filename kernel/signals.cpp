@@ -245,6 +245,68 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   return 0;
 }
 
+uint32_t thread_list_ports(uint32_t* out, uint32_t cap) {
+  uint32_t n = 0;
+  for (auto& slot : g_live) {
+    if (n >= cap) break;
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    uint32_t p = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+    if (!p) continue;
+    bool dup = false;
+    for (uint32_t i = 0; i < n; ++i)
+      if (out[i] == p) { dup = true; break; }
+    if (!dup) out[n++] = p;
+  }
+  return n;
+}
+
+int thread_info_port(uint32_t port, int32_t flavor, int32_t* out, uint32_t* count) {
+  ThreadHost* th = live_find(port);
+  if (!th) return 4;  // KERN_INVALID_ARGUMENT
+  uint32_t cap = *count;
+  if (cap > 32) cap = 32;
+  memset(out, 0, cap * 4);
+  int32_t susp = load(&th->suspend_count);
+  int32_t run_state = susp > 0 ? 2 : 1;  // TH_STATE_STOPPED : TH_STATE_RUNNING
+  switch (flavor) {
+    case 3: {  // THREAD_BASIC_INFO (10 words)
+      int32_t v[10] = {};
+      v[5] = 1;  // POLICY_TIMESHARE
+      v[6] = run_state;
+      v[8] = susp;
+      uint32_t n = cap < 10 ? cap : 10;
+      memcpy(out, v, n * 4);
+      *count = n;
+      return 0;
+    }
+    case 4: {  // THREAD_IDENTIFIER_INFO (6 words)
+      uint64_t tid = th->guest_tid ? th->guest_tid : static_cast<uint64_t>(th->host_tid);
+      uint64_t v[3] = {tid, th->tsd, 0};
+      uint32_t n = cap < 6 ? cap : 6;
+      memcpy(out, v, n * 4);
+      *count = n;
+      return 0;
+    }
+    case 5: {  // THREAD_EXTENDED_INFO (28 words = 112 bytes)
+      int32_t v[28] = {};
+      v[5] = 1;   // pth_policy: POLICY_TIMESHARE
+      v[6] = run_state;
+      v[9] = 31;  // pth_curpri
+      v[10] = 31; // pth_priority
+      v[11] = 63; // pth_maxpriority
+      uint32_t n = cap < 28 ? cap : 28;
+      memcpy(out, v, n * 4);
+      *count = n;
+      return 0;
+    }
+    default:
+      ILOG(kMissing, "thread_info flavor %d: zeroes", flavor);
+      *count = cap;
+      return 0;
+  }
+}
+
 void thread_retire() {
   ThreadHost* th = current_thread();
   if (!th) return;
