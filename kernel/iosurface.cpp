@@ -41,7 +41,8 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 
 // State every client reads through the pointer at reply + 8 (offsets from
 // IOSurface.framework's accessors).
-constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStDisplayable = 0x2d;
+constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18, kStBulkSeed = 0x28, kStDisplayable = 0x2d;
+constexpr uint64_t kStBulkAttachments = 0x34;
 // ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
 constexpr uint64_t kStOnGpu = kStatePage - 8;
@@ -468,10 +469,53 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
       return 0;
     }
+    case 27: {  // set_bulk_attachments2 (160-byte struct: 136 bytes data, u64 size, u64 mask, u64 surface_id)
+      if (struct_in.size() < 160) return kIOReturnBadArgument;
+      uint64_t mask = 0, id64 = 0;
+      memcpy(&mask, struct_in.data() + 0x90, 8);
+      memcpy(&id64, struct_in.data() + 0x98, 8);
+      uint32_t id = static_cast<uint32_t>(id64);
+      Local l;
+      bool held = false;
+      Props unused_props;
+      void* unused_base = nullptr;
+      if (!local(id, &l)) {
+        if (!hold(id, &unused_props, &unused_base) || !local(id, &l)) {
+          if (unused_base) unhold(id);
+          return kIOReturnNotFound;
+        }
+        held = true;
+      }
+      uint8_t* dst = reinterpret_cast<uint8_t*>(l.addr + kStBulkAttachments);
+      const uint8_t* src = reinterpret_cast<const uint8_t*>(struct_in.data());
+      static constexpr struct { uint64_t bit; size_t off, len; } kFields[] = {
+          {1ull << 0, 0x00, 32},   // CleanAperture
+          {1ull << 1, 0x20, 16},   // PixelAspectRatio
+          {1ull << 2, 0x30, 8},    // GammaLevel
+          {1ull << 3, 0x38, 1},    // FieldCount
+          {1ull << 4, 0x39, 1},    // FieldDetail
+          {1ull << 5, 0x3a, 1},    // YCbCrMatrix
+          {1ull << 6, 0x3b, 1},    // ColorPrimaries
+          {1ull << 7, 0x3c, 1},    // TransferFunction
+          {1ull << 8, 0x3d, 1},    // ChromaLocationTopField
+          {1ull << 9, 0x3e, 1},    // ChromaLocationBottomField
+          {1ull << 10, 0x3f, 1},   // ChromaSubsampling
+          {1ull << 11, 0x40, 24},  // MasteringDisplayColorVolume
+          {1ull << 12, 0x58, 4},   // ContentLightLevelInfo
+          {1ull << 13, 0x5c, 8},   // EDRFactor
+          {1ull << 14, 0x64, 1},   // bit 14 (CAMetalLayer Display Drawable)
+          {1ull << 21, 0x82, 1},   // bit 21 (mediaplaybackd)
+      };
+      for (const auto& f : kFields)
+        if (mask & f.bit) memcpy(dst + f.off, src + f.off, f.len);
+      word(l, kStBulkSeed)->fetch_add(1, std::memory_order_release);
+      if (held) unhold(id);
+      return 0;
+    }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
     // state, ownership, timestamps, accelerator binding, notifications.
     case 5: case 9: case 11: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
-    case 27: case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+    case 31: case 33: case 43: case 44: case 50: case 52: case 54:
       return 0;
     default:
       return kIOReturnUnsupported;
@@ -517,8 +561,15 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       drop_global(id);
       return 0;
     }
-    case 8: case 9:  // remove bridged values / bulk attachments
+    case 8:  // remove bridged values
       return 0;
+    case 9: {  // remove bulk attachments
+      Local l;
+      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
+      memset(reinterpret_cast<void*>(l.addr + kStBulkAttachments), 0, 0x84);
+      word(l, kStBulkSeed)->fetch_add(1, std::memory_order_release);
+      return 0;
+    }
     default:
       ILOG(kMissing, "IOSurface trap %u", index);
       return static_cast<uint32_t>(kIOReturnUnsupported);

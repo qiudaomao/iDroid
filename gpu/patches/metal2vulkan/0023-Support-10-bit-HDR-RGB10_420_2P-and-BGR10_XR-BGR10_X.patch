@@ -1,0 +1,1107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Fri, 11 Dec 2026 23:49:30 +0800
+Subject: [PATCH] Support 10-bit HDR (RGB10_420_2P) and BGR10_XR/BGR10_XR_sRGB
+ UNORM + storage twin
+
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/encoder.rs    |  27 ++++
+ crates/metal2vulkan-runtime/src/kernel_map.rs |  10 +-
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  19 +++
+ crates/metal2vulkan-runtime/src/render.rs     |  25 +++
+ .../src/render_encoder.rs                     |  38 ++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  58 ++++++-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../lower/stage_io/extended_unorm_color.rs    |  53 +++++--
+ .../metal2vulkan/src/lower/texture/chroma.rs  |   4 +-
+ .../src/lower/texture/extended_unorm.rs       | 147 +++++++++++++-----
+ .../metal2vulkan/src/lower/texture/planes.rs  |  46 ++++--
+ crates/metal2vulkan/src/lower/texture/slot.rs |  12 +-
+ crates/metal2vulkan/src/metal/format/mod.rs   |  13 +-
+ .../metal2vulkan/src/metal/format/planes.rs   |  10 +-
+ crates/metal2vulkan/src/metal/format/tests.rs |   6 +-
+ .../src/pipeline/extended_blend.rs            |  10 +-
+ 16 files changed, 396 insertions(+), 84 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 2f2a42367be99952701aa3cde3ab5e299d8cefa4..6ffb9258111ed291e096841c6a52aec3ce5c576f 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1313,6 +1313,8 @@ impl ComputeCommandEncoder {
+             // Those bound to a `BGRA8Unorm` texture's `R8G8B8A8_UNORM` twin, which its variant
+             // swaps red and blue for (`LoweringInputs::bgra_storage`).
+             let mut bgra = 0u128;
++            let mut ext_bgr10 = 0u128;
++            let mut ext_bgr10_srgb = 0u128;
+             let mut first = None;
+             let element = |slot, gap: StorageGap| {
+                 Error::Unsupported(Gap::StorageElement {
+@@ -1357,6 +1359,29 @@ impl ComputeCommandEncoder {
+                         first = first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
+                         None
+                     }
++                    Some(Some(texture)) if stored && texture.extended_storage().is_some() => {
++                        if formatless && read && texture.unread().is_some() {
++                            Some(StorageGap {
++                                pixel_format: texture.descriptor().pixel_format,
++                                case: StorageElementCase::ReadWithoutFormat,
++                                backing: texture.backing(),
++                            })
++                        } else {
++                            match texture.extended_storage() {
++                                Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 {
++                                    srgb: true,
++                                }) => ext_bgr10_srgb |= 1 << slot,
++                                Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 {
++                                    srgb: false,
++                                }) => ext_bgr10 |= 1 << slot,
++                                _ => {}
++                            }
++                            first = first.or(texture
++                                .storage_gap(formatless && access.writes(), formatless && read)
++                                .map(|gap| (slot, gap)));
++                            None
++                        }
++                    }
+                     Some(Some(texture)) if stored => {
+                         texture.storage_gap(formatless && access.writes(), formatless && read)
+                     }
+@@ -1380,6 +1405,8 @@ impl ComputeCommandEncoder {
+                 handles,
+                 planes: [planes, 0],
+                 plane_handles,
++                ext_bgr10: [ext_bgr10, 0],
++                ext_bgr10_srgb: [ext_bgr10_srgb, 0],
+             };
+             self.facts.chroma = chroma;
+             // The variant of those slots and of the buffers bound at a multiple of 4 below their
+diff --git a/crates/metal2vulkan-runtime/src/kernel_map.rs b/crates/metal2vulkan-runtime/src/kernel_map.rs
+index 38db6ae7ab020f75c97818b5ebdec008eef0beb6..112927799298c1eddd2f83c66f11acf9cd5d8dbd 100644
+--- a/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ b/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -67,12 +67,20 @@ pub(crate) struct Chroma {
+     pub(crate) handles: bool,
+     pub(crate) planes: [u128; 2],
+     pub(crate) plane_handles: bool,
++    pub(crate) ext_bgr10: [u128; 2],
++    pub(crate) ext_bgr10_srgb: [u128; 2],
+ }
+ 
+ impl Chroma {
+     /// Whether a content is made for it: some slot, or a handle.
+     pub(crate) fn any(self) -> bool {
+-        self.four_two_two() || self.two_plane()
++        self.four_two_two() || self.two_plane() || self.ext_storage()
++    }
++
++    /// Whether a content is made for an extended-range UNORM storage twin (`BGR10_XR` /
++    /// `BGR10_XR_sRGB`, lowered under `LoweringInputs::extended_range`).
++    pub(crate) fn ext_storage(self) -> bool {
++        self.ext_bgr10 != [0; 2] || self.ext_bgr10_srgb != [0; 2]
+     }
+ 
+     /// Whether a content is made for a 4:2:2 texture: some slot, or a handle.
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 79ab7e560b69b5b8d8d4035795be51a29a9e794c..a21d70cfdc53bd0f6ffe38d80146f2334038d6c8 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1334,6 +1334,25 @@ impl Compiled {
+                 inputs.chroma_handles = chroma.handles;
+                 inputs.two_plane_slots = chroma_slots(Stage::Kernel, chroma.planes[0]);
+                 inputs.two_plane_handles = chroma.plane_handles;
++                for index in 0..TEXTURE_SLOTS {
++                    let form = if chroma.ext_bgr10[0] >> index & 1 == 1 {
++                        Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 { srgb: false })
++                    } else if chroma.ext_bgr10_srgb[0] >> index & 1 == 1 {
++                        Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 { srgb: true })
++                    } else {
++                        None
++                    };
++                    if let Some(form) = form {
++                        inputs.extended_range.insert(
++                            SlotRef {
++                                stage: Stage::Kernel,
++                                class: SlotClass::Texture,
++                                index,
++                            },
++                            form,
++                        );
++                    }
++                }
+                 let plain = translating(&core, || {
+                     translator.kernel_inputs_read(function, &inputs, &budget, entries)
+                 })
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 01f3c21e687ce1f3b60acb929f66b2eebffdf46a..8bc67cdd3c5513232214f781813a7b32b89ba9f2 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1994,6 +1994,29 @@ fn lowered_content(
+             })
+             .collect()
+     };
++    let ext_range = |stage, bgr10: u128, bgr10_srgb: u128| {
++        let mut out = std::collections::BTreeMap::new();
++        for index in 0..TEXTURE_SLOTS {
++            let form = if bgr10 >> index & 1 == 1 {
++                Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 { srgb: false })
++            } else if bgr10_srgb >> index & 1 == 1 {
++                Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 { srgb: true })
++            } else {
++                None
++            };
++            if let Some(form) = form {
++                out.insert(
++                    SlotRef {
++                        stage,
++                        class: SlotClass::Texture,
++                        index,
++                    },
++                    form,
++                );
++            }
++        }
++        out
++    };
+     if let Some(inputs) = keys.vertex_inputs.as_mut() {
+         inputs.word_bound_buffers = word_bound(Stage::Vertex, 0);
+         inputs.srgb_storage = encoded(Stage::Vertex, srgb[0]);
+@@ -2001,6 +2024,7 @@ fn lowered_content(
+         inputs.chroma_handles = chroma.handles;
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Vertex, chroma.planes[0]);
+         inputs.two_plane_handles = chroma.plane_handles;
++        inputs.extended_range = ext_range(Stage::Vertex, chroma.ext_bgr10[0], chroma.ext_bgr10_srgb[0]);
+     }
+     if let Some(inputs) = keys.fragment_inputs.as_mut() {
+         inputs.arrayed_fetches = (0..8).filter(|&color| arrays >> color & 1 == 1).collect();
+@@ -2010,6 +2034,7 @@ fn lowered_content(
+         inputs.chroma_handles = chroma.handles;
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Fragment, chroma.planes[1]);
+         inputs.two_plane_handles = chroma.plane_handles;
++        inputs.extended_range = ext_range(Stage::Fragment, chroma.ext_bgr10[1], chroma.ext_bgr10_srgb[1]);
+     }
+     let lowered = lower_stages(core, descriptor, &keys, budget, entries);
+     core.note_entries();
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index d2d1e5347403eb49737c2ea2d546f2ba111167a2..38f8ec9948e16be8e1641277567fd9ae534aa1d8 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1456,13 +1456,33 @@ impl RenderCommandEncoder {
+         }
+         let mut srgb = [0u128; 2];
+         for &(table, slot, access) in &draws.textures {
++            let read = draws.storage_reads.contains(&(table, slot));
++            let stored = access != Access::Read || read;
+             let encodes = lowered[table]
+                 && access.writes()
+-                && !draws.storage_reads.contains(&(table, slot))
++                && !read
+                 && (self.tables[table].texture(slot)).is_some_and(|t| t.encodes() && !t.swaps());
+             if encodes {
+                 srgb[table] |= 1 << slot;
+             }
++            if lowered[table] && stored {
++                if let Some(texture) = self.tables[table].texture(slot) {
++                    if !(draws.formatless.contains(&(table, slot))
++                        && read
++                        && texture.unread().is_some())
++                    {
++                        match texture.extended_storage() {
++                            Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 {
++                                srgb: true,
++                            }) => chroma.ext_bgr10_srgb[table] |= 1 << slot,
++                            Some(metal2vulkan::metal::format::ExtendedRange::Bgr10 {
++                                srgb: false,
++                            }) => chroma.ext_bgr10[table] |= 1 << slot,
++                            _ => {}
++                        }
++                    }
++                }
++            }
+         }
+         let mut words = 0;
+         for &(_, table, value) in (!executes).then_some(&draws.fields).into_iter().flatten() {
+@@ -3749,8 +3769,16 @@ impl RenderCommandEncoder {
+         let compiled = &state.inner.compiled;
+         let draws = &compiled.draws;
+         if !self.facts.held {
+-            self.facts
+-                .find(draws, &self.tables, &self.pass, &self.declared, self.srgb)?;
++            self.facts.find(
++                draws,
++                &self.tables,
++                &self.pass,
++                &self.declared,
++                [
++                    self.srgb[0] | self.chroma.ext_bgr10[0] | self.chroma.ext_bgr10_srgb[0],
++                    self.srgb[1] | self.chroma.ext_bgr10[1] | self.chroma.ext_bgr10_srgb[1],
++                ],
++            )?;
+             // The Shared memory its bound slots write, once for the facts: the bindings are the
+             // same until they change, which finds the facts again (`crate::coherence`).
+             if self.facts.host {
+@@ -4729,7 +4757,9 @@ impl RenderCommandEncoder {
+                     || (held == FormatEmulation::ExtendedRangeUnorm
+                         && matches!(
+                             pf,
+-                            crate::PixelFormat::BGR10XR | crate::PixelFormat::RGB10A82PXR10
++                            crate::PixelFormat::BGR10XR
++                                | crate::PixelFormat::BGR10XRSRGB
++                                | crate::PixelFormat::RGB10A82PXR10
+                         ));
+             if self.own_inputs()
+                 && draws.in_place_colors.binary_search(&color).is_ok()
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 0aafd357736cd34855eaae638bd9ffc03252315c..87e10ad747c73a4a739797a3c1eceb8aa0bd0272 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3808,6 +3808,12 @@ fn planned(
+         plan.twin = (storage_twin(profile, pf, usage))
+             .filter(|_| bgra || pf != PixelFormat::BGRA8Unorm)
+             .filter(|twin| plan.view_formats.contains(twin));
++        if let Some(twin) = plan.twin {
++            if extended_storage_form(pf).is_some() {
++                plan.storage_reads = profile
++                    .supports_format(twin.into(), FormatUsage::StorageImageReadWithoutFormat);
++            }
++        }
+     }
+     // A square 2D array of six slices or more is made cube-compatible where the device's image
+     // format query takes the flag (`Plan::cube`).
+@@ -4028,12 +4034,44 @@ fn view_formats(
+             stored |= stores(profile, &mapping);
+         }
+     }
++    if usage.contains(TextureUsage::SHADER_WRITE) {
++        if let Some(raw) = extended_storage_twin(profile, pf) {
++            if !list.contains(&raw) {
++                list.push(raw);
++            }
++            stored = true;
++        }
++    }
+     if list.len() == 1 {
+         list.clear();
+     }
+     (list, stored)
+ }
+ 
++/// The raw extended-range form used for storage-image writes/reads of `BGR10_XR` and
++/// `BGR10_XR_sRGB` textures (whose images are `A2R10G10B10_UNORM_PACK32`, aliased as `R32_UINT`
++/// for storage access via `LoweringInputs::extended_range`).
++fn extended_storage_form(pf: PixelFormat) -> Option<metal2vulkan::metal::format::ExtendedRange> {
++    use metal2vulkan::metal::format::ExtendedRange;
++    match pf {
++        PixelFormat::BGR10XRSRGB => Some(ExtendedRange::Bgr10 { srgb: true }),
++        PixelFormat::BGR10XR => Some(ExtendedRange::Bgr10 { srgb: false }),
++        _ => None,
++    }
++}
++
++/// The raw `R32_UINT` storage twin format for `BGR10_XR` / `BGR10_XR_sRGB`, where the device
++/// supports storage writes without a format on `R32_UINT`.
++fn extended_storage_twin(
++    profile: &metal2vulkan::device::DeviceProfile,
++    pf: PixelFormat,
++) -> Option<vk::Format> {
++    let raw = extended_storage_form(pf)?.raw_format();
++    (profile.supports_format(raw, FormatUsage::StorageImage)
++        && profile.supports_format(raw, FormatUsage::StorageImageWriteWithoutFormat))
++    .then(|| raw.into())
++}
++
+ /// Whether the device stores a texture held as `mapping` through a storage image declared without
+ /// a format: the format held directly, with the storage image and its writes without a format,
+ /// and no sRGB format on any device, whatever its features: an 8-bit sRGB texture is stored
+@@ -4130,14 +4168,17 @@ fn bgra_twin_reads(profile: &metal2vulkan::device::DeviceProfile, usage: Texture
+ }
+ 
+ /// The format of the storage view of a texture of `pf` and `usage` made for shader writes whose own
+-/// format has none: an 8-bit sRGB texture's UNORM twin ([`srgb_twin`]), or a `BGRA8Unorm`
+-/// texture's `R8G8B8A8_UNORM` one ([`bgra_twin`]).
++/// format has none: an 8-bit sRGB texture's UNORM twin ([`srgb_twin`]), a `BGRA8Unorm` texture's
++/// `R8G8B8A8_UNORM` one ([`bgra_twin`]), or a `BGR10_XR` / `BGR10_XR_sRGB` texture's raw
++/// `R32_UINT` one ([`extended_storage_twin`]).
+ fn storage_twin(
+     profile: &metal2vulkan::device::DeviceProfile,
+     pf: PixelFormat,
+     usage: TextureUsage,
+ ) -> Option<vk::Format> {
+-    srgb_twin(profile, pf, usage).or_else(|| bgra_twin(profile, pf, usage))
++    srgb_twin(profile, pf, usage)
++        .or_else(|| bgra_twin(profile, pf, usage))
++        .or_else(|| extended_storage_twin(profile, pf))
+ }
+ 
+ /// Whether textures of `texture_type` are multisampled, which Metal's shaders only read (the
+@@ -7798,7 +7839,7 @@ pub(crate) trait TextureObject {
+         let d = &self.object().descriptor;
+         let written =
+             usage_taken(d).contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
+-        let stored = self.object().stores() && !self.encodes();
++        let stored = self.object().stores() && !self.encodes() && self.extended_storage().is_none();
+         (written && !stored).then_some(d.pixel_format)
+     }
+ 
+@@ -7807,6 +7848,15 @@ pub(crate) trait TextureObject {
+     /// (`LoweringInputs::srgb_storage`).
+     fn encodes(&self) -> bool {
+         self.object().twin.is_some()
++            && extended_storage_form(self.object().descriptor.pixel_format).is_none()
++    }
++
++    /// Where its storage element is the raw `R32_UINT` twin of a `BGR10_XR` or `BGR10_XR_sRGB`
++    /// texture, the `ExtendedRange` form lowered via `LoweringInputs::extended_range`.
++    fn extended_storage(&self) -> Option<metal2vulkan::metal::format::ExtendedRange> {
++        self.object()
++            .twin
++            .and_then(|_| extended_storage_form(self.object().descriptor.pixel_format))
+     }
+ 
+     /// Whether its storage element is a `BGRA8Unorm` texture's `R8G8B8A8_UNORM` twin's view
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 5269245cf2d8f44cc3795fb87933964fd00ce529..20d0d53fd7e15d364c3e2c79c67ffd9af352497f 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2426;
++pub const SEMANTICS_VERSION: u32 = 2427;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+index d8e76459a3da42b7e19bb663c305405fe55640f2..6ec387548420e2b826530c21c63521bbd2c0b4cc 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
+@@ -53,7 +53,7 @@ use crate::pipeline::sym::{SampledType, Stage};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::Value;
+-use crate::spirv::ir::{BinOp, ConvOp, GlslOp, Type};
++use crate::spirv::ir::{BinOp, ConvOp, GlslOp, Type, UnOp};
+ 
+ /// Plan for a color attachment (`RGB10A8_2P_XR10` or `BGR10_XR`) whose RGB blend is computed in
+ /// the fragment shader over an ordered in-place input attachment read because fixed-function
+@@ -197,14 +197,12 @@ pub(super) fn encode(
+     x: Value,
+ ) -> BResult<Value> {
+     let four = e.pixel_format == PixelFormat::BGRA10XR;
++    let srgb = e.pixel_format == PixelFormat::BGR10XRSRGB;
++    let codes_form = ExtendedRange::Bgra10 { srgb };
+     let (scale, max, offset) = extended_unorm_field(four);
+     // The code's maximum: 1023, or a 16-bit field's 65535 over the 64 its six low bits count.
+     let m = f64::from(max) / f64::from(scale);
+-    let v = super::extended_color::held(fb, CODES, f, x)?;
+-    let v = match e.blend {
+-        Some(_) => clamped(fb, v)?,
+-        None => v,
+-    };
++    let v = super::extended_color::held(fb, codes_form, f, x)?;
+     if let Some(sb) = cx
+         .plan
+         .families
+@@ -216,6 +214,10 @@ pub(super) fn encode(
+         let Some(b) = e.blend else {
+             return Err(cx.fail("shader-emulated extended blend without blend state"));
+         };
++        let v = match srgb {
++            true => clamped_srgb(fb, v)?,
++            false => clamped(fb, v)?,
++        };
+         let raw_dst = crate::lower::fragment::input::texel(cx, fb, color)?;
+         let dst = crate::lower::texture::extended_unorm::fetched(fb, sb.fields, raw_dst)?;
+         let dst = match sb.plane_input {
+@@ -230,9 +232,12 @@ pub(super) fn encode(
+             }
+             None => dst,
+         };
+-        let dst = clamped(fb, dst)?;
++        let dst = match srgb {
++            true => clamped_srgb(fb, dst)?,
++            false => clamped(fb, dst)?,
++        };
+         let result = shader_blend_rgb(fb, b, v, dst)?;
+-        let codes = write_codes(fb, CODES, result)?;
++        let codes = write_codes(fb, codes_form, result)?;
+         let ft = vec4(fb)?;
+         let codes = fb.convert(ConvOp::ConvertUToF, codes, ft)?;
+         let scale = per_lane_f(fb, [scale; 4])?;
+@@ -248,6 +253,26 @@ pub(super) fn encode(
+         return fb.vector_shuffle(fractions, alpha_val, &[0, 1, 2, 7]);
+     }
+     let blended = e.blend.is_some_and(|b| !b.stores_source(e.pixel_format));
++    let v = match e.blend {
++        Some(_) if !srgb => clamped(fb, v)?,
++        Some(_) if blended => {
++            let f4 = Form {
++                held: Held::Float(FloatFmt::F32),
++                lanes: 4,
++            };
++            let zero = per_lane_f(fb, [0.0; 4])?;
++            let nan = fb.unary(UnOp::IsNan, v)?;
++            let clean = fb.select(nan, zero, v)?;
++            let mag = fb.glsl(GlslOp::FAbs, &[clean])?;
++            let enc = crate::lower::arith::pack::srgb_encode(fb, f4, mag)?;
++            let minus = fb.unary(UnOp::FNegate, enc)?;
++            let neg = fb.binary(BinOp::FOrdLessThan, clean, zero)?;
++            let signed = fb.select(neg, minus, enc)?;
++            let rgb_srgb = fb.vector_shuffle(signed, clean, &[0, 1, 2, 7])?;
++            clamped(fb, rgb_srgb)?
++        }
++        _ => v,
++    };
+     let fractions = match e.blend {
+         Some(b) if blended => {
+             let color = corrected(
+@@ -271,7 +296,7 @@ pub(super) fn encode(
+             fb.vector_shuffle(color, alpha, &[0, 1, 2, 7])?
+         }
+         _ => {
+-            let codes = write_codes(fb, CODES, v)?;
++            let codes = write_codes(fb, codes_form, v)?;
+             let ft = vec4(fb)?;
+             let codes = fb.convert(ConvOp::ConvertUToF, codes, ft)?;
+             let scale = per_lane_f(fb, [scale; 4])?;
+@@ -341,6 +366,16 @@ fn clamped(fb: &mut FunctionBuilder<'_>, v: Value) -> BResult<Value> {
+     fb.glsl(GlslOp::NClamp, &[v, lo, hi])
+ }
+ 
++/// Linear `BGR10_XR_sRGB` counterpart to [`clamped`]: clamps red, green and blue to the decoded
++/// linear values of codes 0 and 1022, alpha to `[0, 1]`, and NaN to the lower bound.
++fn clamped_srgb(fb: &mut FunctionBuilder<'_>, v: Value) -> BResult<Value> {
++    let low = -(((384.0f64 / 510.0 + 0.055) / 1.055).powf(2.4)) as f32;
++    let high = (((638.0f64 / 510.0 + 0.055) / 1.055).powf(2.4)) as f32;
++    let lo = per_lane_f(fb, [low, low, low, 0.0])?;
++    let hi = per_lane_f(fb, [high, high, high, 1.0])?;
++    fb.glsl(GlslOp::NClamp, &[v, lo, hi])
++}
++
+ /// The `vec4` of `f32` type.
+ fn vec4(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
+     let f32_ = fb.module().ty(Type::Float { width: 32 })?;
+diff --git a/crates/metal2vulkan/src/lower/texture/chroma.rs b/crates/metal2vulkan/src/lower/texture/chroma.rs
+index 0ace2025b2b6cb2efb7bd3108a15b649c827acba..f41a564ae78a37b8bc750b8117559fee9e03b8ac 100644
+--- a/crates/metal2vulkan/src/lower/texture/chroma.rs
++++ b/crates/metal2vulkan/src/lower/texture/chroma.rs
+@@ -160,7 +160,9 @@ pub(crate) fn held(
+             // Under `LoweringInputs::two_plane_handles` a texture held in two planes shares the
+             // mark, with `planes::HANDLE_PLANES_YCBCR` or `extended_unorm::HANDLE_EXTENDED`, which
+             // a 4:2:2 texture's handle clears (`planes::HANDLE_KIND`).
+-            let named = match cx.plan.families.access.heap_two_plane {
++            let named = match cx.plan.families.access.heap_two_plane
++                || cx.plan.families.access.heap_extended
++            {
+                 false => {
+                     let mark = ku(fb, HANDLE_CHROMA)?;
+                     let mark = fb.binary(BinOp::BitwiseAnd, h, mark)?;
+diff --git a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+index 7055658ca2ac35a94f3b33a0e8102efd4fc31115..19e9af93f4eabc3bfad01d5dc705af6311556fe8 100644
+--- a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
++++ b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+@@ -66,10 +66,11 @@ use crate::lower::arith::legal::{FloatFmt, Form, Held};
+ use crate::lower::arith::narrow;
+ use crate::lower::emit::EmitCx;
+ use crate::metal::PixelFormat;
++use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{TypeId, Value as SValue};
+-use crate::spirv::ir::{BinOp, ConstBits, Constant, GlslOp, Type as SType};
++use crate::spirv::ir::{BinOp, ConstBits, Constant, GlslOp, Type as SType, UnOp};
+ 
+ use crate::metal::resource_word::TextureWord;
+ 
+@@ -89,25 +90,25 @@ const _: () = assert!(
+ const FIRST: u32 = 550;
+ 
+ /// The raw values from [`FIRST`] a word's format may be past it and be held so, one range test.
+-/// The values between, `RGB10A8_2P_XR10_sRGB` (551) and `BGRA10_XR_sRGB` (553), are never held
+-/// so, and no word names them: each is held raw (`FormatEmulation::ExtendedRange`), and the
+-/// runtime makes no texture or view of a format held raw so.
+-const SPAN: u32 = 4;
++/// `RGB10A8_2P_XR10` (550), `BGRA10_XR` (552), `BGR10_XR` (554) and `BGR10_XR_sRGB` (555) are held
++/// so; `RGB10A8_2P_XR10_sRGB` (551) and `BGRA10_XR_sRGB` (553) are held raw
++/// (`FormatEmulation::ExtendedRange`), and the runtime makes no texture or view of them.
++const SPAN: u32 = 5;
+ 
+ const _: () = {
+     use crate::metal::PixelFormat;
+     assert!(
+         FIRST == PixelFormat::RGB10A82PXR10.as_raw()
+             && FIRST + 2 == PixelFormat::BGRA10XR.as_raw()
+-            && FIRST + SPAN == PixelFormat::BGR10XR.as_raw()
++            && FIRST + 4 == PixelFormat::BGR10XR.as_raw()
++            && FIRST + SPAN == PixelFormat::BGR10XRSRGB.as_raw()
+     );
+ };
+ 
+ /// The estimated words the decode adds at a site: the code space, a filter's decorated difference
+-/// or a texel's nudge and floor, the clamp, the value's two products and decorated sum, and the
+-/// selection; a heap element's site adds its decode, with its handle's `RGB10A8_2P_XR10` test and
+-/// that format's bits ([`planes_bits`]; about 26 words), a slot's binding its decode once.
+-pub(crate) const ARM_WORDS: u32 = 74;
++/// or a texel's nudge and floor, the clamp, the value's two products and decorated sum, optional
++/// sRGB transfer branch, and the selection.
++pub(crate) const ARM_WORDS: u32 = 170;
+ 
+ /// The bound of a lane that is not alpha's: past every value of the code space (`[0, 1024)`, a
+ /// filter's included), and finite, so no device's float controls change its clamp.
+@@ -174,6 +175,9 @@ struct Decode {
+     /// `[-OPEN, OPEN]` elsewhere.
+     low: SValue,
+     high: SValue,
++    /// Whether the texture is `BGR10_XR_sRGB` (scalar `bool`), whose decoded color values go
++    /// through the extended sRGB EOTF.
++    srgb: SValue,
+     /// A texel's: each lane's nudge before its floor ([`texel_nudge`]) less 384, so the floor is
+     /// `n` itself.
+     nudge: Option<SValue>,
+@@ -181,25 +185,27 @@ struct Decode {
+ 
+ impl Decode {
+     fn parts(self) -> Vec<SValue> {
+-        let mut parts = vec![self.mapped, self.scale, self.low, self.high];
++        let mut parts = vec![self.mapped, self.scale, self.low, self.high, self.srgb];
+         parts.extend(self.nudge);
+         parts
+     }
+ 
+     fn of(parts: &[SValue]) -> Option<Decode> {
+         match *parts {
+-            [mapped, scale, low, high] => Some(Decode {
++            [mapped, scale, low, high, srgb] => Some(Decode {
+                 mapped,
+                 scale,
+                 low,
+                 high,
++                srgb,
+                 nudge: None,
+             }),
+-            [mapped, scale, low, high, nudge] => Some(Decode {
++            [mapped, scale, low, high, srgb, nudge] => Some(Decode {
+                 mapped,
+                 scale,
+                 low,
+                 high,
++                srgb,
+                 nudge: Some(nudge),
+             }),
+             _ => None,
+@@ -314,27 +320,32 @@ struct Tested {
+     named: SValue,
+     bits: SValue,
+     planes: SValue,
++    srgb: SValue,
+ }
+ 
+ /// Whether the format code `format` (a `u32`) is one held as UNORM codes, one range from
+-/// [`FIRST`], and whether it is `RGB10A8_2P_XR10`, the range's first: three instructions.
+-fn named(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<(SValue, SValue)> {
++/// [`FIRST`], whether it is `RGB10A8_2P_XR10` (`FIRST`), and whether it is `BGR10_XR_sRGB`
++/// (`FIRST + SPAN`).
++fn named(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<(SValue, SValue, SValue)> {
+     let u = u32_ty(fb)?;
+     let first = scalar(fb, u, u64::from(FIRST))?;
+     let past = fb.binary(BinOp::ISub, format, first)?;
+     let span = scalar(fb, u, u64::from(SPAN))?;
+     let named = fb.binary(BinOp::ULessThanEqual, past, span)?;
+     let planes = fb.binary(BinOp::IEqual, format, first)?;
+-    Ok((named, planes))
++    let srgb_raw = scalar(fb, u, u64::from(FIRST + SPAN))?;
++    let srgb = fb.binary(BinOp::IEqual, format, srgb_raw)?;
++    Ok((named, planes, srgb))
+ }
+ 
+ /// The marks an identity heap handle of a texture whose word's format code is `format` (a `u32`)
+ /// carries for this module (a `u32` to OR into the handle): [`HANDLE_EXTENDED`] for a format held
+-/// as UNORM codes, with `planes::HANDLE_PLANES` for `RGB10A8_2P_XR10` (the 550 kind
+-/// `lower::texture::planes`' readers tell apart), else 0.
++/// as UNORM codes, with `planes::HANDLE_PLANES` for `RGB10A8_2P_XR10` (whose word bit 12 is 0)
++/// and `BGR10_XR_sRGB` (whose word bit 12 is 1), else 0.
+ pub(crate) fn handle_marks(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<SValue> {
+     let u = u32_ty(fb)?;
+-    let (named, planes) = named(fb, format)?;
++    let (named, planes, srgb) = named(fb, format)?;
++    let with_plane = fb.binary(BinOp::LogicalOr, planes, srgb)?;
+     let extended = scalar(fb, u, u64::from(HANDLE_EXTENDED))?;
+     let both = scalar(
+         fb,
+@@ -343,7 +354,7 @@ pub(crate) fn handle_marks(fb: &mut FunctionBuilder<'_>, format: SValue) -> BRes
+     )?;
+     let none = scalar(fb, u, 0)?;
+     let marks = fb.select(named, extended, none)?;
+-    fb.select(planes, both, marks)
++    fb.select(with_plane, both, marks)
+ }
+ 
+ /// A slot's word `w`'s test.
+@@ -351,32 +362,42 @@ fn slot_test(fb: &mut FunctionBuilder<'_>, w: SValue) -> BResult<Tested> {
+     let u = u32_ty(fb)?;
+     let shift = scalar(fb, u, u64::from(TextureWord::PIXEL_FORMAT_SHIFT))?;
+     let format = fb.binary(BinOp::ShiftRightLogical, w, shift)?;
+-    let (named, planes) = named(fb, format)?;
++    let (named, planes, srgb) = named(fb, format)?;
+     Ok(Tested {
+         named,
+         bits: w,
+         planes,
++        srgb,
+     })
+ }
+ 
+-/// A heap handle `h`'s test: whether it carries [`HANDLE_EXTENDED`], the word bits it carries, and
+-/// whether it carries `planes::HANDLE_PLANES` beside it ([`handle_marks`]).
++/// A heap handle `h`'s test: whether it carries [`HANDLE_EXTENDED`], the word bits it carries,
++/// whether it is `RGB10A8_2P_XR10` (`HANDLE_EXTENDED | HANDLE_PLANES`, bit 28 clear), and
++/// whether it is `BGR10_XR_sRGB` (`HANDLE_EXTENDED | HANDLE_PLANES | HANDLE_PLANES_YCBCR`, bit 28
++/// set).
+ fn heap_test(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<Tested> {
+     let u = u32_ty(fb)?;
+     let zero = scalar(fb, u, 0)?;
+     let bit = scalar(fb, u, u64::from(HANDLE_EXTENDED))?;
+     let set = fb.binary(BinOp::BitwiseAnd, h, bit)?;
+     let named = fb.binary(BinOp::INotEqual, set, zero)?;
+-    let both = HANDLE_EXTENDED | super::planes::HANDLE_PLANES;
+-    let both = scalar(fb, u, u64::from(both))?;
+-    let marks = fb.binary(BinOp::BitwiseAnd, h, both)?;
+-    let planes = fb.binary(BinOp::IEqual, marks, both)?;
++    let mask_val = HANDLE_EXTENDED | super::planes::HANDLE_PLANES | super::planes::HANDLE_PLANES_YCBCR;
++    let mask = scalar(fb, u, u64::from(mask_val))?;
++    let masked = fb.binary(BinOp::BitwiseAnd, h, mask)?;
++    let planes_val = scalar(
++        fb,
++        u,
++        u64::from(HANDLE_EXTENDED | super::planes::HANDLE_PLANES),
++    )?;
++    let planes = fb.binary(BinOp::IEqual, masked, planes_val)?;
++    let srgb = fb.binary(BinOp::IEqual, masked, mask)?;
+     let shift = scalar(fb, u, u64::from(super::HANDLE_WORD_SHIFT))?;
+     let bits = fb.binary(BinOp::ShiftRightLogical, h, shift)?;
+     Ok(Tested {
+         named,
+         bits,
+         planes,
++        srgb,
+     })
+ }
+ 
+@@ -401,7 +422,7 @@ pub(crate) fn decoded(
+     let n = width(fb, x)?;
+     let k = match word {
+         Word::Slot(index) => {
+-            let count = 4 + u8::from(source == Source::Texel);
++            let count = 5 + u8::from(source == Source::Texel);
+             let key = (index, lanes.key(source), n, count);
+             let parts = cx.extended_decode(fb, key, |cx, fb| {
+                 let w = super::identity_word(cx, fb, index)?;
+@@ -419,6 +440,29 @@ pub(crate) fn decoded(
+         }
+     };
+     let v = mapped(fb, &k, x)?;
++    let v = {
++        let srgb = k.srgb;
++        let srgb_arm: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, _| {
++            let form = Form {
++                held: Held::Float(FloatFmt::F32),
++                lanes: n,
++            };
++            let m = fb.glsl(GlslOp::FAbs, &[v])?;
++            let t = crate::lower::arith::pack::srgb_decode(fb, form, m)?;
++            let minus = fb.unary(UnOp::FNegate, t)?;
++            let zero = splat_f32(fb, n, 0.0)?;
++            let neg = fb.binary(BinOp::FOrdLessThan, v, zero)?;
++            let t = fb.select(neg, minus, t)?;
++            Ok(ArmEnd::FallThrough(vec![t]))
++        });
++        let linear_arm: ArmFn<'_, EmitCx<'_>> =
++            Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![v])));
++        let Merged(merged) = fb.if_(cx, srgb, srgb_arm, Some(linear_arm))?;
++        match merged[..] {
++            [r] => r,
++            _ => return Err(cx.fail("an extended-range sRGB decode without its merged value")),
++        }
++    };
+     let v = match in_range {
+         Some(f) => {
+             let ok = f(fb)?;
+@@ -543,6 +587,7 @@ fn decode(
+         scale,
+         low,
+         high,
++        srgb: tested.srgb,
+         nudge,
+     })
+ }
+@@ -596,6 +641,9 @@ pub(crate) enum Fields {
+     /// `BGR10_XR`'s, and `RGB10A8_2P_XR10`'s color plane's, 10-bit fields, whose alpha the image's
+     /// view reads as 1.
+     Ten,
++    /// `BGR10_XR_sRGB`'s 10-bit fields, whose decoded color values pass through extended sRGB
++    /// EOTF and whose alpha the view reads as 1.
++    TenSrgb,
+     /// `BGRA10_XR`'s 16-bit fields, each code in its top 10 bits.
+     Sixteen,
+ }
+@@ -609,20 +657,26 @@ impl Fields {
+         }
+         Some(match pf {
+             PixelFormat::BGRA10XR => Fields::Sixteen,
++            PixelFormat::BGR10XRSRGB => Fields::TenSrgb,
+             _ => Fields::Ten,
+         })
+     }
+ 
+     /// Whether the fields are 10 bits wide.
+     fn ten(self) -> bool {
+-        self == Fields::Ten
++        matches!(self, Fields::Ten | Fields::TenSrgb)
++    }
++
++    /// Whether the color channels are extended sRGB-encoded.
++    fn srgb(self) -> bool {
++        self == Fields::TenSrgb
+     }
+ 
+     /// The bounds on alpha's `n`: the codes of `[0, 1]`, or, for a 10-bit field whose view reads
+     /// alpha as 1, the code of 1 alone, which keeps it.
+     fn alpha(self) -> (f32, f32) {
+         match self {
+-            Fields::Ten => (510.0, 510.0),
++            Fields::Ten | Fields::TenSrgb => (510.0, 510.0),
+             Fields::Sixteen => (0.0, 510.0),
+         }
+     }
+@@ -656,6 +710,22 @@ pub(crate) fn fetched(fb: &mut FunctionBuilder<'_>, fields: Fields, x: SValue) -
+     let n = fb.glsl(GlslOp::FClamp, &[n, low, high])?;
+     let step = splat_f32(fb, 4, FETCH_STEP)?;
+     let v = fb.binary(BinOp::FMul, n, step)?;
++    let v = match fields.srgb() {
++        true => {
++            let f4 = Form {
++                held: Held::Float(FloatFmt::F32),
++                lanes: 4,
++            };
++            let m = fb.glsl(GlslOp::FAbs, &[v])?;
++            let t = crate::lower::arith::pack::srgb_decode(fb, f4, m)?;
++            let minus = fb.unary(UnOp::FNegate, t)?;
++            let zero = splat_f32(fb, 4, 0.0)?;
++            let neg = fb.binary(BinOp::FOrdLessThan, v, zero)?;
++            let t = fb.select(neg, minus, t)?;
++            fb.vector_shuffle(t, v, &[0, 1, 2, 7])?
++        }
++        false => v,
++    };
+     let half = Form {
+         held: Held::Float(FloatFmt::Half),
+         lanes: 4,
+@@ -699,11 +769,11 @@ mod tests {
+             ];
+             for (fields, values) in fields {
+                 let scale = match fields {
+-                    Fields::Ten => 1023.0f32,
++                    Fields::Ten | Fields::TenSrgb => 1023.0f32,
+                     Fields::Sixteen => 65535.0 / 64.0,
+                 };
+                 for u in values {
+-                    let n = (u * scale + (texel_nudge(fields == Fields::Ten) - 384.0)).floor();
++                    let n = (u * scale + (texel_nudge(fields.ten()) - 384.0)).floor();
+                     for (alpha, (lo, hi)) in [(false, FETCH_COLOR), (true, (0.0, 510.0))] {
+                         let n = n.clamp(lo, hi);
+                         let want = metal(alpha);
+@@ -980,15 +1050,22 @@ mod tests {
+                 .map(|s| (*s).to_owned())
+                 .collect()
+         };
+-        // The format's shift, the range test, and `RGB10A8_2P_XR10`'s `IEqual`.
+-        let slot = with(&["ShiftRightLogical", "ISub", "ULessThanEqual", "IEqual"]);
++        // The format's shift, the range test, `RGB10A8_2P_XR10`'s `IEqual`, and `BGR10_XR_sRGB`'s `IEqual`.
++        let slot = with(&[
++            "ShiftRightLogical",
++            "ISub",
++            "ULessThanEqual",
++            "IEqual",
++            "IEqual",
++        ]);
+         assert_eq!(emitted(super::slot_test), slot, "a slot's decode");
+-        // The extended mark's test, `RGB10A8_2P_XR10`'s marks' test, and the word's bits.
++        // The extended mark's test, `RGB10A8_2P_XR10`'s and `BGR10_XR_sRGB`'s marks' tests, and the word's bits.
+         let heap = with(&[
+             "BitwiseAnd",
+             "INotEqual",
+             "BitwiseAnd",
+             "IEqual",
++            "IEqual",
+             "ShiftRightLogical",
+         ]);
+         assert_eq!(emitted(super::heap_test), heap, "a heap element's decode");
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index 134bf8b2ac9dc5b474f9fe5f5592740b6f73bdd8..8ad7d02726c8be7ea701e6bee87337cf76dfd3bb 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -139,10 +139,14 @@ pub(crate) const HANDLE_COLUMNS_WHOLE: u32 = 1 << (HANDLE_WORD_SHIFT + 5);
+ pub(crate) const HANDLE_CODES: u32 = 1 << (HANDLE_WORD_SHIFT + 6);
+ 
+ /// The marks of an `RGB10A8_2P_XR10` texture's handle: [`HANDLE_PLANES`] with the extended-range
+-/// mark, which `extended_unorm::handle_marks` sets where the function maps extended-range codes;
+-/// the handle keeps its word's bits 0-12. Its reader tests these two bits alone.
++/// mark (`extended_unorm::HANDLE_EXTENDED`), with bit 28 ([`HANDLE_PLANES_YCBCR`]) clear
++/// (`BGR10_XR_sRGB` carries bit 28 set beside those two).
+ pub(crate) const ALPHA_MARKS: u32 = HANDLE_PLANES | super::extended_unorm::HANDLE_EXTENDED;
+ 
++/// The mask tested against [`ALPHA_MARKS`] to distinguish `RGB10A8_2P_XR10` (`bit 28 == 0`) from
++/// `BGR10_XR_sRGB` (`bit 28 == 1`).
++pub(crate) const ALPHA_MASK: u32 = ALPHA_MARKS | HANDLE_PLANES_YCBCR;
++
+ /// The shape bits, which with [`HANDLE_KIND`] tell the formats held as their planes apart.
+ pub(crate) const HANDLE_SHAPE: u32 =
+     HANDLE_EIGHT | HANDLE_ROWS_WHOLE | HANDLE_COLUMNS_WHOLE | HANDLE_CODES;
+@@ -489,8 +493,9 @@ pub(crate) fn held(
+             fb.binary(BinOp::IEqual, format, named)?
+         }
+         None => {
++            let mask = ku(fb, ALPHA_MASK)?;
+             let both = ku(fb, ALPHA_MARKS)?;
+-            let marks = fb.binary(BinOp::BitwiseAnd, bits, both)?;
++            let marks = fb.binary(BinOp::BitwiseAnd, bits, mask)?;
+             fb.binary(BinOp::IEqual, marks, both)?
+         }
+     };
+@@ -1584,8 +1589,8 @@ pub(crate) fn read(
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        handle_kind, shape_bits, ALPHA_MARKS, HANDLE_FULL_RANGE, HANDLE_KIND, HANDLE_MATRIX_SHIFT,
+-        HANDLE_PLANES, HANDLE_PLANES_YCBCR,
++        handle_kind, shape_bits, ALPHA_MARKS, ALPHA_MASK, HANDLE_FULL_RANGE, HANDLE_KIND,
++        HANDLE_MATRIX_SHIFT, HANDLE_PLANES, HANDLE_PLANES_YCBCR,
+     };
+     use crate::lower::texture::chroma::{HANDLE_CHROMA, HANDLE_CHROMA_BGRG};
+     use crate::lower::texture::extended_unorm::HANDLE_EXTENDED;
+@@ -1595,8 +1600,9 @@ mod tests {
+ 
+     /// The two-plane formats whose handles carry shape bits: those held as their planes and those
+     /// the next to be held, by raw value.
+-    const SHAPED: [(PixelFormat, u32); 4] = [
++    const SHAPED: [(PixelFormat, u32); 5] = [
+         (PixelFormat::YCBCR104202P, 0),
++        (PixelFormat::RGB104202P, 1 << 22),
+         (PixelFormat::RGB84202P, 1 << 19 | 1 << 22),
+         (
+             PixelFormat::RGB84442P,
+@@ -1620,6 +1626,7 @@ mod tests {
+             handle_kind(&f).1 | HANDLE_FULL_RANGE | 5
+         };
+         assert_eq!(vector(PixelFormat::YCBCR104202P), 0x3001_0005);
++        assert_eq!(vector(PixelFormat::RGB104202P), 0x3041_0005);
+         assert_eq!(vector(PixelFormat::RGB84202P), 0x3049_0005);
+         assert_eq!(vector(PixelFormat::RGB84442P), 0x3079_0005);
+         assert_eq!(vector(PixelFormat::YCBCR84442P), 0x3039_0005);
+@@ -1654,14 +1661,28 @@ mod tests {
+                     .collect(),
+                 reader: (HANDLE_KIND, HANDLE_CHROMA),
+             },
+-            // `RGB10A8_2P_XR10`: both marks, the word's bits 0-12 in bits 16-28, any of them.
++            // `RGB10A8_2P_XR10`: both marks, word bits 0-11 (bit 12 clear: has alpha).
+             Kind {
+                 what: "550".into(),
+-                handles: (0..1u32 << 13)
++                handles: (0..1u32 << 12)
+                     .map(|w| HANDLE_EXTENDED | HANDLE_PLANES | w << HANDLE_WORD_SHIFT)
+                     .flat_map(around)
+                     .collect(),
+-                reader: (ALPHA_MARKS, ALPHA_MARKS),
++                reader: (ALPHA_MASK, ALPHA_MARKS),
++            },
++            // `BGR10_XR_sRGB`: both marks with bit 12 set (OUT_OF_BOUNDS_ALPHA_ONE).
++            Kind {
++                what: "555".into(),
++                handles: (0..1u32 << 12)
++                    .map(|w| {
++                        HANDLE_EXTENDED
++                            | HANDLE_PLANES
++                            | HANDLE_PLANES_YCBCR
++                            | w << HANDLE_WORD_SHIFT
++                    })
++                    .flat_map(around)
++                    .collect(),
++                reader: (ALPHA_MASK, ALPHA_MASK),
+             },
+         ];
+         for (pf, _) in SHAPED {
+@@ -1680,15 +1701,14 @@ mod tests {
+     }
+ 
+     /// Each kind's reader takes every handle of its own kind and none of any other: the 4:2:2,
+-    /// `RGB10A8_2P_XR10` and every two-plane format's handles, each read by every other reader,
+-    /// fall through. A two-plane reader tests the planes marks with the extended-range mark, never
+-    /// bit 28 alone, which a `RGB10A8_2P_XR10` handle may carry.
++    /// `RGB10A8_2P_XR10`, `BGR10_XR_sRGB` and every two-plane format's handles, each read by every
++    /// other reader, fall through.
+     #[test]
+     fn every_handle_kind_falls_through_every_other_reader() {
+         let kinds = kinds();
+         for reader in &kinds {
+             let (mask, marks) = reader.reader;
+-            if reader.what != "4:2:2" && reader.what != "550" {
++            if reader.what != "4:2:2" && reader.what != "550" && reader.what != "555" {
+                 assert_eq!(mask & HANDLE_KIND, HANDLE_KIND, "{}", reader.what);
+                 assert_eq!(marks & HANDLE_KIND, HANDLE_PLANES | HANDLE_PLANES_YCBCR);
+             }
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+index bc1e382f427045a0c063e5400b1e7dadda0aae01..37e81af226460cc9c5efb93f139ab766080d6a3b 100644
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -679,6 +679,11 @@ fn storage_format(
+                 StorageImageClass::Identity,
+             ));
+         }
++        if let Some(form) = cx.inputs.extended_range.get(&s.slot) {
++            if let Some(fmt) = crate::metal::format::spirv_image_format(form.raw_format()) {
++                return Ok((fmt, StorageImageClass::Identity));
++            }
++        }
+         // No input names the bound format: a texture buffer's access the profile takes without a
+         // format at all ([`texel_buffer_without_format`]), and a read the formats' own bits grant,
+         // as a heap storage class's is, are declared without one; any other formatless access the
+@@ -1322,8 +1327,13 @@ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
+             StorageImageClass::SrgbEncode | StorageImageClass::SwizzleBgra
+         )
+         && decl.format == crate::spv::ImageFormat::Unknown;
++    let ext_storage = storage
++        && matches!(
++            decl.extended,
++            Some(crate::metal::format::ExtendedRange::Bgr10 { .. })
++        );
+     let plain = !(decl.cube_as_array && !storage)
+-        && decl.extended.is_none()
++        && (decl.extended.is_none() || ext_storage)
+         && !decl.x_channel
+         && (decl.class == StorageImageClass::Identity || srgb);
+     let dim = match decl.dim {
+diff --git a/crates/metal2vulkan/src/metal/format/mod.rs b/crates/metal2vulkan/src/metal/format/mod.rs
+index e37456c7f49e0433ad46ecb2e226365716e09340..bff99745954fe1ca4169884c1fe5338c9aa69edb 100644
+--- a/crates/metal2vulkan/src/metal/format/mod.rs
++++ b/crates/metal2vulkan/src/metal/format/mod.rs
+@@ -431,7 +431,6 @@ impl ExtendedRange {
+     /// ([`FormatEmulation::ExtendedRangeUnorm`]).
+     pub fn of(pf: PixelFormat) -> Option<ExtendedRange> {
+         match pf {
+-            PixelFormat::BGR10XRSRGB => Some(ExtendedRange::Bgr10 { srgb: true }),
+             PixelFormat::BGRA10XRSRGB => Some(ExtendedRange::Bgra10 { srgb: true }),
+             PixelFormat::RGB10A82PXR10SRGB => Some(ExtendedRange::Planes { srgb: true }),
+             PixelFormat::R10UnormX6 => Some(ExtendedRange::R10X6),
+@@ -1385,7 +1384,7 @@ fn make_repr(pf: PixelFormat) -> Repr {
+         // held raw in the integer format of their bytes.
+         // `BGR10_XR` and `BGRA10_XR` in the UNORM format of their bits, whose fields a function
+         // maps to Metal's values ([`FormatEmulation::ExtendedRangeUnorm`]).
+-        P::BGR10XR => color(vec![Candidate {
++        P::BGR10XR | P::BGR10XRSRGB => color(vec![Candidate {
+             format: F::A2R10G10B10_UNORM_PACK32,
+             components: vk::ComponentMapping {
+                 r: S::IDENTITY,
+@@ -1405,7 +1404,6 @@ fn make_repr(pf: PixelFormat) -> Repr {
+             },
+             emulation: E::ExtendedRangeUnorm,
+         }]),
+-        P::BGR10XRSRGB => color(vec![combined(F::R32_UINT, E::ExtendedRange)]),
+         P::BGRA10XRSRGB => color(vec![combined(F::R16G16B16A16_UINT, E::ExtendedRange)]),
+         // `RGB10A8_2P_XR10`'s color plane in the UNORM format of its words, `BGR10_XR`'s, and its
+         // alpha plane in an image of its own ([`second_plane`]); its `_sRGB` twin's two planes
+@@ -2007,13 +2005,14 @@ pub(crate) fn extended_unorm_field(sixteen: bool) -> (f32, f32, f32) {
+ /// stores another code at a tie between codes and at a NaN (an Apple M3 Max, macOS 27.0.1): this is
+ /// the route its smaller, `ShaderWrite` and drawn targets take. `None` for another format.
+ pub fn extended_unorm_clear(pf: PixelFormat, rgba: [f64; 4]) -> Option<[f32; 4]> {
+-    let sixteen = match pf {
+-        PixelFormat::BGRA10XR => true,
+-        PixelFormat::BGR10XR | PixelFormat::RGB10A82PXR10 => false,
++    let (sixteen, srgb) = match pf {
++        PixelFormat::BGRA10XR => (true, false),
++        PixelFormat::BGR10XR | PixelFormat::RGB10A82PXR10 => (false, false),
++        PixelFormat::BGR10XRSRGB => (false, true),
+         _ => return None,
+     };
+     let (scale, max, offset) = extended_unorm_field(sixteen);
+-    let codes = ExtendedRange::Bgra10 { srgb: false };
++    let codes = ExtendedRange::Bgra10 { srgb };
+     let fraction = |c: usize| {
+         let half = crate::float16::f16_bits_to_f32(crate::float16::f32_to_f16_bits(rgba[c] as f32));
+         let code = codes.write_code(half, c == 3).unwrap_or(384);
+diff --git a/crates/metal2vulkan/src/metal/format/planes.rs b/crates/metal2vulkan/src/metal/format/planes.rs
+index 6e86cc1bdb9decdf8e32e376a96a841d86825411..04f9352f30e54e31c74ad009a28d234fdc871d3a 100644
+--- a/crates/metal2vulkan/src/metal/format/planes.rs
++++ b/crates/metal2vulkan/src/metal/format/planes.rs
+@@ -41,14 +41,14 @@ pub enum YCbCrMatrix {
+ /// The formats of the images a texture of `pf` is held in, its luma plane's and then its chroma
+ /// plane's, each code a texel, a Cb and then a Cr code a chroma texel, one chroma texel for each 2
+ /// x 2 luma texels of a 4:2:0 format and for each luma texel of a 4:4:4 one
+-/// (`ChromaSubsampling::halved`): `R16Unorm` and `RG16Unorm` for `YCBCR10_420_2P`, whose codes are
+-/// the high 10 bits of 16-bit words, and `R8Unorm` and `RG8Unorm`, a byte a code, for
+-/// `RGB8_420_2P`, `RGB8_444_2P` and `YCBCR8_444_2P`. `None` for every other format: the other
+-/// two-plane formats are not held so.
++/// (`ChromaSubsampling::halved`): `R16Unorm` and `RG16Unorm` for `YCBCR10_420_2P` and
++/// `RGB10_420_2P`, whose codes are the high 10 bits of 16-bit words, and `R8Unorm` and `RG8Unorm`,
++/// a byte a code, for `RGB8_420_2P`, `RGB8_444_2P` and `YCBCR8_444_2P`. `None` for every other
++/// format: the other two-plane formats are not held so.
+ pub fn plane_formats(pf: PixelFormat) -> Option<[PixelFormat; 2]> {
+     let f = ycbcr_format(pf)?;
+     match (f.bits, f.packed, f.subsampling, f.reads) {
+-        (10, false, ChromaSubsampling::Chroma420, YCbCrReads::Converted) => {
++        (10, false, ChromaSubsampling::Chroma420, YCbCrReads::Converted | YCbCrReads::Codes) => {
+             Some([PixelFormat::R16Unorm, PixelFormat::RG16Unorm])
+         }
+         (8, false, ChromaSubsampling::Chroma420, YCbCrReads::Codes)
+diff --git a/crates/metal2vulkan/src/metal/format/tests.rs b/crates/metal2vulkan/src/metal/format/tests.rs
+index eec502f9f7cc20ebe414eb62b49e57e06f0b2053..3bec8c82d8cd1acaf9449a705f2c7afa288e0320 100644
+--- a/crates/metal2vulkan/src/metal/format/tests.rs
++++ b/crates/metal2vulkan/src/metal/format/tests.rs
+@@ -148,7 +148,10 @@ fn direct_formats_round_trip() {
+                 assert!(
+                     matches!(
+                         pf,
+-                        PixelFormat::BGR10XR | PixelFormat::BGRA10XR | PixelFormat::RGB10A82PXR10
++                        PixelFormat::BGR10XR
++                            | PixelFormat::BGR10XRSRGB
++                            | PixelFormat::BGRA10XR
++                            | PixelFormat::RGB10A82PXR10
+                     ),
+                     "{pf:?}"
+                 );
+@@ -331,6 +334,7 @@ fn numeric_types_and_packed_layouts_agree() {
+                 FormatEmulation::YCbCr
+                     | FormatEmulation::YCbCrRendered
+                     | FormatEmulation::YCbCrPassRefused
++                    | FormatEmulation::ExtendedRangeUnorm
+             );
+             assert_eq!(
+                 (pf.name().contains("sRGB") || pf.name().ends_with("SRGB")) && !decoded,
+diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+index 6156f7a6566215f3e5a672882d16860fb9c53dfb..193b25a08bad277bc6ef5f60538c30d1fc37f18e 100644
+--- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
++++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
+@@ -174,7 +174,10 @@ pub(crate) fn bgr10_uses_first_alpha(
+     let Some(a) = colors.get(index as usize).copied().flatten() else {
+         return false;
+     };
+-    if a.pixel_format != PixelFormat::BGR10XR {
++    if !matches!(
++        a.pixel_format,
++        PixelFormat::BGR10XR | PixelFormat::BGR10XRSRGB
++    ) {
+         return false;
+     }
+     let max = u64::from(p.fields().limits.max_fragment_dual_src_attachments);
+@@ -335,7 +338,10 @@ fn shader_blend_factor(f: BlendFactor) -> bool {
+ /// blending does not cover it (`!covered(pf, b)`). `RGB10A8_2P_XR10`'s alpha plane still blends
+ /// natively through [`plane_blend`].
+ pub(crate) fn shader_blend_supported(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+-    if !matches!(pf, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR) {
++    if !matches!(
++        pf,
++        PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR | PixelFormat::BGR10XRSRGB
++    ) {
+         return false;
+     }
+     if covered(pf, b) {
