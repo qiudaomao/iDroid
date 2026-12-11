@@ -631,6 +631,34 @@ void size_disk() {
   }
 }
 
+// No Bluetooth radio is emulated: with the device tree's default transport-encoding (0x07,
+// PCIe Skywalk), bluetoothd polls 10 s for AppleOLYHAL, fails chip boot (reason 1214), exits
+// non-zero, and launchd respawns it every 10 s indefinitely. Setting transport-encoding to
+// 0x0a (virtual) together with kern.hv_vmm_present = 1 for bluetoothd (bsd_sysctl.cpp)
+// activates Apple's built-in BTVCHciManager virtual controller inside bluetoothd so it boots
+// cleanly and idles at 0% CPU. Applied here rather than in fwprep so existing roots get it too.
+void use_virtual_bluetooth() {
+  for (auto& n : g_nodes) {
+    if (n.name != "bluetooth") continue;
+    Value* enc = nullptr;
+    for (auto& kv : n.props.dict) {
+      if (kv.first == "transport-encoding") {
+        enc = &kv.second;
+        break;
+      }
+    }
+    if (enc) {
+      enc->t = Value::kData;
+      enc->s.assign("\x0a\x00\x00\x00", 4);
+    } else {
+      Value v;
+      v.t = Value::kData;
+      v.s.assign("\x0a\x00\x00\x00", 4);
+      n.props.dict.emplace_back("transport-encoding", std::move(v));
+    }
+  }
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -660,6 +688,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  use_virtual_bluetooth();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
