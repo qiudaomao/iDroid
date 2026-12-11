@@ -51,6 +51,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow* g_window;
 static struct Layer* g_layer;
 static int g_left, g_top, g_width, g_height;  // the panel's rectangle on the surface
+static int g_transform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
 static int g_shown = 1;                       // the panel is on
 static float g_alpha = 0;                     // how much the layer shows (Java's boot animation is under it)
 static int64_t g_frames;                      // frames the host has sent, all told
@@ -62,8 +63,13 @@ static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static int g_size_changed;                     // the frames' size is not the one last told
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
-static float g_rate;      // the pictures a second the layer gets at most (0: not said)
-static float g_rate_set;  // what the layer was last told
+static float g_rate;        // the pictures a second the layer gets at most (0: not said)
+static float g_rate_set;    // what the layer was last told
+static int g_rate_active;   // 1 while frames are arriving; drops to 0 after 1s idle so VRR can ramp down
+
+// Idle threshold (ms) after the last presented frame before dropping the high-refresh vote so
+// Android's LTPO/VRR display controller can lower the panel refresh rate while the image is static.
+enum { kIdleVrrMs = 1000 };
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
@@ -85,14 +91,15 @@ static void set_rate(ASurfaceTransaction* t) {
     set_compat = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))
         dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameRate");
   }
-  if (!g_layer || g_rate == g_rate_set) return;
+  float target = g_rate_active ? g_rate : 0.0f;
+  if (!g_layer || target == g_rate_set) return;
   if (set_strategy) {
-    set_strategy(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
+    set_strategy(t, g_layer->control, target, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */,
                  1 /* ANATIVEWINDOW_CHANGE_FRAME_RATE_ALWAYS */);
-    g_rate_set = g_rate;
+    g_rate_set = target;
   } else if (set_compat) {
-    set_compat(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
-    g_rate_set = g_rate;
+    set_compat(t, g_layer->control, target, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+    g_rate_set = target;
   }
 }
 
@@ -154,7 +161,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     ARect source = {0, 0, (int32_t)width, (int32_t)height};
     ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
     if (g_width > 0 && g_height > 0)
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     struct Shown* shown = calloc(1, sizeof *shown);
     shown->generation = g_generation;
     shown->replaced = g_on_screen;
@@ -166,6 +173,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
+    g_rate_active = 1;
   }
   set_shown(t);
   ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
@@ -204,6 +212,28 @@ static void serve(int fd) {
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
   for (;;) {
+    pthread_mutex_lock(&g_lock);
+    int watch_idle = g_rate_active && g_rate > 0.0f && g_layer != NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (watch_idle) {
+      struct pollfd pfd = {fd, POLLIN, 0};
+      int pr = poll(&pfd, 1, kIdleVrrMs);
+      if (pr < 0 && errno == EINTR) continue;
+      if (pr == 0) {
+        pthread_mutex_lock(&g_lock);
+        if (g_rate_active) {
+          g_rate_active = 0;
+          if (g_layer && g_rate_set != 0.0f) {
+            ASurfaceTransaction* t = ASurfaceTransaction_create();
+            set_rate(t);
+            ASurfaceTransaction_apply(t);
+            ASurfaceTransaction_delete(t);
+          }
+        }
+        pthread_mutex_unlock(&g_lock);
+        continue;
+      }
+    }
     struct DisplayPacket p;
     char control[CMSG_SPACE(sizeof(int) * 4)];
     struct iovec iov = {&p, sizeof p};
@@ -330,6 +360,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_layer->control = control;
     g_layer->holds = 1;
   }
+  g_rate_active = 0;
   g_rate_set = 0;  // a new layer has no rate yet
   // The frame that was on the old layer went with it.
   if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq);
@@ -353,7 +384,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
-  if (g_layer && g_rate != g_rate_set) {
+  if (g_layer && g_rate_active && g_rate != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
     ASurfaceTransaction_apply(t);
@@ -362,20 +393,27 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   pthread_mutex_unlock(&g_lock);
 }
 
-// The panel's rectangle on the surface, in its pixels, and whether the panel is on.
+// The panel's rectangle on the surface, in its pixels, whether the panel is on, and its buffer transform.
 JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, jclass cls, jint left, jint top,
-                                                                   jint width, jint height, jboolean on) {
+                                                                   jint width, jint height, jboolean on,
+                                                                   jint transform) {
   (void)env;
   (void)cls;
+  int xform = ANATIVEWINDOW_TRANSFORM_IDENTITY;
+  if (transform == ANATIVEWINDOW_TRANSFORM_ROTATE_90 || transform == ANATIVEWINDOW_TRANSFORM_ROTATE_180 ||
+      transform == ANATIVEWINDOW_TRANSFORM_ROTATE_270) {
+    xform = transform;
+  }
   pthread_mutex_lock(&g_lock);
   g_left = left, g_top = top, g_width = width, g_height = height;
+  g_transform = xform;
   g_shown = on;
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     if (g_on_screen && g_width > 0 && g_height > 0) {
       ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
       ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     }
     set_shown(t);
     ASurfaceTransaction_apply(t);

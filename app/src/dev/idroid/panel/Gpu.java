@@ -63,10 +63,12 @@ final class Gpu {
      * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
      * two-plane blends it composites with).
      */
-    static List<String> start(Context c, File home) {
+    static List<String> start(Context c, File home, Device.Panel panel) {
+        File appFiles = c.getFilesDir();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
-        if (!host.exists() || new File(home, "no-gpu").exists()) return Collections.emptyList();
+        if (!host.exists() || new File(home, "no-gpu").exists() || new File(appFiles, "no-gpu").exists())
+            return Collections.emptyList();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
@@ -78,7 +80,7 @@ final class Gpu {
             boolean watch = Device.current(c) == Device.WATCH;
             boolean stuck = false;
             for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
-            for (boolean turnip : drivers(c, home)) {
+            for (boolean turnip : drivers(c, appFiles)) {
                 boolean small = pass == 1;
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -91,21 +93,20 @@ final class Gpu {
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
-                // them, and the identity says what the guest was told to draw. A watch's stay the
-                // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
-                if (Device.current(c) != Device.WATCH) {
-                    int[] panel = panel(home);
-                    if (panel != null)
-                        Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
+                // them, and the configured panel says what the guest was told to draw. A watch's
+                // stay the iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
+                if (!watch) {
+                    Collections.addAll(cmd, "--mode", panel.modeSpec());
                 }
                 Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
                 long from = log.length();
                 Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
+                    Log.i(TAG, "the GPU's host is up (" + Device.current(c).model + ", "
+                            + (turnip ? "Turnip" : "the device's driver")
                             + (small ? ", for the apps alone" : "") + ")");
-                    remember(c, home, turnip);
+                    remember(c, appFiles, turnip);
                     List<String> o = options(c, home);
                     if (small) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
@@ -134,7 +135,7 @@ final class Gpu {
     static Probe probe(Context c) {
         File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
         if (!host.exists()) return Probe.NO_HOST;
-        File home = Kernel.home(c);
+        File home = c.getFilesDir();
         File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
         log.delete();
@@ -288,7 +289,7 @@ final class Gpu {
         StringBuilder detail = new StringBuilder();
         // NO_HOST did not run the host or replace a log left by an earlier probe.
         if (outcome != Probe.NO_HOST) {
-            File log = new File(Kernel.home(c), "gpu-probe.log");
+            File log = new File(c.getFilesDir(), "gpu-probe.log");
             try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
                 byte[] b = new byte[(int) Math.min(r.length(), 65536)];
                 r.readFully(b);
@@ -323,12 +324,42 @@ final class Gpu {
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest.
-        float fastest = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
-        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        // Respect the configured refresh rate cap (Auto follows the active display mode up to
+        // 120 Hz, or 60 Hz in Android Power Saver, avoiding peak 144 Hz overdrive unless requested).
+        int hz = targetRefreshHz(c);
+        if (hz > 60) Collections.addAll(o, "--refresh", String.valueOf(hz));
         return o;
+    }
+
+    static int maxSupportedRefreshHz(Context c) {
+        float fastest = 60;
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        if (d != null) {
+            Display.Mode cur = d.getMode();
+            if (cur != null) fastest = Math.max(fastest, cur.getRefreshRate());
+            for (Display.Mode m : d.getSupportedModes()) {
+                if (cur == null || (m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight())) {
+                    fastest = Math.max(fastest, m.getRefreshRate());
+                }
+            }
+        }
+        return Math.max(60, Math.round(fastest));
+    }
+
+    /** Target refresh rate passed to ikernel (--refresh), balancing smoothness and battery life. */
+    static int targetRefreshHz(Context c) {
+        int maxHz = maxSupportedRefreshHz(c);
+        int pref = SettingsActivity.refreshCapHz(c);
+        if (pref == SettingsActivity.REFRESH_MAX) return maxHz;
+        if (pref > 0) return Math.min(pref, maxHz);
+        // Auto: drop to 60 Hz when Android Battery Saver is on; otherwise cap at 120 Hz
+        // (avoids peak 144 Hz overdrive; DisplayLink dynamically drops the layer frame-rate vote
+        // to 0 after 1s of stillness so Android VRR lowers the panel refresh rate at idle).
+        android.os.PowerManager pm = c.getSystemService(android.os.PowerManager.class);
+        if (pm != null && pm.isPowerSaveMode()) return 60;
+        return Math.min(120, maxHz);
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */

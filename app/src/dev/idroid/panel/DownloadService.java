@@ -29,8 +29,10 @@ public final class DownloadService extends Service {
 
     private static FirmwareDownload running;  // main thread; also while the install runs
     private static volatile FirmwareInstall installing;
+    private static volatile Device activeDevice;
     private static volatile boolean localRun;
     private static volatile boolean cancelled;
+    static Device activeDevice() { return activeDevice; }
     static boolean localRunning() { return localRun; }
     static void startLocal(Context c, Uri uri) {
         c.startForegroundService(new Intent(c, DownloadService.class).setAction(START).setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
@@ -69,6 +71,7 @@ public final class DownloadService extends Service {
         if (running != null) return START_NOT_STICKY;
         final FirmwareDownload d = new FirmwareDownload(this);
         running = d;
+        activeDevice = Device.current(this);
         final Uri local = intent == null ? null : intent.getData();
         localRun = local != null;
         cancelled = false;
@@ -93,6 +96,7 @@ public final class DownloadService extends Service {
                 main.post(() -> {
                     running = null;
                     installing = null;
+                    activeDevice = null;
                     localRun = false;
                     if (wake.isHeld()) wake.release();
                     if (wifi.isHeld()) wifi.release();

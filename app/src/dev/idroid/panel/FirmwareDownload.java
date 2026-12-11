@@ -78,16 +78,28 @@ final class FirmwareDownload {
     }
 
     static File dir(Context c) {
-        return new File(Kernel.home(c), "firmware");
+        return dir(c, Device.current(c));
+    }
+
+    static File dir(Context c, Device d) {
+        return new File(d.home(c), "firmware");
     }
 
     /** Where a member goes, whole and checked. */
     static File file(Context c, String member) {
-        return new File(dir(c), member.substring(member.lastIndexOf('/') + 1));
+        return file(c, Device.current(c), member);
+    }
+
+    static File file(Context c, Device d, String member) {
+        return new File(dir(c, d), member.substring(member.lastIndexOf('/') + 1));
     }
 
     private static File part(Context c, String member) {
-        return new File(file(c, member).getPath() + ".part");
+        return part(c, Device.current(c), member);
+    }
+
+    private static File part(Context c, Device d, String member) {
+        return new File(file(c, d, member).getPath() + ".part");
     }
 
     /**
@@ -95,7 +107,11 @@ final class FirmwareDownload {
      * whole, "I+N" for its first N bytes (where a stopped download left it).
      */
     private static File chunks(Context c, String member) {
-        return new File(file(c, member).getPath() + ".part.chunks");
+        return chunks(c, Device.current(c), member);
+    }
+
+    private static File chunks(Context c, Device d, String member) {
+        return new File(file(c, d, member).getPath() + ".part.chunks");
     }
 
     private static long chunkSize(long size, int i) {
@@ -107,7 +123,11 @@ final class FirmwareDownload {
      * without a list is one an earlier build wrote from its start, as far as its length.
      */
     private static long[] chunksGot(Context c, String member, long size) {
-        File part = part(c, member), list = chunks(c, member);
+        return chunksGot(c, Device.current(c), member, size);
+    }
+
+    private static long[] chunksGot(Context c, Device d, String member, long size) {
+        File part = part(c, d, member), list = chunks(c, d, member);
         long[] got = new long[(int) ((size + CHUNK - 1) / CHUNK)];
         if (!part.exists()) return got;
         if (!list.exists()) {
@@ -152,10 +172,15 @@ final class FirmwareDownload {
 
     /** How much is on the device: what the guide shows before a download starts again. */
     static long have(Context c) {
+        return have(c, Device.current(c));
+    }
+
+    static long have(Context c, Device d) {
         long n = 0;
-        for (String m : Device.current(c).members) {
-            long size = sizeOf(c, m);
-            n += file(c, m).exists() ? size : bytes(chunksGot(c, m, size));
+        for (int i = 0; i < d.members.length; i++) {
+            String m = d.members[i];
+            long size = d.sizes[i];
+            n += file(c, d, m).exists() ? size : bytes(chunksGot(c, d, m, size));
         }
         return n;
     }

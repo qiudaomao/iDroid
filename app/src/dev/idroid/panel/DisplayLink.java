@@ -15,6 +15,12 @@ final class DisplayLink {
     // after the replacement has attached (for example after installing an update).
     private static volatile PanelView owner;
 
+    /** ANativeWindowTransform values passed to SurfaceFlinger for hardware rotation. */
+    static final int TRANSFORM_IDENTITY = 0;
+    static final int TRANSFORM_ROTATE_90 = 4;
+    static final int TRANSFORM_ROTATE_180 = 3;
+    static final int TRANSFORM_ROTATE_270 = 7;
+
     /** Whether this device has it. */
     static final boolean LOADED = load();
 
@@ -34,9 +40,10 @@ final class DisplayLink {
         setSurface(surface);
     }
 
-    /** The panel's rectangle on that surface, and whether the panel is on. */
-    static synchronized void panel(PanelView view, int left, int top, int width, int height, boolean on) {
-        if (view == owner) setPanel(left, top, width, height, on);
+    /** The panel's rectangle on that surface, whether the panel is on, and its rotation transform. */
+    static synchronized void panel(PanelView view, int left, int top, int width, int height,
+                                   boolean on, int transform) {
+        if (view == owner) setPanel(left, top, width, height, on, transform);
     }
 
     /** How much the layer shows, from 0 (hidden: what is under it shows) to 1. */
@@ -82,7 +89,7 @@ final class DisplayLink {
 
     private static native long frameSizeNative();
 
-    private static native void setPanel(int left, int top, int width, int height, boolean on);
+    private static native void setPanel(int left, int top, int width, int height, boolean on, int transform);
 
     private DisplayLink() {}
 }

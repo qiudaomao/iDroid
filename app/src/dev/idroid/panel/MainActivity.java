@@ -3,26 +3,39 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.content.Context;
+import android.content.pm.ActivityInfo;
+import android.content.res.Configuration;
+import android.graphics.Insets;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Display;
+import android.view.DisplayCutout;
 import android.view.KeyEvent;
+import android.view.Surface;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
 
 /**
- * The iPhone (or the Apple Watch: Device) that runs on this device: boots it (Kernel) and shows its screen, on the whole
- * of this one's, with its sound. The Android volume keys are the phone's volume keys; there
- * is no side button (iOS is set not to lock: tools/fwprep/data.go).
+ * The iPhone, iPad, or Apple Watch (Device) that runs on this device: boots it (Kernel) and
+ * shows its screen, with its sound, haptics, and sensors. The Android volume keys are the
+ * guest's volume keys; there is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
 public final class MainActivity extends Activity {
+    static final String EXTRA_BOOT_DEVICE = "boot_device";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
 
+    private Device device;
     private PanelLink link;
     private AudioLink sound;
     private CameraLink camera;
@@ -34,7 +47,15 @@ public final class MainActivity extends Activity {
     private float sentVolume = -1;   // what the phone last told iOS
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
+    private FloatingNav floatingNav;
     private HomeReady homeReady;
+    private OrientationLink orientationLink;
+    private DisplayManager displayManager;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int displayId) { }
+        @Override public void onDisplayRemoved(int displayId) { }
+        @Override public void onDisplayChanged(int displayId) { updateOrientation(); }
+    };
     private boolean watch;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
@@ -58,12 +79,44 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (Setup.needed(this)) {  // a device not set up yet: the guide first
+        if (!Setup.baseReady(this)) {  // no device set up yet, or phantom limit active: the guide first
             startActivity(new android.content.Intent(this, SetupActivity.class));
             finish();
             return;
         }
-        BatteryLink.start(this);  // the phone's battery, for the iOS running here
+        String requestedModel = getIntent() != null ? getIntent().getStringExtra(EXTRA_BOOT_DEVICE) : null;
+        String action = getIntent() != null ? getIntent().getAction() : null;
+        Device runningDev = Kernel.runningDevice();
+        boolean scriptMode = new java.io.File(getFilesDir(), "setup-by-script").exists()
+                || new java.io.File(Kernel.home(this), "setup-by-script").exists();
+        if (requestedModel == null && runningDev == null && !scriptMode && !DownloadService.running()
+                && !Installer.ACTION.equals(action)) {
+            // Cold launch: show the OS boot menu so the user can choose iOS, iPadOS, or watchOS.
+            startActivity(new android.content.Intent(this, BootMenuActivity.class));
+            finish();
+            return;
+        }
+        Device target = requestedModel != null ? Device.fromModel(requestedModel)
+                : runningDev != null ? runningDev : Device.current(this);
+        if (!target.installed(this)) {
+            Device.select(this, target);
+            android.content.Intent next = requestedModel != null
+                    ? new android.content.Intent(this, SetupActivity.class)
+                            .putExtra(SetupActivity.EXTRA_INSTALL_ONLY, Setup.isDone(this))
+                    : new android.content.Intent(this,
+                            Setup.isDone(this) ? BootMenuActivity.class : SetupActivity.class);
+            startActivity(next);
+            finish();
+            return;
+        }
+        Device.select(this, target);
+        device = target;
+        watch = device == Device.WATCH;
+        setRequestedOrientation(watch ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+
+        BatteryLink.start(this);  // the phone's battery, for the guest running here
+        setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars and around a camera cutout, as the
         // phone's own panel goes around its.
@@ -73,12 +126,31 @@ public final class MainActivity extends Activity {
         audio = getSystemService(android.media.AudioManager.class);
         maxVolume = Math.max(1, audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC));
         panel = new PanelView(this);
-        link = new PanelLink(panel, this);
+        if (!watch) panel.setDefaultAspect(device.effectivePanel(this).aspect());
+        link = new PanelLink(panel, this, !watch);
         panel.setLink(link);
-        watch = Device.current(this) == Device.WATCH;
         // The watch's system has no daemon of ours to say its face is up (PanelView waits instead).
-        if (!watch) homeReady = new HomeReady(this, panel);
-        if (watch) setContentView(withWatchCase(panel)); else setContentView(panel);
+        if (watch) {
+            setContentView(withWatchCase(panel));
+        } else {
+            homeReady = new HomeReady(this, panel);
+            orientationLink = new OrientationLink(this, device, panel::setGuestOrientation);
+            displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            floatingNav = new FloatingNav(this, panel::pressHome, panel::pressAppSwitcher);
+            panel.setLayoutListener(floatingNav::setScreenBounds);
+            FrameLayout root = new FrameLayout(this);
+            root.addView(panel, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            root.addView(floatingNav, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                applyInsets(insets);
+                return insets;
+            });
+            applyDisplayMode();
+            setContentView(root);
+            root.requestApplyInsets();
+        }
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
         applyImmersiveMode();
         if (Build.VERSION.SDK_INT >= 34) followBackGestures();
@@ -90,6 +162,16 @@ public final class MainActivity extends Activity {
     @Override
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
+        String requestedModel = intent != null ? intent.getStringExtra(EXTRA_BOOT_DEVICE) : null;
+        if (requestedModel != null) {
+            Device next = Device.fromModel(requestedModel);
+            if (next != device && next.installed(this)) {
+                Device.select(this, next);
+                recreate();
+                return;
+            }
+        }
         Installer.handle(this, intent);
     }
 
@@ -208,7 +290,9 @@ public final class MainActivity extends Activity {
         }
         if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
             link.key(usage, e.getAction() == KeyEvent.ACTION_DOWN);
-        return true;
+        // Once VolumeLink has connected, iOS owns the HUD and syncs STREAM_MUSIC; before that,
+        // let Android also adjust STREAM_MUSIC so volume keys are never stuck unresponsive.
+        return watch || guestVolume >= 0 ? true : super.dispatchKeyEvent(e);
     }
 
     /** Draws into the display cutout so the iOS status bar renders edge-to-edge. */
@@ -278,9 +362,68 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyImmersiveMode();
+        updateOrientation();
+    }
+
+    @SuppressWarnings("deprecation")
+    private int currentDeviceOrientation() {
+        Display display = Build.VERSION.SDK_INT >= 30 ? getDisplay()
+                : getWindowManager().getDefaultDisplay();
+        if (display == null) return OrientationLink.PORTRAIT;
+        int rot = display.getRotation();
+        Display.Mode mode = display.getMode();
+        boolean naturalLandscape = mode != null && mode.getPhysicalWidth() > mode.getPhysicalHeight();
+        if (!naturalLandscape) {
+            switch (rot) {
+                case Surface.ROTATION_90: return OrientationLink.LANDSCAPE_LEFT;
+                case Surface.ROTATION_180: return OrientationLink.PORTRAIT_UPSIDE_DOWN;
+                case Surface.ROTATION_270: return OrientationLink.LANDSCAPE_RIGHT;
+                default: return OrientationLink.PORTRAIT;
+            }
+        } else {
+            switch (rot) {
+                case Surface.ROTATION_90: return OrientationLink.PORTRAIT;
+                case Surface.ROTATION_180: return OrientationLink.LANDSCAPE_RIGHT;
+                case Surface.ROTATION_270: return OrientationLink.PORTRAIT_UPSIDE_DOWN;
+                default: return OrientationLink.LANDSCAPE_LEFT;
+            }
+        }
+    }
+
+    private void updateOrientation() {
+        if (orientationLink != null) orientationLink.setDeviceOrientation(currentDeviceOrientation());
+    }
+
+    private void applyDisplayMode() {
+        if (watch || device == null || panel == null || floatingNav == null) return;
+        panel.setDefaultAspect(device.effectivePanel(this).aspect());
+        floatingNav.setNavEnabled(SettingsActivity.floatingPillEnabled(this, device));
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyInsets(WindowInsets insets) {
+        if (floatingNav == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
+            floatingNav.setCutoutInsets(cutout.top, cutout.left, cutout.right);
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            DisplayCutout dc = insets.getDisplayCutout();
+            int cTop = dc != null ? dc.getSafeInsetTop() : 0;
+            int cLeft = dc != null ? dc.getSafeInsetLeft() : 0;
+            int cRight = dc != null ? dc.getSafeInsetRight() : 0;
+            floatingNav.setCutoutInsets(cTop, cLeft, cRight);
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        applyDisplayMode();
+        updateOrientation();
     }
 
     @Override
@@ -304,9 +447,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (device == null) return;
         final android.content.Context app = getApplicationContext();
         final PanelLink startLink = link;
-        final AudioLink startSound = new AudioLink();
+        final AudioLink startSound = new AudioLink(this);
         sound = startSound;
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
@@ -317,21 +461,28 @@ public final class MainActivity extends Activity {
                 startSound.start(port + 1);
             }
             if (homeReady != null) homeReady.start();  // after the boot: a new one has removed what the last said
+            if (orientationLink != null) {
+                orientationLink.start();
+                updateOrientation();
+            }
             if (state == Kernel.State.FAILED)
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
                         app.getString(R.string.status_failed_detail));
             else if (first) {
                 panel.clearFailure();  // a first boot on its way is not the failure the last one left
-                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+                panel.setStatus(Device.current(app).words(app.getString(R.string.status_first_boot)).toString(),
+                        app.getString(R.string.status_first_boot_detail));
             }
             else if (Kernel.started())
                 panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
             if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
         }, "boot").start();
-        try { camera = new CameraLink(this); }
-        catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+        if (device == Device.PHONE) {
+            try { camera = new CameraLink(this); }
+            catch (java.io.IOException e) { android.util.Log.w("iDroidCamera", "Cannot serve camera", e); }
+        }
         haptics = HapticLink.open(this);
-        volume = new VolumeLink(new java.io.File(getFilesDir(), "volume.sock").getPath(), this::onGuestVolume);
+        volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(), this::onGuestVolume);
         volume.start();
         audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
@@ -339,6 +490,10 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        if (displayManager != null) {
+            displayManager.registerDisplayListener(displayListener, new Handler(Looper.getMainLooper()));
+        }
+        updateOrientation();
     }
 
     /**
@@ -434,17 +589,23 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
+        if (orientationLink != null) orientationLink.stop();
         if (camera != null) { camera.close(); camera = null; }
         if (haptics != null) { haptics.close(); haptics = null; }
         volumeHandler.removeCallbacks(volumePoll);
-        audio.unregisterAudioDeviceCallback(deviceCallback);
-        unregisterReceiver(ringerMode);
+        if (audio != null) audio.unregisterAudioDeviceCallback(deviceCallback);
+        if (device != null) {
+            try { unregisterReceiver(ringerMode); } catch (IllegalArgumentException ignored) { }
+        }
         if (volume != null) volume.stop();
         if (sound != null) sound.stop();
-        link.stop();
+        if (link != null) link.stop();
         if (homeReady != null) homeReady.stop();
-        link = new PanelLink(panel, this);
-        panel.setLink(link);
+        if (panel != null) {
+            link = new PanelLink(panel, this, !watch);
+            panel.setLink(link);
+        }
         super.onStop();
     }
 }

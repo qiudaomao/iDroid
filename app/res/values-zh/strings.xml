@@ -125,9 +125,53 @@
     <string name="local_cancel">取消准备</string>
     <string name="local_hint">请选择手机本地的原始 iPhone 14 IPSW。首次安装可能仍需联网获取少量 Apple 密钥数据。</string>
 
+    <!-- 启动菜单（BootMenuActivity）。 -->
+    <string name="boot_menu_title">iDroid</string>
+    <string name="boot_menu_subtitle">选择要启动的系统</string>
+    <string name="boot_ios_desc">iPhone 界面，配可拖拽半透明悬浮主屏幕与多任务按钮</string>
+    <string name="boot_ipados_desc">全屏平板界面，配可拖拽半透明悬浮主屏幕与多任务按钮</string>
+    <string name="boot_watch_desc">Apple Watch 界面，配表壳数码表冠与侧边按钮</string>
+    <string name="boot_status_running">运行中</string>
+    <string name="boot_status_installed">已安装</string>
+    <string name="boot_status_installing">安装中…</string>
+    <string name="boot_status_not_installed">未安装</string>
+    <string name="boot_start">启动 %1$s</string>
+    <string name="boot_resume">返回 %1$s</string>
+    <string name="boot_restart">重启 %1$s</string>
+    <string name="boot_install">下载并安装 %1$s（%2$s）</string>
+    <string name="boot_resume_install">继续安装 %1$s</string>
+    <string name="boot_view_progress">查看进度</string>
+    <string name="boot_res_auto">自动</string>
+    <string name="boot_res_native">原生</string>
+    <string name="boot_res_device">默认</string>
+    <string name="boot_res_custom">自定义</string>
+    <string name="boot_res_desc_native">%1$s @ %2$d ppi — Android 原生 1:1 像素（全屏）</string>
+    <string name="boot_res_desc_custom">%1$s — 点击“自定义”修改</string>
+    <string name="res_custom_title">自定义分辨率</string>
+    <string name="res_custom_hint">输入竖屏像素宽高（320–8192，自动对齐偶数），下次启动生效。</string>
+    <string name="res_custom_width">宽度</string>
+    <string name="res_custom_height">高度</string>
+
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
+    <string name="nav_home">主屏幕</string>
+    <string name="nav_switcher">多任务切换</string>
     <string name="settings_title">设置</string>
+    <string name="settings_boot_menu">切换系统 / 启动菜单</string>
+    <string name="settings_boot_menu_detail">当前：%1$s — 选择或安装 iOS / iPadOS / watchOS</string>
+    <string name="settings_floating_nav">悬浮导航按钮</string>
+    <string name="settings_floating_nav_on">开 — iOS 与 iPadOS 统一使用可拖拽主屏幕与多任务悬浮按钮</string>
+    <string name="settings_floating_nav_off">关 — 使用边缘手势与系统返回键</string>
+    <string name="settings_res">显示分辨率</string>
+    <string name="settings_res_auto">自动 — iPadOS 使用 Android 原生分辨率（%1$s），iOS 使用默认分辨率</string>
+    <string name="settings_res_native">原生 Android — %1$s（1:1 像素，重启系统生效）</string>
+    <string name="settings_res_device">设备默认 — iPhone 1170×2532 / iPad 1488×2266</string>
+    <string name="settings_res_custom">自定义 — %1$s（重启系统生效）</string>
+    <string name="settings_refresh">刷新率与省电</string>
+    <string name="settings_refresh_auto">自动 — 最高 %1$d Hz，静止自动降频（省电模式下 60 Hz）</string>
+    <string name="settings_refresh_60">60 Hz — 省电模式（最低 GPU 与屏幕功耗）</string>
+    <string name="settings_refresh_hz">%1$d Hz — 上限锁定，静止自动降频</string>
+    <string name="settings_refresh_max">最高 — %1$d Hz 峰值刷新率</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_device">设备</string>

@@ -35,15 +35,125 @@ public final class SettingsActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
+    private static final String UI_PREFS = "ui", KEY_NAV_MODE = "nav_mode", KEY_RES_MODE = "res_mode",
+            KEY_RES_W = "res_custom_w", KEY_RES_H = "res_custom_h", KEY_REFRESH = "refresh_hz";
+    private static final String MODE_FLOATING = "floating", MODE_OFF = "off";
+    static final String RES_AUTO = "auto", RES_NATIVE = "native", RES_DEVICE = "device", RES_CUSTOM = "custom";
+    static final int REFRESH_AUTO = 0, REFRESH_MAX = -1;
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
+
+    /**
+     * Unified floating navigation pill for iOS and iPadOS (disabled on Watch, which uses WatchCase).
+     * Defaults to enabled; legacy "auto"/"bezel"/"floating" prefs all resolve to enabled, while "off" disables it.
+     */
+    static boolean floatingPillEnabled(android.content.Context c, Device device) {
+        if (device == Device.WATCH) return false;
+        String pref = c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getString(KEY_NAV_MODE, MODE_FLOATING);
+        return !MODE_OFF.equals(pref);
+    }
+
+    static String resolutionMode(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getString(KEY_RES_MODE, RES_AUTO);
+    }
+
+    static void setResolutionMode(android.content.Context c, String mode) {
+        c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putString(KEY_RES_MODE, mode).apply();
+    }
+
+    static int customWidth(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getInt(KEY_RES_W, 0);
+    }
+
+    static int customHeight(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getInt(KEY_RES_H, 0);
+    }
+
+    static void setCustomResolution(android.content.Context c, int width, int height) {
+        int w = Math.max(320, Math.min(8192, Math.min(width, height))) & ~1;
+        int h = Math.max(320, Math.min(8192, Math.max(width, height))) & ~1;
+        c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_RES_MODE, RES_CUSTOM)
+                .putInt(KEY_RES_W, w)
+                .putInt(KEY_RES_H, h)
+                .apply();
+    }
+
+    static int refreshCapHz(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getInt(KEY_REFRESH, REFRESH_AUTO);
+    }
+
+    static void setRefreshCapHz(android.content.Context c, int hz) {
+        c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putInt(KEY_REFRESH, hz).apply();
+    }
+
+    static String resolutionStateKey(android.content.Context c) {
+        android.content.SharedPreferences sp = c.getSharedPreferences(UI_PREFS, MODE_PRIVATE);
+        return sp.getString(KEY_NAV_MODE, MODE_FLOATING) + "/"
+                + sp.getString(KEY_RES_MODE, RES_AUTO) + "/"
+                + sp.getInt(KEY_RES_W, 0) + "x" + sp.getInt(KEY_RES_H, 0) + "/"
+                + sp.getInt(KEY_REFRESH, REFRESH_AUTO);
+    }
+
+    /** Shows a dark dialog to enter any portrait W x H resolution (clamped to 320..8192, even). */
+    static void promptCustomResolution(Activity activity, Runnable onChanged) {
+        Device d = Device.current(activity);
+        if (d == Device.WATCH) d = Device.IPAD;
+        Device.Panel base = d.effectivePanel(activity);
+        int initW = customWidth(activity) >= 320 ? customWidth(activity) : base.width;
+        int initH = customHeight(activity) >= 320 ? customHeight(activity) : base.height;
+
+        float dp = activity.getResources().getDisplayMetrics().density;
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(Math.round(24 * dp), Math.round(16 * dp), Math.round(24 * dp), Math.round(8 * dp));
+
+        android.widget.EditText ew = new android.widget.EditText(activity);
+        ew.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        ew.setText(String.valueOf(initW));
+        ew.setHint(R.string.res_custom_width);
+        ew.setSelectAllOnFocus(true);
+
+        TextView times = new TextView(activity);
+        times.setText(" × ");
+        times.setTextSize(18);
+        times.setTextColor(GREY);
+
+        android.widget.EditText eh = new android.widget.EditText(activity);
+        eh.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        eh.setText(String.valueOf(initH));
+        eh.setHint(R.string.res_custom_height);
+        eh.setSelectAllOnFocus(true);
+
+        box.addView(ew, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        box.addView(times);
+        box.addView(eh, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+
+        new android.app.AlertDialog.Builder(activity, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(R.string.res_custom_title)
+                .setMessage(R.string.res_custom_hint)
+                .setView(box)
+                .setPositiveButton(android.R.string.ok, (dlg, which) -> {
+                    try {
+                        int w = Integer.parseInt(ew.getText().toString().trim());
+                        int h = Integer.parseInt(eh.getText().toString().trim());
+                        if (w >= 320 && h >= 320 && w <= 8192 && h <= 8192) {
+                            setCustomResolution(activity, w, h);
+                            if (onChanged != null) onChanged.run();
+                        }
+                    } catch (NumberFormatException ignored) { }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
 
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, logsDetail, navDetail, resDetail, refreshDetail;
     private boolean checking, collecting;
 
     @Override
@@ -123,7 +233,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = navDetail = resDetail = refreshDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -137,6 +247,14 @@ public final class SettingsActivity extends Activity {
     private void main() {
         title.setText(R.string.settings_title);
         LinearLayout g = group(null);
+        row(g, getString(R.string.settings_boot_menu),
+                getString(R.string.settings_boot_menu_detail, Device.current(this).system), v -> openBootMenu());
+        if (Device.current(this) != Device.WATCH) {
+            navDetail = row(g, getString(R.string.settings_floating_nav), navDetailText(), v -> toggleFloatingNav());
+            resDetail = row(g, getString(R.string.settings_res), resDetailText(), v -> cycleResMode());
+        }
+        refreshDetail = row(g, getString(R.string.settings_refresh), refreshDetailText(), v -> cycleRefreshMode());
+        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(getString(R.string.settings_device));
@@ -181,6 +299,7 @@ public final class SettingsActivity extends Activity {
                         Kernel.switchTo(app, d);
                         runOnUiThread(() -> {
                             startActivity(new android.content.Intent(app, MainActivity.class)
+                                    .putExtra(MainActivity.EXTRA_BOOT_DEVICE, d.model)
                                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                                             | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
                             finish();
@@ -268,6 +387,73 @@ public final class SettingsActivity extends Activity {
     }
 
     // ---- what the rows do ----
+
+    private void openBootMenu() {
+        startActivity(new android.content.Intent(this, BootMenuActivity.class));
+        finish();
+    }
+
+    private String navDetailText() {
+        return getString(floatingPillEnabled(this, Device.current(this))
+                ? R.string.settings_floating_nav_on : R.string.settings_floating_nav_off);
+    }
+
+    private void toggleFloatingNav() {
+        boolean next = !floatingPillEnabled(this, Device.current(this));
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_NAV_MODE, next ? MODE_FLOATING : MODE_OFF).apply();
+        if (navDetail != null) navDetail.setText(navDetailText());
+    }
+
+    private String resDetailText() {
+        String mode = resolutionMode(this);
+        Device.Panel nat = Device.IPAD.nativePanel(this);
+        String natStr = nat.width + "×" + nat.height;
+        if (RES_NATIVE.equals(mode)) return getString(R.string.settings_res_native, natStr);
+        if (RES_DEVICE.equals(mode)) return getString(R.string.settings_res_device);
+        if (RES_CUSTOM.equals(mode) && customWidth(this) >= 320)
+            return getString(R.string.settings_res_custom, customWidth(this) + "×" + customHeight(this));
+        return getString(R.string.settings_res_auto, natStr);
+    }
+
+    private void cycleResMode() {
+        String cur = resolutionMode(this);
+        if (RES_AUTO.equals(cur)) {
+            setResolutionMode(this, RES_NATIVE);
+        } else if (RES_NATIVE.equals(cur)) {
+            setResolutionMode(this, RES_DEVICE);
+        } else if (RES_DEVICE.equals(cur)) {
+            promptCustomResolution(this, () -> {
+                if (resDetail != null) resDetail.setText(resDetailText());
+            });
+            return;
+        } else {
+            setResolutionMode(this, RES_AUTO);
+        }
+        if (resDetail != null) resDetail.setText(resDetailText());
+    }
+
+    private String refreshDetailText() {
+        int cur = refreshCapHz(this);
+        int maxHz = Gpu.maxSupportedRefreshHz(this);
+        if (cur == REFRESH_AUTO) return getString(R.string.settings_refresh_auto, Math.min(120, maxHz));
+        if (cur == REFRESH_MAX) return getString(R.string.settings_refresh_max, maxHz);
+        if (cur == 60) return getString(R.string.settings_refresh_60);
+        return getString(R.string.settings_refresh_hz, Math.min(cur, maxHz));
+    }
+
+    private void cycleRefreshMode() {
+        int cur = refreshCapHz(this);
+        int maxHz = Gpu.maxSupportedRefreshHz(this);
+        int next;
+        if (cur == REFRESH_AUTO) next = 60;
+        else if (cur == 60) next = maxHz >= 90 ? 90 : REFRESH_AUTO;
+        else if (cur == 90) next = maxHz >= 120 ? 120 : REFRESH_AUTO;
+        else if (cur == 120) next = maxHz > 120 ? REFRESH_MAX : REFRESH_AUTO;
+        else next = REFRESH_AUTO;
+        setRefreshCapHz(this, next);
+        if (refreshDetail != null) refreshDetail.setText(refreshDetailText());
+    }
 
     private void checkUpdate() {
         if (checking) return;

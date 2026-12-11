@@ -62,8 +62,20 @@ final class Setup {
      */
     static boolean needed(Context c) {
         if (!Kernel.hasFirmware(c)) return true;
-        if (new File(Kernel.home(c), "setup-by-script").exists()) return false;
+        if (new File(Kernel.home(c), "setup-by-script").exists()
+                || new File(c.getFilesDir(), "setup-by-script").exists()) return false;
         return !prefs(c).getBoolean(DONE, false) || phantom(c) == Phantom.ON;
+    }
+
+    static boolean isDone(Context c) {
+        return prefs(c).getBoolean(DONE, false)
+                || new File(c.getFilesDir(), "setup-by-script").exists()
+                || new File(Kernel.home(c), "setup-by-script").exists();
+    }
+
+    /** Whether at least one device is installed and host prerequisites (phantom limit) are satisfied. */
+    static boolean baseReady(Context c) {
+        return Device.anyInstalled(c) && isDone(c) && phantom(c) != Phantom.ON;
     }
 
     static void markDone(Context c) {
@@ -75,7 +87,7 @@ final class Setup {
      * layout. SpringBoard writes IconState.plist once it reaches the Home Screen.
      */
     static boolean firstBoot(Context c) {
-        if (Device.current(c) != Device.PHONE) return false;  // no SpringBoard, and no such wait
+        if (Device.current(c) == Device.WATCH) return false;  // no SpringBoard, and no such wait
         return !new File(Kernel.home(c), "root/private/var/mobile/Library/SpringBoard/IconState.plist").exists();
     }
 

@@ -47,6 +47,7 @@ final class PanelLink {
 
     private final Listener listener;
     private final android.content.Context context;
+    private final boolean externalOrientation;
     private MotionSensors sensors;
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
@@ -57,16 +58,17 @@ final class PanelLink {
     private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
     private Thread reader, writer;
 
-    PanelLink(Listener listener, android.content.Context context) {
+    PanelLink(Listener listener, android.content.Context context, boolean externalOrientation) {
         this.listener = listener;
         this.context = context;
+        this.externalOrientation = externalOrientation;
     }
 
     synchronized void start(int port) {
         if (!running || started || port <= 0) return;
         this.port = port;
         started = true;
-        sensors = new MotionSensors(context, this);
+        sensors = new MotionSensors(context, this, externalOrientation);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();

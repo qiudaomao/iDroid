@@ -30,7 +30,7 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
-        if (Device.current(c) != Device.PHONE) {  // the daemons and the driver are built for iOS
+        if (Device.current(c) == Device.WATCH) {  // the daemons and the driver are built for iOS/iPadOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root);
@@ -43,7 +43,7 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root);
         registry(c, root);
-        camera(c, root);
+        if (Device.current(c) == Device.PHONE) camera(c, root);
     }
 
     private static void camera(Context c, File root) {

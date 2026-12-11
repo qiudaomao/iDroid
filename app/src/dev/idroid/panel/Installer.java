@@ -63,9 +63,10 @@ final class Installer {
     static void handle(Context c, Intent intent) {
         if (intent == null || !ACTION.equals(intent.getAction()) || intent.getClipData() == null) return;
         Context app = c.getApplicationContext();
-        // The iPhone's inbox, whatever device the app is by the time a file is unpacked: the
-        // installer daemon is the iPhone's (InstallActivity takes no file as another device).
-        File home = Device.PHONE.home(app);
+        // The active iOS/iPadOS device's inbox (InstallActivity rejects watchOS).
+        Device target = Device.current(app);
+        if (target == Device.WATCH) return;
+        File home = target.home(app);
         ClipData clip = intent.getClipData();
         for (int i = 0; i < clip.getItemCount(); i++) {
             Uri u = clip.getItemAt(i).getUri();

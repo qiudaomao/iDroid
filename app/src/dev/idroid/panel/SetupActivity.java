@@ -37,12 +37,14 @@ import java.util.Locale;
  * like. MainActivity opens it while Setup.needed says so.
  */
 public final class SetupActivity extends Activity {
+    static final String EXTRA_INSTALL_ONLY = "install_only";
     private enum Step { WELCOME, DEVICE, GPU, BACKGROUND, FIRMWARE, FIRST_BOOT }
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, AMBER = 0xFFFFB340,
             RED = 0xFFFF453A, CARD = 0xFF1C1C1E;
 
     private Step step = Step.WELCOME;
+    private boolean installOnly;
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView stepLabel, title;
     private LinearLayout body;
@@ -84,7 +86,10 @@ public final class SetupActivity extends Activity {
         bar.setPadding(0, dp(12), 0, 0);
         back = new Button(this);
         back.setText(R.string.back);
-        back.setOnClickListener(v -> go(Step.values()[step.ordinal() - 1]));
+        back.setOnClickListener(v -> {
+            if (installOnly && step == Step.FIRMWARE) finish();
+            else go(Step.values()[step.ordinal() - 1]);
+        });
         flat(back);
         bar.addView(back);
         bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
@@ -94,8 +99,9 @@ public final class SetupActivity extends Activity {
         root.addView(bar);
         setContentView(root);
 
+        installOnly = getIntent() != null && getIntent().getBooleanExtra(EXTRA_INSTALL_ONLY, false);
         if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
-        else if (DownloadService.running()) step = Step.FIRMWARE;
+        else if (DownloadService.running() || installOnly) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
@@ -508,7 +514,8 @@ public final class SetupActivity extends Activity {
         next.setEnabled(firmware);
         next.setOnClickListener(v -> {
             Setup.markDone(this);
-            startActivity(new Intent(this, MainActivity.class));
+            startActivity(new Intent(this, MainActivity.class)
+                    .putExtra(MainActivity.EXTRA_BOOT_DEVICE, Device.current(this).model));
             finish();
         });
     }

@@ -27,6 +27,9 @@ final class Kernel {
      */
     static volatile int panelPort = PanelLink.PORT;
     private static Process process;  // the first ikernel process (launchd), if this app process started it
+    private static Device runningDevice;
+    private static Device.Panel runningPanel;
+    private static int runningRefreshHz;
     private static volatile int generation;  // one more for each boot, to tell a watcher its boot is gone
     private static final Object bootLock = new Object();  // a boot beginning and a watcher reporting do not cross
 
@@ -44,34 +47,90 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
-    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    /** Whether a guest system is currently alive in this app process. */
+    static synchronized boolean isRunning() {
+        return process != null && process.isAlive();
+    }
+
+    /** Which device was last booted in this process (or null if none). */
+    static synchronized Device runningDevice() {
+        return isRunning() ? runningDevice : null;
+    }
+
+    /** Which panel resolution the currently running guest was booted with (or null if none). */
+    static synchronized Device.Panel runningPanel() {
+        return isRunning() ? runningPanel : null;
+    }
+
+    /** Refresh rate cap the currently running guest was booted with (or 0 if none). */
+    static synchronized int runningRefreshHz() {
+        return isRunning() ? runningRefreshHz : 0;
+    }
+
+    private static boolean matchesBootState(Context c, Device device, Device.Panel panel, int refreshHz) {
+        java.util.List<String> s = lines(new File(c.getFilesDir(), "boot.state"));
+        return s.size() >= 3 && s.get(0).equals(device.model)
+                && s.get(1).equals(panel.panelSpec())
+                && s.get(2).equals(String.valueOf(refreshHz));
+    }
+
+    private static void saveBootState(Context c, Device device, Device.Panel panel, int refreshHz) {
+        String text = device.model + "\n" + panel.panelSpec() + "\n" + refreshHz + "\n";
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(new File(c.getFilesDir(), "boot.state"))) {
+            out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write boot.state", e);
+        }
+    }
+
+    /** Boots the current device unless it is running already with the same panel & refresh cap. */
     static synchronized State boot(Context c) {
-        if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
+        Device device = Device.current(c);
+        if (!device.installed(c)) return State.NO_FIRMWARE;
+        Device.Panel panel = device.effectivePanel(c);
+        int refreshHz = Gpu.targetRefreshHz(c);
+        boolean same = runningDevice == device && panel.equals(runningPanel) && refreshHz == runningRefreshHz;
+        if (same && process != null && process.isAlive()) return State.RUNNING;
         panelPort = savedPort(c);  // of a system an earlier app process booted
-        if (panelAnswers()) return State.RUNNING;
+        if (process == null && panelAnswers() && matchesBootState(c, device, panel, refreshHz)) {
+            runningDevice = device;
+            runningPanel = panel;
+            runningRefreshHz = refreshHz;
+            return State.RUNNING;
+        }
         synchronized (bootLock) {
-            killAll();  // what is left of a boot that no longer serves the panel
+            killAll();  // what is left of a boot that no longer serves the panel or had another config
+            process = null;
+            runningDevice = null;
+            runningPanel = null;
+            runningRefreshHz = 0;
             ++generation;  // a watcher of the last boot's end belongs to that one, not this
         }
-        File home = home(c);
+        File home = device.home(c);
         java.util.List<String> extra = lines(new File(home, "ikernel.args"));
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
+        if (device != Device.WATCH) OrientationLink.forget(c, device);
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        if (device != Device.WATCH) {
+            cmd.add("--panel");
+            cmd.add(panel.panelSpec());
+            cmd.add("--device");
+            cmd.add(device.deviceSpec());
+        }
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean phone = Device.current(c) == Device.PHONE;
-        java.util.List<String> gpu = Gpu.start(c, home);
+        boolean iosLike = device != Device.WATCH;
+        java.util.List<String> gpu = Gpu.start(c, home, panel);
         cmd.addAll(gpu);
-        if (phone && gpu.isEmpty()) {
+        if (iosLike && gpu.isEmpty()) {
             // Drawn on the CPU, going Home from an app can abort backboardd ("found !=
             // slist->end ()", push_surface, ogl-context.cpp, under
             // CA::OGL::AsynchronousNode::retain_surface), and SpringBoard starts again. It
@@ -98,7 +157,11 @@ final class Kernel {
                     .start();
             panelPort = port;
             savePort(c, port);
-            Log.i(TAG, "booted: " + ikernel);
+            runningDevice = device;
+            runningPanel = panel;
+            runningRefreshHz = refreshHz;
+            saveBootState(c, device, panel, refreshHz);
+            Log.i(TAG, "booted " + device.model + " (" + panel.panelSpec() + ", " + refreshHz + " Hz): " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
             Log.e(TAG, "cannot start ikernel", e);
@@ -204,6 +267,10 @@ final class Kernel {
         if (process == null) panelPort = savedPort(c);
         killAll();
         process = null;
+        runningDevice = null;
+        runningPanel = null;
+        runningRefreshHz = 0;
+        new File(c.getFilesDir(), "boot.state").delete();
         // The processes are ending, not ended: until the old system's panel link is gone a
         // boot would take it for a running system of the new device and start nothing.
         long deadline = android.os.SystemClock.uptimeMillis() + PANEL_GONE_MS;
@@ -216,6 +283,9 @@ final class Kernel {
     static synchronized void shutdown() {
         killAll();
         process = null;
+        runningDevice = null;
+        runningPanel = null;
+        runningRefreshHz = 0;
     }
 
     /**

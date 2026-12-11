@@ -32,13 +32,15 @@ final class MotionSensors implements SensorEventListener {
 
     private final SensorManager manager;
     private final PanelLink link;
+    private final boolean externalOrientation;  // true when OrientationLink owns device orientation
     private final Sensor[] sensors = new Sensor[4];
     private final int[] micros = new int[6];  // what each is on at; 0: off
     private final HandlerThread thread = new HandlerThread("motion-sensors");
     private final Handler handler;
 
-    MotionSensors(Context context, PanelLink link) {
+    MotionSensors(Context context, PanelLink link, boolean externalOrientation) {
         this.link = link;
+        this.externalOrientation = externalOrientation;
         manager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
         sensors[ACCELEROMETER] = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         sensors[GYRO] = first(Sensor.TYPE_GYROSCOPE_UNCALIBRATED, Sensor.TYPE_GYROSCOPE);
@@ -69,7 +71,7 @@ final class MotionSensors implements SensorEventListener {
             if (rate != null) manager.registerListener(motion, rate, at, handler);
             if (userAcceleration != null) manager.registerListener(motion, userAcceleration, at, handler);
         } else if (sensor == ORIENTATION) {
-            if (gravity == null) return;
+            if (externalOrientation || gravity == null) return;
             if (micros[sensor] != 0) manager.unregisterListener(orientation);
             micros[sensor] = us;
             held = 0;
