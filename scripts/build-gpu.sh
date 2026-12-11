@@ -128,7 +128,7 @@ build_bundle_macos() {
     local SRC=$RVG/guest/bundle OUT=$GPU_OUT/bundle-macos B=$GPU_OUT/bundle-macos/reims-graphics.bundle
     make -C "$SRC" ARCH=arm64e PACKAGE_ARCHS="arm64e arm64" -j"${JOBS:-10}" package
     rm -rf "$B" && mkdir -p "$OUT"
-    cp -R "$SRC/build/reims-graphics.bundle" "$B"
+    cp -R "$SRC/build/package/reims-graphics.bundle" "$B"
     codesign --force --deep --sign - "$B"
     echo "built $B (macOS universal arm64e+arm64)"
 }
