@@ -61,8 +61,13 @@ static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
-static float g_rate;      // the pictures a second the layer gets at most (0: not said)
-static float g_rate_set;  // what the layer was last told
+static float g_rate;        // the pictures a second the layer gets at most (0: not said)
+static float g_rate_set;    // what the layer was last told
+static int g_rate_active;   // 1 while frames are arriving; drops to 0 after kIdleVrrMs so VRR can ramp down
+
+// Idle threshold (ms) after the last presented frame before dropping the layer's high-refresh vote
+// so Android's LTPO/VRR display controller can lower the panel refresh rate while the image is static.
+enum { kIdleVrrMs = 1000 };
 
 // The layer's frame rate goes with the next transaction where it changed (g_lock held). The
 // call is Android 11's, looked up: this library loads from 10.
@@ -74,9 +79,10 @@ static void set_rate(ASurfaceTransaction* t) {
     set = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t))dlsym(RTLD_DEFAULT,
                                                                                  "ASurfaceTransaction_setFrameRate");
   }
-  if (!set || !g_layer || g_rate == g_rate_set) return;
-  set(t, g_layer->control, g_rate, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
-  g_rate_set = g_rate;
+  float target = (g_rate_active && g_shown) ? g_rate : 0.0f;
+  if (!set || !g_layer || target == g_rate_set) return;
+  set(t, g_layer->control, target, 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT */);
+  g_rate_set = target;
 }
 
 static void send_released(int fd, uint32_t seq) {
@@ -148,6 +154,7 @@ static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int 
     g_on_screen = 1;
     g_on_screen_seq = seq;
     g_frame_width = width, g_frame_height = height;
+    g_rate_active = 1;
   }
   set_shown(t);
   ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
@@ -172,6 +179,28 @@ static void serve(int fd) {
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
   for (;;) {
+    pthread_mutex_lock(&g_lock);
+    int watch_idle = g_rate_active && g_shown && g_rate > 0.0f && g_layer != NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (watch_idle) {
+      struct pollfd pfd = {fd, POLLIN, 0};
+      int pr = poll(&pfd, 1, kIdleVrrMs);
+      if (pr < 0 && errno == EINTR) continue;
+      if (pr == 0) {
+        pthread_mutex_lock(&g_lock);
+        if (g_rate_active) {
+          g_rate_active = 0;
+          if (g_layer && g_rate_set != 0.0f) {
+            ASurfaceTransaction* t = ASurfaceTransaction_create();
+            set_rate(t);
+            ASurfaceTransaction_apply(t);
+            ASurfaceTransaction_delete(t);
+          }
+        }
+        pthread_mutex_unlock(&g_lock);
+        continue;
+      }
+    }
     struct DisplayPacket p;
     char control[CMSG_SPACE(sizeof(int) * 4)];
     struct iovec iov = {&p, sizeof p};
@@ -230,8 +259,9 @@ static void serve(int fd) {
   g_client = -1;
   ++g_generation;
   g_on_screen = 0;
+  g_rate_active = 0;
   forget_buffers();
-  apply(NULL, 0, 0, -1, 0);  // the layer hides: what is under it shows
+  apply(NULL, 0, 0, -1, 0);  // the layer hides and clears its frame-rate vote
   pthread_mutex_unlock(&g_lock);
   close(fd);
   LOGI("display link: the host is gone");
@@ -276,6 +306,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_layer->control = control;
     g_layer->holds = 1;
   }
+  g_rate_active = 0;
   g_rate_set = 0;  // a new layer has no rate yet
   // The frame that was on the old layer went with it.
   if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq);
@@ -299,7 +330,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setFrameRate(JNIEnv* en
   (void)cls;
   pthread_mutex_lock(&g_lock);
   g_rate = hz;
-  if (g_layer && g_rate != g_rate_set) {
+  float target = (g_rate_active && g_shown) ? g_rate : 0.0f;
+  if (g_layer && target != g_rate_set) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
     set_rate(t);
     ASurfaceTransaction_apply(t);
@@ -324,6 +356,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
       ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
     }
     set_shown(t);
+    set_rate(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
   }

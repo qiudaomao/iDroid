@@ -20,6 +20,7 @@ import java.net.Socket;
  */
 final class Kernel {
     private static final String TAG = "iDroid";
+    private static final String BOOT_REFRESH_FILE = "boot.refresh";
     private static Process process;  // the first ikernel process (launchd), if this app process started it
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
@@ -35,13 +36,15 @@ final class Kernel {
         return new File(home(c), "root/sbin/launchd").exists();
     }
 
-    /** Boots iOS unless it is running already (from this or an earlier app process). */
+    /** Boots iOS unless it is already running with the same refresh cap preference. */
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
-        if (panelAnswers()) return State.RUNNING;
-        killAll();  // what is left of a boot that no longer serves the panel
         File home = home(c);
+        int refreshPref = SettingsActivity.refreshCapHz(c);
+        boolean sameConfig = readBootRefresh(home) == refreshPref;
+        if (sameConfig && process != null && process.isAlive()) return State.RUNNING;
+        if (sameConfig && panelAnswers()) return State.RUNNING;
+        killAll();  // what is left of a previous boot, or one with a different refresh rate cap
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
@@ -74,6 +77,7 @@ final class Kernel {
                     .redirectErrorStream(true)
                     .redirectOutput(new File(home, "ikernel.log"))
                     .start();
+            writeBootRefresh(home, refreshPref);
             Log.i(TAG, "booted: " + ikernel);
             return State.RUNNING;
         } catch (IOException e) {
@@ -98,6 +102,25 @@ final class Kernel {
             Log.w(TAG, "cannot read " + f, e);
         }
         return args;
+    }
+
+    private static int readBootRefresh(File home) {
+        File f = new File(home, BOOT_REFRESH_FILE);
+        if (!f.exists()) return SettingsActivity.REFRESH_AUTO;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+            String line = r.readLine();
+            return line != null ? Integer.parseInt(line.trim()) : SettingsActivity.REFRESH_AUTO;
+        } catch (IOException | NumberFormatException e) {
+            return SettingsActivity.REFRESH_AUTO;
+        }
+    }
+
+    private static void writeBootRefresh(File home, int pref) {
+        try (java.io.FileWriter w = new java.io.FileWriter(new File(home, BOOT_REFRESH_FILE))) {
+            w.write(pref + "\n");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot record boot refresh cap", e);
+        }
     }
 
     /** Powers the phone off: ends every guest process. */

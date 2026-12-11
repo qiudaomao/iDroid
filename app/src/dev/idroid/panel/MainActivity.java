@@ -208,6 +208,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (panel != null) panel.refreshDisplayRate();
     }
 
     @Override
@@ -242,7 +243,7 @@ public final class MainActivity extends Activity {
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
         }, "boot").start();
         link.start();
-        sound = new AudioLink();
+        sound = new AudioLink(this);
         sound.start();
     }
 

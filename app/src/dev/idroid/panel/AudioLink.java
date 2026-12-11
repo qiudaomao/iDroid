@@ -2,14 +2,20 @@
 
 package dev.idroid.panel;
 
+import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
 
 import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -17,14 +23,23 @@ import java.nio.ByteOrder;
  * The client end of ikernel's audio link (kernel/hostlink.h): what the phone's speaker
  * plays, played on this device. The link is up once the phone's audio server is, and sends
  * samples only while something plays there. Reconnects for as long as it runs.
+ *
+ * Keeps the AudioTrack paused and the socket blocking with no timeout while silent so Android's
+ * AudioFlinger mixer and DSP can sleep with zero periodic wakeups, resuming on the first packet.
  */
 final class AudioLink {
     static final int PORT = PanelLink.PORT + 1;
     private static final int FORMAT = 0x55414449;  // 'IDAU'
+    private static final int IDLE_TIMEOUT_MS = 1500;
 
+    private final AudioManager audioManager;
     private volatile boolean running = true;
     private volatile Socket socket;
     private Thread thread;
+
+    AudioLink(Context context) {
+        this.audioManager = (AudioManager) context.getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
+    }
 
     void start() {
         thread = new Thread(this::run, "audio-link");
@@ -37,30 +52,56 @@ final class AudioLink {
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        thread.interrupt();
+        if (thread != null) thread.interrupt();
+    }
+
+    /** Reads one full packet, returning false if the peer stayed silent for IDLE_TIMEOUT_MS on a boundary. */
+    private boolean readPacket(InputStream in, byte[] buf) throws IOException {
+        int off = 0;
+        while (off < buf.length) {
+            try {
+                int n = in.read(buf, off, buf.length - off);
+                if (n < 0) throw new EOFException();
+                off += n;
+            } catch (SocketTimeoutException e) {
+                if (off == 0) return false;
+                if (!running) throw e;
+            }
+        }
+        return true;
     }
 
     private void run() {
         byte[] header = new byte[16];
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
+        AudioFocusRequest focusReq = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(false)
+                .setOnAudioFocusChangeListener(change -> { })
+                .build();
         while (running) {
             AudioTrack track = null;
+            boolean hasFocus = false;
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
                 s.setTcpNoDelay(true);
                 socket = s;
-                DataInputStream in = new DataInputStream(s.getInputStream());
+                InputStream rawIn = s.getInputStream();
+                DataInputStream in = new DataInputStream(rawIn);
                 in.readFully(header);
                 ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
                 int magic = h.getInt(), rate = h.getInt(), channels = h.getInt(), bits = h.getInt();
                 if (magic != FORMAT || bits != 16 || channels < 1 || channels > 2 || rate < 8000 || rate > 192000)
                     throw new IOException("unexpected format");
+                // Block indefinitely while silent (zero timer wakeups); arm IDLE_TIMEOUT_MS only while streaming.
+                s.setSoTimeout(0);
                 int frame = channels * 2;
                 int mask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
                 int tenth = rate / 10 * frame;  // bytes in 100 ms
                 track = new AudioTrack.Builder()
-                        .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                        .setAudioAttributes(attrs)
                         .setAudioFormat(new AudioFormat.Builder()
                                 .setSampleRate(rate).setChannelMask(mask)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
@@ -68,15 +109,43 @@ final class AudioLink {
                                 AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)))
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build();
-                track.play();
                 byte[] samples = new byte[tenth / 10];  // 10 ms
                 final int target = rate * 8 / 100;      // frames the track should have ahead: 80 ms
                 byte[] cushion = new byte[target * frame];  // that much silence
                 float level = 0;                        // frames it has, averaged over half a second
                 int written = 0;                        // frames given to it (wraps, as its position does)
                 int playing = rate;                     // the rate it plays at
+                boolean active = false;                 // AudioTrack is playing (paused & flushed while silent)
                 while (running) {
-                    in.readFully(samples);
+                    if (!readPacket(rawIn, samples)) {
+                        if (active) {
+                            track.pause();
+                            track.flush();
+                            active = false;
+                            if (hasFocus && audioManager != null) {
+                                audioManager.abandonAudioFocusRequest(focusReq);
+                                hasFocus = false;
+                            }
+                            s.setSoTimeout(0);
+                            level = 0;
+                        }
+                        continue;
+                    }
+                    if (!active) {
+                        s.setSoTimeout(IDLE_TIMEOUT_MS);
+                        if (!hasFocus && audioManager != null) {
+                            audioManager.requestAudioFocus(focusReq);
+                            hasFocus = true;
+                        }
+                        if (playing != rate) {
+                            track.setPlaybackRate(rate);
+                            playing = rate;
+                        }
+                        track.play();
+                        active = true;
+                        written = track.getPlaybackHeadPosition();
+                        level = 0;
+                    }
                     int ahead = written - track.getPlaybackHeadPosition();
                     if (ahead <= 0) {
                         // Sound starts, or the track ran dry: samples arrive a cycle of the
@@ -84,12 +153,17 @@ final class AudioLink {
                         // start, or it would run dry at every late cycle from here on.
                         written += Math.max(0, track.write(cushion, 0, cushion.length)) / frame;
                         level = target;
-                    } else if (ahead * frame + in.available() > 3 * tenth) {
+                    } else if (ahead * frame + rawIn.available() > 3 * tenth) {
                         // Far behind (the track was held up): what is over 100 ms is lost,
                         // rather than the sound staying late.
-                        int skip = Math.min(in.available(), ahead * frame + in.available() - tenth);
+                        int avail = rawIn.available();
+                        int skip = Math.min(avail, ahead * frame + avail - tenth);
                         skip -= skip % frame;
-                        while (skip > 0) skip -= in.skipBytes(Math.min(skip, samples.length));
+                        while (skip > 0) {
+                            int n = rawIn.read(samples, 0, Math.min(skip, samples.length));
+                            if (n <= 0) break;
+                            skip -= n;
+                        }
                     }
                     // The phone's clock and this device's are not one (the emulator's differ
                     // by a thousandth): the track plays up to half a percent slower or
@@ -110,6 +184,7 @@ final class AudioLink {
             } finally {
                 socket = null;
                 if (track != null) track.release();
+                if (hasFocus && audioManager != null) audioManager.abandonAudioFocusRequest(focusReq);
             }
             try {
                 Thread.sleep(500);

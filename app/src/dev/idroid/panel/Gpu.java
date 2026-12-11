@@ -245,12 +245,40 @@ final class Gpu {
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1");
-        // iOS draws as often as this screen refreshes at its fastest.
-        float fastest = 0;
-        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
-        if (d != null) for (Display.Mode m : d.getSupportedModes()) fastest = Math.max(fastest, m.getRefreshRate());
-        if (Math.round(fastest) > 60) Collections.addAll(o, "--refresh", String.valueOf(Math.round(fastest)));
+        // Respect the configured refresh rate cap (Auto caps at 120 Hz and drops to 60 Hz in
+        // Android Battery Saver, avoiding peak 144+ Hz overdrive unless explicitly requested).
+        int hz = targetRefreshHz(c);
+        if (hz > 60) Collections.addAll(o, "--refresh", String.valueOf(hz));
         return o;
+    }
+
+    /** Highest refresh rate supported by the active display at its current physical resolution. */
+    static int maxSupportedRefreshHz(Context c) {
+        float fastest = 60;
+        DisplayManager dm = c.getSystemService(DisplayManager.class);
+        Display d = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        if (d != null) {
+            Display.Mode cur = d.getMode();
+            if (cur != null) fastest = Math.max(fastest, cur.getRefreshRate());
+            for (Display.Mode m : d.getSupportedModes()) {
+                if (cur == null || (m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight())) {
+                    fastest = Math.max(fastest, m.getRefreshRate());
+                }
+            }
+        }
+        return Math.max(60, Math.round(fastest));
+    }
+
+    /** Target refresh rate passed to ikernel (--refresh), balancing smoothness and battery life. */
+    static int targetRefreshHz(Context c) {
+        int maxHz = maxSupportedRefreshHz(c);
+        int pref = SettingsActivity.refreshCapHz(c);
+        if (pref == SettingsActivity.REFRESH_MAX) return maxHz;
+        if (pref > 0) return Math.min(pref, maxHz);
+        android.os.PowerManager pm = c.getSystemService(android.os.PowerManager.class);
+        if (pm != null && pm.isPowerSaveMode()) return 60;
+        return Math.min(120, maxHz);
     }
 
     /** The bundle's files out of the package into `to`, where they differ. */

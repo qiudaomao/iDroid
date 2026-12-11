@@ -124,6 +124,11 @@
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->
     <string name="settings_title">设置</string>
+    <string name="settings_refresh">刷新率与省电</string>
+    <string name="settings_refresh_auto">自动 — 最高 %1$d Hz，静止自动降频（省电模式降为 60 Hz）</string>
+    <string name="settings_refresh_60">60 Hz — 省电模式（最低 GPU 与屏幕功耗）</string>
+    <string name="settings_refresh_hz">%1$d Hz — 上限锁定，静止自动降频</string>
+    <string name="settings_refresh_max">最高 — %1$d Hz 峰值刷新率</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
     <string name="settings_feedback">反馈问题</string>

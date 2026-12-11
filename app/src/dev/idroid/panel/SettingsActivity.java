@@ -35,15 +35,25 @@ public final class SettingsActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
+    private static final String UI_PREFS = "ui", KEY_REFRESH = "refresh_hz";
+    static final int REFRESH_AUTO = 0, REFRESH_MAX = -1;
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
+
+    static int refreshCapHz(android.content.Context c) {
+        return c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getInt(KEY_REFRESH, REFRESH_AUTO);
+    }
+
+    static void setRefreshCapHz(android.content.Context c, int hz) {
+        c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putInt(KEY_REFRESH, hz).apply();
+    }
 
     private Page page = Page.MAIN;
     private String textAsset;  // the TEXT page's: an asset of the APK (the licenses)
     private TextView back, title;
     private LinearLayout body;
     private ScrollView scroll;
-    private TextView updateDetail, logsDetail;
+    private TextView updateDetail, logsDetail, refreshDetail;
     private boolean checking, collecting;
 
     @Override
@@ -123,7 +133,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
-        updateDetail = logsDetail = null;
+        updateDetail = logsDetail = refreshDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -136,7 +146,12 @@ public final class SettingsActivity extends Activity {
 
     private void main() {
         title.setText(R.string.settings_title);
-        LinearLayout g = group(null);
+        LinearLayout g;
+        if (Gpu.maxSupportedRefreshHz(this) > 60) {
+            g = group(null);
+            refreshDetail = row(g, getString(R.string.settings_refresh), refreshDetailText(), v -> cycleRefreshMode());
+        }
+        g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
         g = group(null);
@@ -226,6 +241,28 @@ public final class SettingsActivity extends Activity {
     }
 
     // ---- what the rows do ----
+
+    private String refreshDetailText() {
+        int pref = refreshCapHz(this);
+        int target = Gpu.targetRefreshHz(this);
+        if (pref == 60) return getString(R.string.settings_refresh_60);
+        if (pref == 90 || pref == 120) return getString(R.string.settings_refresh_hz, target);
+        if (pref == REFRESH_MAX) return getString(R.string.settings_refresh_max, target);
+        return getString(R.string.settings_refresh_auto, target);
+    }
+
+    private void cycleRefreshMode() {
+        int cur = refreshCapHz(this);
+        int maxHz = Gpu.maxSupportedRefreshHz(this);
+        int next;
+        if (cur == REFRESH_AUTO) next = 60;
+        else if (cur == 60) next = maxHz >= 90 ? 90 : REFRESH_AUTO;
+        else if (cur == 90) next = maxHz >= 120 ? 120 : REFRESH_AUTO;
+        else if (cur == 120) next = maxHz > 120 ? REFRESH_MAX : REFRESH_AUTO;
+        else next = REFRESH_AUTO;
+        setRefreshCapHz(this, next);
+        if (refreshDetail != null) refreshDetail.setText(refreshDetailText());
+    }
 
     private void checkUpdate() {
         if (checking) return;

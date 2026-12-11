@@ -126,6 +126,11 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Settings</string>
+    <string name="settings_refresh">Refresh rate &amp; battery</string>
+    <string name="settings_refresh_auto">Auto — up to %1$d Hz with idle VRR drop (60 Hz in Battery Saver)</string>
+    <string name="settings_refresh_60">60 Hz — Battery saver (lowest GPU &amp; panel draw)</string>
+    <string name="settings_refresh_hz">%1$d Hz — capped with idle VRR drop</string>
+    <string name="settings_refresh_max">Max — %1$d Hz peak refresh rate</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
     <string name="settings_feedback">Report a problem</string>
