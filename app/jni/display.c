@@ -410,7 +410,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   g_shown = on;
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
-    if (g_on_screen && g_width > 0 && g_height > 0) {
+    if (g_on_screen && g_frame_width > 0 && g_frame_height > 0 && g_width > 0 && g_height > 0) {
       ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
       ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
       ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);

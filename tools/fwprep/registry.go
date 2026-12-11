@@ -514,9 +514,16 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	drop(tree, "dispext0")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
+	// Advertise a single full-frame plane with no hardware blending/YUV/rotation overlays so
+	// QuartzCore always composites video, subtitles, and UI into the full panel framebuffer
+	// instead of detaching a sub-frame video surface to a second hardware plane.
 	if disp0 := find(tree, "disp0"); disp0 != nil {
-		props := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}
+		props := append(vDict{
+			{"IOClass", vStr("IOMobileFramebufferShim")},
+			{"IOProviderClass", vStr("AppleARMIODevice")},
+			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")},
+			{"IOMFBDisplayExternal", vBool(false)},
+		}, iomfbSinglePlaneProps()...)
 		if ipad {
 			// CoreBrightness on LCD iPads looks up a service with backlight-control=true during
 			// display container startup; without it Display(id: 1) fails to start and
@@ -714,9 +721,25 @@ func makeRegistry(devicetree, out string, camera bool) error {
 	return os.WriteFile(out, serializeRegistry(nodeValue(buildRegistry(dt, camera))), 0o644)
 }
 
+// Properties on IOMobileFramebufferShim telling QuartzCore that the virtual display has one
+// full-frame RGB plane with no hardware multi-plane overlays, YUV scanout, or display-pipe
+// rotation (so video layers are composited with UI at the proper aspect ratio instead of being
+// detached into a sub-frame overlay plane).
+func iomfbSinglePlaneProps() vDict {
+	return vDict{
+		{"IOMFBNumLayers", vDict{{"FullFrameRequired", vU32(1)}, {"MaxNumLayers", vU32(1)}}},
+		{"IOMFBBlendDisabledKey", vBool(true)},
+		{"IOMFBRGBMultiPlaneSupportKey", vBool(false)},
+		{"IOMFBYUV420UnSupported", vBool(true)},
+		{"IOMFBYUVPackedUnSupported", vBool(true)},
+		{"IOMFBYUVSupportKey", vBool(false)},
+		{"IOMFBSupportsRotation", vBool(false)},
+	}
+}
+
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "8\n"
+const registryVersion = "9\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -765,7 +788,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

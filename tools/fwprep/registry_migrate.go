@@ -114,15 +114,37 @@ func maxRegistryID(v value) uint64 {
 	return uint64(maxID)
 }
 
+func migrateIomfb(v value) {
+	node, children, ok := registryNodes(v)
+	if !ok {
+		return
+	}
+	if class, _ := node.get("class"); class == vStr("IOMobileFramebufferShim") {
+		if rawProps, _ := node.get("props"); rawProps != nil {
+			if props, ok := rawProps.(vDict); ok {
+				for _, kv := range iomfbSinglePlaneProps() {
+					props.set(kv.k, kv.v)
+				}
+				node.set("props", props)
+			}
+		}
+	}
+	for _, child := range children {
+		migrateIomfb(child)
+	}
+}
+
 // Legacy local IPSW installs only have the generated registry. Replace or add the
-// battery service and add the motion sensors' and the ringer's services under AppleARMPE
-// while preserving every other registry entry.
+// battery service, add the motion sensors' and the ringer's services under AppleARMPE,
+// and advertise single-plane capabilities on IOMobileFramebufferShim while preserving
+// every other registry entry.
 func migrateRegistry(dir string) error {
 	path := filepath.Join(dir, registryFile)
 	v, err := readRegistry(path)
 	if err != nil {
 		return err
 	}
+	migrateIomfb(v)
 	_, children, _ := registryNodes(v)
 	for _, child := range children {
 		platform, services, ok := registryNodes(child)

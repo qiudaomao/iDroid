@@ -65,10 +65,12 @@ typedef kern_return_t (*GetInterfaceOrientationFn)(mach_port_t port, int* outOri
 static SetDeviceOrientationFn gSetDeviceOrientation;
 static SpringBoardPortFn gSpringBoardPort;
 static GetInterfaceOrientationFn gGetInterfaceOrientation;
+static dispatch_queue_t gOrientQueue;
 static int gEffectiveOrientToken = -1;
 static int gLastPublishedUiOrient = 0;
+static uint64_t gOrientGen = 0;
 
-static void writeAtomicString(const char* path, const char* content) {
+static bool writeAtomicString(const char* path, const char* content) {
   mkdir(kIdroidDir, 0755);
   mkdir(kOrientDir, 0755);
   char part[256];
@@ -77,11 +79,16 @@ static void writeAtomicString(const char* path, const char* content) {
   size_t len = strlen(content);
   bool written = fd >= 0 && write(fd, content, len) == (ssize_t)len;
   if (fd >= 0 && close(fd) != 0) written = false;
-  if (!written || rename(part, path) != 0)
+  if (!written || rename(part, path) != 0) {
     NSLog(@"%s: %s", path, strerror(errno));
+    return false;
+  }
+  return true;
 }
 
-static void publishUiOrientation(void) {
+// All orientation reads/writes and backboardd queries are serialized on gOrientQueue so
+// overlapping notifications cannot race on gLastPublishedUiOrient or orient/ui.part.
+static void publishUiOrientationOnQueue(bool force) {
   int ui = 0;
   kern_return_t kr = -1;
   if (gSpringBoardPort && gGetInterfaceOrientation) {
@@ -91,15 +98,22 @@ static void publishUiOrientation(void) {
   uint64_t eff = 0;
   if (gEffectiveOrientToken != -1) notify_get_state(gEffectiveOrientToken, &eff);
   int chosen = (kr == KERN_SUCCESS && ui >= 1 && ui <= 4) ? ui : (eff >= 1 && eff <= 4 ? (int)eff : 1);
-  if (chosen == gLastPublishedUiOrient) return;
-  gLastPublishedUiOrient = chosen;
+  if (!force && chosen == gLastPublishedUiOrient) return;
   char buf[8];
   snprintf(buf, sizeof buf, "%d\n", chosen);
-  writeAtomicString(kUiOrientation, buf);
-  NSLog(@"orientation: ui=%d (kr=%d) effective=%llu -> published=%d", ui, kr, (unsigned long long)eff, chosen);
+  if (writeAtomicString(kUiOrientation, buf)) {
+    gLastPublishedUiOrient = chosen;
+    NSLog(@"orientation: ui=%d (kr=%d) effective=%llu -> published=%d", ui, kr, (unsigned long long)eff, chosen);
+  }
 }
 
-static void applyDeviceOrientation(void) {
+static void schedulePublishConfirmationOnQueue(uint64_t gen, int64_t delayMs) {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), gOrientQueue, ^{
+    if (gen == gOrientGen) publishUiOrientationOnQueue(false);
+  });
+}
+
+static void applyDeviceOrientationOnQueue(void) {
   if (!gSetDeviceOrientation) return;
   int fd = open(kDeviceOrientation, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return;
@@ -110,11 +124,13 @@ static void applyDeviceOrientation(void) {
   int orient = atoi(buf);
   if (orient < 1 || orient > 4) return;
   gSetDeviceOrientation(orient);
-  NSLog(@"orientation: set device orientation %d", orient);
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)),
-                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                   publishUiOrientation();
-                 });
+  uint64_t gen = ++gOrientGen;
+  NSLog(@"orientation: set device orientation %d (gen %llu)", orient, (unsigned long long)gen);
+  // SpringBoard's rotation transition can finish after the initial backboardd notification;
+  // re-query at 150 ms, 400 ms, and 900 ms (unless superseded by a newer orientation change).
+  schedulePublishConfirmationOnQueue(gen, 150);
+  schedulePublishConfirmationOnQueue(gen, 400);
+  schedulePublishConfirmationOnQueue(gen, 900);
 }
 
 static void* orientationThreadMain(void* arg) {
@@ -128,7 +144,9 @@ static void* orientationThreadMain(void* arg) {
   }
   int fd = open(kOrientationWake, O_RDWR | O_CLOEXEC);
   while (true) {
-    applyDeviceOrientation();
+    dispatch_async(gOrientQueue, ^{
+      applyDeviceOrientationOnQueue();
+    });
     char buf[64];
     if (fd < 0) sleep(2);
     else if (read(fd, buf, sizeof buf) < 0 && errno != EINTR) sleep(1);
@@ -137,6 +155,7 @@ static void* orientationThreadMain(void* arg) {
 }
 
 static void watchOrientation(void) {
+  gOrientQueue = dispatch_queue_create("dev.idroid.orient", DISPATCH_QUEUE_SERIAL);
   void* bbs = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
   if (bbs) gSetDeviceOrientation = (SetDeviceOrientationFn)dlsym(bbs, "BKSHIDServicesSetDeviceOrientationForAutomation");
   void* sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
@@ -147,15 +166,16 @@ static void watchOrientation(void) {
   NSLog(@"orientation: bridge ready (setDev=%p, sbPort=%p, getUI=%p)",
         gSetDeviceOrientation, gSpringBoardPort, gGetInterfaceOrientation);
 
-  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-  notify_register_dispatch("com.apple.backboardd.orientation", &gEffectiveOrientToken, q, ^(int t) {
+  notify_register_dispatch("com.apple.backboardd.orientation", &gEffectiveOrientToken, gOrientQueue, ^(int t) {
     (void)t;
-    publishUiOrientation();
+    publishUiOrientationOnQueue(false);
+    schedulePublishConfirmationOnQueue(gOrientGen, 250);
   });
   static int uiToken;
-  notify_register_dispatch("com.apple.backboardd.deviceinterfaceorientation", &uiToken, q, ^(int t) {
+  notify_register_dispatch("com.apple.backboardd.deviceinterfaceorientation", &uiToken, gOrientQueue, ^(int t) {
     (void)t;
-    publishUiOrientation();
+    publishUiOrientationOnQueue(false);
+    schedulePublishConfirmationOnQueue(gOrientGen, 250);
   });
 
   pthread_t t;
@@ -175,12 +195,15 @@ static void watchHome(void) {
     (void)t;
     writeAtomicString(kHomeReady, "1\n");
     NSLog(@"the Home Screen is up");
-    applyDeviceOrientation();
-    publishUiOrientation();
+    dispatch_async(gOrientQueue, ^{
+      gLastPublishedUiOrient = 0;
+      applyDeviceOrientationOnQueue();
+      publishUiOrientationOnQueue(true);
+    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                     applyDeviceOrientation();
-                     publishUiOrientation();
+                   gOrientQueue, ^{
+                     applyDeviceOrientationOnQueue();
+                     publishUiOrientationOnQueue(false);
                    });
   });
 }

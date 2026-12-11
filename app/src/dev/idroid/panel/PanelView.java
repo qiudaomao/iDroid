@@ -51,7 +51,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Runnable idleDisplayMode = this::checkIdleDisplayMode;
     private static final long IDLE_VRR_MS = 1500;
     private float defaultAspect;       // guarded by lock
-    private int guestOrientation = OrientationLink.PORTRAIT;  // guarded by lock
+    // desiredGuestOrientation: latest UI orientation reported by OrientationLink.
+    // laidOutOrientation: the exact orientation `screen` was laid out for, so placeLayer(),
+    // draw(), and sendNormalized() can never pair a new transform with an old screen rect.
+    private int desiredGuestOrientation = OrientationLink.PORTRAIT;  // guarded by lock
+    private int laidOutOrientation = OrientationLink.PORTRAIT;       // guarded by lock
     /**
      * A watch: its panel is small, as a watch's is, with round corners, in a case (WatchCase).
      * It is drawn a whole number of times its own pixels, the most that leaves WATCH_FILL of
@@ -212,8 +216,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (watch || orientation < OrientationLink.PORTRAIT || orientation > OrientationLink.LANDSCAPE_RIGHT) return;
         boolean changed;
         synchronized (lock) {
-            changed = guestOrientation != orientation;
-            guestOrientation = orientation;
+            changed = desiredGuestOrientation != orientation || laidOutOrientation != orientation;
+            desiredGuestOrientation = orientation;
         }
         if (changed) {
             post(() -> {
@@ -396,10 +400,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         boolean landscape;
         int panelWidth = 0, panelHeight = 0;
         long hostSize = 0;  // the host's, where the layout is made for it
+        int orient;
         synchronized (lock) {
             portraitAspect = defaultAspect;
-            landscape = !watch && (guestOrientation == OrientationLink.LANDSCAPE_LEFT
-                    || guestOrientation == OrientationLink.LANDSCAPE_RIGHT);
+            orient = watch ? OrientationLink.PORTRAIT : desiredGuestOrientation;
+            landscape = !watch && (orient == OrientationLink.LANDSCAPE_LEFT
+                    || orient == OrientationLink.LANDSCAPE_RIGHT);
             if (frame != null) {
                 portraitAspect = (float) frame.getWidth() / frame.getHeight();
                 panelWidth = frame.getWidth();
@@ -437,6 +443,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         float left = (width - w) / 2, top = (height - h) / 2;
         synchronized (lock) {
             screen.set(left, top, left + w, top + h);
+            laidOutOrientation = orient;
             outline.rewind();
             if (watch) outline.addRoundRect(screen, w * WATCH_CORNER, w * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
@@ -521,7 +528,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             t = Math.round(screen.top);
             w = Math.round(screen.width());
             h = Math.round(screen.height());
-            transform = watch ? DisplayLink.TRANSFORM_IDENTITY : transformFor(guestOrientation);
+            transform = watch ? DisplayLink.TRANSFORM_IDENTITY : transformFor(laidOutOrientation);
             alpha = shown(SystemClock.uptimeMillis());
         }
         // A failure keeps the layer hidden here too: a relayout or a power update must not
@@ -565,16 +572,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                         // the GPU's layer is over it and fades in instead (placeLayer), the animation
                         // whole under it.
                         if (frame != null && panelOn && shown > 0) {
-                            if (watch || guestOrientation == OrientationLink.PORTRAIT) {
+                            if (watch || laidOutOrientation == OrientationLink.PORTRAIT) {
                                 c.drawBitmap(frame, null, screen, bitmapPaint);
                             } else {
                                 c.save();
                                 float cx = screen.centerX(), cy = screen.centerY();
-                                float deg = guestOrientation == OrientationLink.LANDSCAPE_LEFT ? -90f
-                                        : guestOrientation == OrientationLink.LANDSCAPE_RIGHT ? 90f : 180f;
+                                float deg = laidOutOrientation == OrientationLink.LANDSCAPE_LEFT ? -90f
+                                        : laidOutOrientation == OrientationLink.LANDSCAPE_RIGHT ? 90f : 180f;
                                 c.rotate(deg, cx, cy);
-                                boolean swap = guestOrientation == OrientationLink.LANDSCAPE_LEFT
-                                        || guestOrientation == OrientationLink.LANDSCAPE_RIGHT;
+                                boolean swap = laidOutOrientation == OrientationLink.LANDSCAPE_LEFT
+                                        || laidOutOrientation == OrientationLink.LANDSCAPE_RIGHT;
                                 float rw = swap ? screen.height() : screen.width();
                                 float rh = swap ? screen.width() : screen.height();
                                 rotatedDst.set(cx - rw * 0.5f, cy - rh * 0.5f, cx + rw * 0.5f, cy + rh * 0.5f);
@@ -917,7 +924,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         sx = Math.max(0f, Math.min(1f, sx));
         sy = Math.max(0f, Math.min(1f, sy));
         int orient;
-        synchronized (lock) { orient = watch ? OrientationLink.PORTRAIT : guestOrientation; }
+        synchronized (lock) { orient = watch ? OrientationLink.PORTRAIT : laidOutOrientation; }
         float u, v;
         switch (orient) {
             case OrientationLink.PORTRAIT_UPSIDE_DOWN:

@@ -51,10 +51,16 @@ public final class MainActivity extends Activity {
     private HomeReady homeReady;
     private OrientationLink orientationLink;
     private DisplayManager displayManager;
+    private final Handler orientHandler = new Handler(Looper.getMainLooper());
+    private final Runnable delayedOrientSync = () -> updateOrientation(false);
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
         @Override public void onDisplayRemoved(int displayId) { }
-        @Override public void onDisplayChanged(int displayId) { updateOrientation(); }
+        @Override public void onDisplayChanged(int displayId) {
+            if (displayId != Display.DEFAULT_DISPLAY) return;
+            updateOrientation(false);
+            scheduleOrientationConfirm();
+        }
     };
     private boolean watch;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
@@ -365,7 +371,8 @@ public final class MainActivity extends Activity {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         applyImmersiveMode();
-        updateOrientation();
+        updateOrientation(false);
+        scheduleOrientationConfirm();
     }
 
     @SuppressWarnings("deprecation")
@@ -394,7 +401,16 @@ public final class MainActivity extends Activity {
     }
 
     private void updateOrientation() {
-        if (orientationLink != null) orientationLink.setDeviceOrientation(currentDeviceOrientation());
+        updateOrientation(false);
+    }
+
+    private void updateOrientation(boolean force) {
+        if (orientationLink != null) orientationLink.setDeviceOrientation(currentDeviceOrientation(), force);
+    }
+
+    private void scheduleOrientationConfirm() {
+        orientHandler.removeCallbacks(delayedOrientSync);
+        orientHandler.postDelayed(delayedOrientSync, 120);
     }
 
     private void applyDisplayMode() {
@@ -423,7 +439,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         applyImmersiveMode();
         applyDisplayMode();
-        updateOrientation();
+        updateOrientation(true);
     }
 
     @Override
@@ -491,9 +507,9 @@ public final class MainActivity extends Activity {
         else registerReceiver(ringerMode, ringer);
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
         if (displayManager != null) {
-            displayManager.registerDisplayListener(displayListener, new Handler(Looper.getMainLooper()));
+            displayManager.registerDisplayListener(displayListener, orientHandler);
         }
-        updateOrientation();
+        updateOrientation(true);
     }
 
     /**
@@ -589,6 +605,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        orientHandler.removeCallbacks(delayedOrientSync);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (orientationLink != null) orientationLink.stop();
         if (camera != null) { camera.close(); camera = null; }

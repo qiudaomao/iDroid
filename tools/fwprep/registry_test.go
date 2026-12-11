@@ -344,4 +344,88 @@ func TestBuildRegistryIPad(t *testing.T) {
 	if idx < 0 || bl != vBool(true) {
 		t.Fatalf("backlight-control = %#v (idx %d), want true", bl, idx)
 	}
+	layers, idx := disp0.children[0].props.get("IOMFBNumLayers")
+	if idx < 0 {
+		t.Fatal("missing IOMFBNumLayers on IOMobileFramebufferShim")
+	}
+	ld, ok := layers.(vDict)
+	if !ok {
+		t.Fatalf("IOMFBNumLayers = %T, want vDict", layers)
+	}
+	if maxLayers, i := ld.get("MaxNumLayers"); i < 0 || maxLayers != vU32(1) {
+		t.Fatalf("MaxNumLayers = %#v (idx %d), want 1", maxLayers, i)
+	}
+	if fullFrame, i := ld.get("FullFrameRequired"); i < 0 || fullFrame != vU32(1) {
+		t.Fatalf("FullFrameRequired = %#v (idx %d), want 1", fullFrame, i)
+	}
+}
+
+func TestMigrateRegistryAddsIomfbSinglePlane(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dt := &dtNode{
+		props: []dtProp{{name: "name", value: []byte("device-tree\x00")}},
+		children: []*dtNode{{
+			props:    []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+			children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("disp0\x00")}}}},
+		}},
+	}
+	legacy := buildRegistry(dt, false)
+	// Strip single-plane properties to simulate an older version 8 registry without a kept tree.
+	var strip func(n *regNode)
+	strip = func(n *regNode) {
+		if n.class == "IOMobileFramebufferShim" {
+			for _, kv := range iomfbSinglePlaneProps() {
+				n.props.del(kv.k)
+			}
+		}
+		for _, c := range n.children {
+			strip(c)
+		}
+	}
+	strip(legacy)
+	if err := os.WriteFile(filepath.Join(dir, registryFile), serializeRegistry(nodeValue(legacy)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, registryStamp), []byte("8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("refresh: made=%v err=%v", made, err)
+	}
+	migrated, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	var check func(v value)
+	check = func(v value) {
+		node, children, ok := registryNodes(v)
+		if !ok {
+			return
+		}
+		if cls, _ := node.get("class"); cls == vStr("IOMobileFramebufferShim") {
+			found = true
+			rawProps, _ := node.get("props")
+			props := rawProps.(vDict)
+			layers, i := props.get("IOMFBNumLayers")
+			if i < 0 {
+				t.Fatal("IOMFBNumLayers missing after migration")
+			}
+			ld := layers.(vDict)
+			if maxL, j := ld.get("MaxNumLayers"); j < 0 || maxL != vU32(1) {
+				t.Fatalf("migrated MaxNumLayers = %#v, want 1", maxL)
+			}
+		}
+		for _, c := range children {
+			check(c)
+		}
+	}
+	check(migrated)
+	if !found {
+		t.Fatal("IOMobileFramebufferShim not found after migration")
+	}
 }

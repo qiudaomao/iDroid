@@ -57,7 +57,7 @@ final class OrientationLink {
     private final Listener listener;
     private FileObserver observer;
     private int lastDeviceOrient = 0;
-    private int lastUiOrient = PORTRAIT;
+    private int lastUiOrient = 0;
 
     OrientationLink(Context c, Device device, Listener listener) {
         this.dir = dir(c, device);
@@ -68,15 +68,17 @@ final class OrientationLink {
     synchronized void start() {
         stop();
         dir.mkdirs();
+        // Reset cached UI state so restarting or rebooting always re-syncs PanelView.
+        lastUiOrient = 0;
         observer = new FileObserver(dir.getPath(),
                 FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE) {
             @Override
             public void onEvent(int event, String path) {
-                if (UI_NAME.equals(path)) readUiOrientation();
+                if (UI_NAME.equals(path)) readUiOrientation(false);
             }
         };
         observer.startWatching();
-        readUiOrientation();
+        readUiOrientation(true);
         if (lastDeviceOrient >= 1 && lastDeviceOrient <= 4) {
             final int o = lastDeviceOrient;
             writer.execute(() -> writeDeviceOrientation(o));
@@ -89,8 +91,12 @@ final class OrientationLink {
     }
 
     synchronized void setDeviceOrientation(int orientation) {
+        setDeviceOrientation(orientation, false);
+    }
+
+    synchronized void setDeviceOrientation(int orientation, boolean force) {
         if (orientation < 1 || orientation > 4) return;
-        if (orientation == lastDeviceOrient) return;
+        if (!force && orientation == lastDeviceOrient) return;
         lastDeviceOrient = orientation;
         final int o = orientation;
         writer.execute(() -> writeDeviceOrientation(o));
@@ -127,23 +133,43 @@ final class OrientationLink {
         }
     }
 
-    private void readUiOrientation() {
+    private void readUiOrientation(boolean defaultPortraitIfMissing) {
         File f = new File(dir, UI_NAME);
-        if (!f.isFile()) return;
+        if (!f.isFile()) {
+            if (defaultPortraitIfMissing) deliverUiOrientation(PORTRAIT);
+            return;
+        }
+        int orient = parseOrientFile(f);
+        if (orient < 1 || orient > 4) {
+            // Transient race with guest write/rename: retry once shortly after.
+            writer.execute(() -> {
+                try { Thread.sleep(30); } catch (InterruptedException ignored) { }
+                int retry = parseOrientFile(f);
+                if (retry >= 1 && retry <= 4) deliverUiOrientation(retry);
+            });
+            return;
+        }
+        deliverUiOrientation(orient);
+    }
+
+    private static int parseOrientFile(File f) {
         try (FileInputStream in = new FileInputStream(f)) {
             byte[] buf = new byte[16];
             int n = in.read(buf);
-            if (n <= 0) return;
+            if (n <= 0) return 0;
             String s = new String(buf, 0, n, StandardCharsets.US_ASCII).trim();
-            int orient = Integer.parseInt(s);
-            if (orient < 1 || orient > 4) return;
-            synchronized (this) {
-                if (orient == lastUiOrient) return;
-                lastUiOrient = orient;
-            }
-            Log.i(TAG, "guest UI orientation -> " + orient);
-            listener.onUiOrientation(orient);
+            return Integer.parseInt(s);
         } catch (IOException | NumberFormatException ignored) {
+            return 0;
         }
+    }
+
+    private void deliverUiOrientation(int orient) {
+        synchronized (this) {
+            if (orient == lastUiOrient) return;
+            lastUiOrient = orient;
+        }
+        Log.i(TAG, "guest UI orientation -> " + orient);
+        listener.onUiOrientation(orient);
     }
 }

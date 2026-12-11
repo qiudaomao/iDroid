@@ -2570,7 +2570,30 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
-          for (int l = 1; l <= 4 && !swap.surface; ++l) swap.surface = ids[l];
+          int active_layers = 0;
+          for (int l = 1; l <= 4; ++l) {
+            if (!ids[l]) continue;
+            if (!swap.surface) swap.surface = ids[l];
+            ++active_layers;
+          }
+          // If QuartzCore still submits a multi-layer swap (e.g. an un-migrated root with a
+          // detached sub-frame video layer in slot 0 and the compositor surface in slot 1),
+          // prefer the full-panel surface so we do not stretch a sub-frame overlay over the panel.
+          if (active_layers > 1) {
+            for (int l = 1; l <= 4; ++l) {
+              if (!ids[l]) continue;
+              iosurface::Props lay;
+              void* base = nullptr;
+              if (iosurface::hold(ids[l], &lay, &base)) {
+                const bool full = lay.width == kPanelWidth && lay.height == kPanelHeight;
+                iosurface::unhold(ids[l]);
+                if (full) {
+                  swap.surface = ids[l];
+                  break;
+                }
+              }
+            }
+          }
           if (inband.size() >= 0x2d0) {
             for (int slot = 0; slot < 5; ++slot) {
               uint32_t ports[2];
