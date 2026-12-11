@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/personality.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -42,7 +44,7 @@ namespace {
 
 void usage() {
   fprintf(stderr,
-          "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
+          "usage: ikernel --root DIR [--os ios|ipados|macos] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
           "[--scratch DIR] [--battery-socket PATH] "
           "/guest/program [args...]\n");
@@ -82,6 +84,7 @@ int main(int argc, char** argv) {
     sigaction(SIGSYS, &sa, nullptr);
   }
   const char* root = nullptr;
+  const char* os_mode = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
@@ -95,6 +98,7 @@ int main(int argc, char** argv) {
   int i = 1;
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    else if (!strcmp(argv[i], "--os") && i + 1 < argc) os_mode = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if (!strcmp(argv[i], "--guest-env") && i + 1 < argc && proc::g_nguest_env < 16)
@@ -170,6 +174,44 @@ int main(int argc, char** argv) {
     size_t slash = d.find_last_of('/');
     if (slash != std::string::npos) d.resize(slash);
     hostlink::g_volume_socket = strdup((d + "/volume.sock").c_str());
+
+    bool macos = false;
+    if (os_mode) {
+      if (!strcmp(os_mode, "macos")) macos = true;
+      else if (strcmp(os_mode, "ios") && strcmp(os_mode, "ipados")) usage();
+    } else {
+      char htest[path::kMax];
+      if ((path::resolve("/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e",
+                         true, htest) == 0 && access(htest, R_OK) == 0) ||
+          (path::resolve("/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e",
+                         true, htest) == 0 && access(htest, R_OK) == 0)) {
+        macos = true;
+      }
+    }
+    if (macos) {
+      // macOS xzone_malloc reserves a fixed 24 GiB range at 0x7180000000..0x7780000000.
+      // On 39-bit Android (TASK_SIZE = 512 GiB), mmap ASLR can place Bionic's scudo/vdso
+      // inside 0x72..0x77. Re-exec once with ADDR_NO_RANDOMIZE so host mappings pack at
+      // 0x7de6e00000..0x8000000000, then reserve guest VA before shm::init() takes 8 GiB.
+      constexpr uint64_t kNeedHi = 0x7a00000000ull;
+      void* probe = mmap(reinterpret_cast<void*>(vm::kGuestLo), kNeedHi - vm::kGuestLo, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+      if (probe == reinterpret_cast<void*>(vm::kGuestLo)) {
+        munmap(probe, kNeedHi - vm::kGuestLo);
+      } else {
+        int pers = personality(0xffffffffu);
+        if (pers >= 0 && !(pers & ADDR_NO_RANDOMIZE)) {
+          if (personality(static_cast<unsigned long>(pers) | ADDR_NO_RANDOMIZE) >= 0) {
+            execv("/proc/self/exe", argv);
+          }
+        }
+      }
+      trap::set_macos(true);
+      vm::set_macos(true);
+      vm::reserve_all();
+      path::load_firmlinks();
+      ILOG(kLoad, "OS personality: macOS");
+    }
   }
   {
     // A boot starts with no POSIX shared memory objects.

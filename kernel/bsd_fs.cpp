@@ -64,10 +64,35 @@ const Mount kMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
+const Mount kMacMounts[] = {
+    {"/", "apfs", "com.apple.os.update-0000000000000000@/dev/disk0s1s1", 0x1 | 0x1000 | 0x4000 | 0x8000 | 0x800000 | 0x40000000, 0x1000001},
+    {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
+    {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000002},
+    {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
+    {"/System/Volumes/Preboot/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+    {"/System/Volumes/VM", "apfs", "/dev/disk0s1s4", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
+    {"/System/Volumes/Update", "apfs", "/dev/disk0s1s5", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000006},
+    {"/System/Volumes/iSCPreboot", "apfs", "/dev/disk1s1", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000007},
+    {"/System/Volumes/xarts", "apfs", "/dev/disk1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000008},
+    {"/System/Volumes/Hardware", "apfs", "/dev/disk1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000009},
+};
+
+const Mount* active_mounts(int* count) {
+  if (is_macos()) {
+    *count = static_cast<int>(sizeof kMacMounts / sizeof kMacMounts[0]);
+    return kMacMounts;
+  }
+  *count = static_cast<int>(sizeof kMounts / sizeof kMounts[0]);
+  return kMounts;
+}
+
 const Mount& mount_of(const char* guest) {
-  const Mount* best = &kMounts[0];
+  int count = 0;
+  const Mount* mounts = active_mounts(&count);
+  const Mount* best = &mounts[0];
   size_t best_len = 1;
-  for (const auto& m : kMounts) {
+  for (int i = 0; i < count; ++i) {
+    const auto& m = mounts[i];
     size_t n = strlen(m.on);
     if (n > best_len && strncmp(guest, m.on, n) == 0 && (guest[n] == 0 || guest[n] == '/')) {
       best = &m;
@@ -75,6 +100,19 @@ const Mount& mount_of(const char* guest) {
     }
   }
   return *best;
+}
+
+// Resolves the mount from the host path when available so macOS firmlinks
+// (e.g. /private/var -> /System/Volumes/Data/private/var) report the Data volume.
+const Mount& mount_of_resolved(const char* host_path, const char* guest_path) {
+  if (host_path) {
+    size_t rl = path::root_len();
+    if (rl && strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl]))
+      return mount_of(host_path[rl] ? host_path + rl : "/");
+    if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4]))
+      return mount_of("/dev");
+  }
+  return mount_of(guest_path);
 }
 
 void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
@@ -100,6 +138,10 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   strncpy(reinterpret_cast<char*>(out + 72), m.type, 15);
   strncpy(reinterpret_cast<char*>(out + 88), m.on, 1023);
   strncpy(reinterpret_cast<char*>(out + 1112), m.from, 1023);
+  if (is_macos() && strcmp(m.on, "/System/Volumes/Data") == 0) {
+    uint32_t ext = 1;  // MNT_EXT_ROOT_DATA_VOL
+    memcpy(out + 2136, &ext, 4);
+  }
 }
 
 int fd_guest_path(int fd, char* out) {
@@ -330,7 +372,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (error_packed) o.put32(0);
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
-  const Mount& mnt = mount_of(guest_path);
+  const Mount& mnt = mount_of_resolved(host_path, guest_path);
   // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
@@ -356,7 +398,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x8000: o.put32(st.st_uid); break;   // owner
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
-      case 0x40000: o.put32(d::get_guest_flags(fd >= 0 ? nullptr : host_path, fd, !(options & 1))); break;
+      case 0x40000: o.put32(d::get_guest_flags(host_path, fd, !(options & 1))); break;
       case 0x80000: case 0x100000: o.put32(0); break;
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
@@ -403,8 +445,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           // As APFS on iOS: persistent ids, symlinks, hard links, sparse, zero runs, case
           // sensitive and preserving, fast statfs, 2TB, hidden files, path from id,
           // decmpfs, 64-bit ids; getattrlist, readdirattr, renames, locks, xattrs, clone.
-          uint32_t caps[8] = {0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 |
-                                  0x10000 | 0x20000,
+          uint32_t fmt = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x2000 | 0x4000 |
+                         0x10000 | 0x20000;
+          if (is_macos() && strcmp(mnt.type, "apfs") == 0) {
+            fmt |= 0x00800000u | 0x01000000u;  // VOL_CAP_FMT_SHARED_SPACE | VOL_CAP_FMT_VOL_GROUPS
+            if (strcmp(mnt.on, "/") == 0) fmt |= 0x02000000u;  // VOL_CAP_FMT_SEALED
+          }
+          uint32_t caps[8] = {fmt,
                               0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 |
                                   0x80000,
                               0, 0, 0xffffffffu, 0xffffffffu, 0, 0};
@@ -412,7 +459,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           break;
         }
         case 0x40000: { uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)}; o.put(u, 16); break; }
-        case 0x80000: o.put32(0); break;                 // MOUNTEXTFLAGS
+        case 0x80000: o.put32((is_macos() && strcmp(mnt.on, "/System/Volumes/Data") == 0) ? 1u : 0u); break;  // MOUNTEXTFLAGS
         case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
         case 0x200000: o.put32(0); break;                // FSSUBTYPE
         case 0x400000: o.put32(0); break;                // OWNER: root
@@ -684,8 +731,10 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).
 const char* mount_point(int32_t fsid) {
-  for (const auto& m : kMounts)
-    if (m.fsid == fsid) return m.on;
+  int count = 0;
+  const Mount* mounts = active_mounts(&count);
+  for (int i = 0; i < count; ++i)
+    if (mounts[i].fsid == fsid) return mounts[i].on;
   return nullptr;
 }
 
@@ -718,17 +767,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
         path::resolve(gpath, true, hp);
       }
-      fill_statfs(mount_of(gpath), hp, gp<uint8_t>(a[1]));
+      fill_statfs(mount_of_resolved(hp, gpath), hp, gp<uint8_t>(a[1]));
       *out = Sys::ok();
       return true;
     }
     case B_getfsstat64: {
-      constexpr int kCount = sizeof kMounts / sizeof kMounts[0];
-      if (!a[0]) { *out = Sys::ok(kCount); return true; }
+      int count = 0;
+      const Mount* mounts = active_mounts(&count);
+      if (!a[0]) { *out = Sys::ok(static_cast<uint64_t>(count)); return true; }
       int max = static_cast<int>(a[1] / 2168), k = 0;
-      for (; k < kCount && k < max; ++k) {
-        path::resolve(kMounts[k].on, true, hp);
-        fill_statfs(kMounts[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
+      for (; k < count && k < max; ++k) {
+        path::resolve(mounts[k].on, true, hp);
+        fill_statfs(mounts[k], hp, gp<uint8_t>(a[0] + k * 2168ull));
       }
       *out = Sys::ok(static_cast<uint64_t>(k));
       return true;
@@ -1296,9 +1346,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
     case B_setpriority: *out = Sys::ok(); return true;
-    case B_mount: case B_unmount:
-      ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
+    case B_mount: case B_unmount: case B_fmount:
+      ILOG(kMissing, "%s %s: pretended", bsd_name(n),
+           n == B_fmount ? "(fd)" : (n == B_mount ? gstr(a[1]) : gstr(a[0])));
       *out = Sys::ok();
+      return true;
+    case B_searchfs:
+      *out = Sys::fail(d::ENOTSUP_);
       return true;
     default:
       return false;

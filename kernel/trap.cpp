@@ -110,14 +110,16 @@ void dispatch(ucontext_t* uc) {
        bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
        (unsigned long long)a[3], r.err ? "errno " : "",
        (unsigned long long)(r.err ? static_cast<uint64_t>(r.err) : r.v0));
-  constexpr uint64_t kCarry = 1ull << 29;
-  if (r.err) {
-    x[0] = static_cast<uint64_t>(r.err);
-    uc->uc_mcontext.pstate |= kCarry;
-  } else {
-    x[0] = r.v0;
-    x[1] = r.v1;
-    uc->uc_mcontext.pstate &= ~kCarry;
+  if (!r.raw) {
+    constexpr uint64_t kCarry = 1ull << 29;
+    if (r.err) {
+      x[0] = static_cast<uint64_t>(r.err);
+      uc->uc_mcontext.pstate |= kCarry;
+    } else {
+      x[0] = r.v0;
+      x[1] = r.v1;
+      uc->uc_mcontext.pstate &= ~kCarry;
+    }
   }
 }
 

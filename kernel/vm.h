@@ -9,10 +9,12 @@
 namespace idroid::vm {
 
 inline constexpr uint64_t kPage = 0x4000;
-inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
+inline constexpr uint64_t kGuestLo = 0x100000000ull;     // 4 GiB: end of __PAGEZERO
 // WebKit needs a contiguous 32 GiB mmap for Gigacage. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
-inline constexpr uint64_t kGuestHi = 0x1800000000ull;   // 96 GiB
+inline constexpr uint64_t kGuestHi = 0x1800000000ull;    // 96 GiB (iOS/iPadOS default)
+// Upper bound of the static page bitmap for macOS mode (within 39-bit Android TASK_SIZE = 512 GiB).
+inline constexpr uint64_t kMaxGuestHi = 0x7c00000000ull; // 496 GiB
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
@@ -24,14 +26,24 @@ inline constexpr uint64_t kNestingEnd = 0x1000000000ull;
 inline constexpr uint64_t kDefaultRangeEnd = 0x400000000ull;  // ~ARM64_MAX_OFFSET_DEVICE_LARGE
 inline constexpr uint64_t kHeapRangeLo = 0x500000000ull;   // 10 GiB data range, as XNU carves it
 inline constexpr uint64_t kHeapRangeHi = 0x780000000ull;
-inline constexpr uint64_t kAllocHint = 0x310000000ull;     // default range, above the cache
+inline constexpr uint64_t kAllocHint = 0x310000000ull;     // default range, above the iOS cache
+inline constexpr uint64_t kMacAllocHint = 0x380000000ull;  // above the 8 GiB macOS shared region
 bool is_heap_tag(uint32_t tag);
+
+// Enables macOS address-space mode (expanded guest VA up to ~488 GiB, alloc hint above
+// the 8 GiB shared region, no iOS default/heap subrange caps). Must be called before
+// reserve_all().
+void set_macos(bool on);
+bool is_macos();
+uint64_t guest_hi();
+uint64_t alloc_hint();
 
 inline uint64_t round_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
-inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < kGuestHi; }
+inline bool in_guest(uint64_t a) { return a >= kGuestLo && a < guest_hi(); }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
-  return a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a;
+  const uint64_t hi = guest_hi();
+  return a >= kGuestLo && a <= hi && len <= hi - a;
 }
 
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
@@ -56,8 +68,8 @@ void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
-// used and returns it; 0 if none. align is a power of two >= kPage.
-uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage);
+// used and returns it; 0 if none. hint == 0 uses alloc_hint(). align is a power of two >= kPage.
+uint64_t allocate(uint64_t len, uint64_t hint = 0, uint64_t align = kPage);
 
 // Returns a range to PROT_NONE reservation and marks it free.
 void release(uint64_t addr, uint64_t len);

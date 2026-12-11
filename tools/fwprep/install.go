@@ -41,11 +41,13 @@ type firmwareSet struct {
 const phoneDevice = "iPhone14,7"
 
 // The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118); the iPad's
-// is iPadOS 27.2.1 (24B156, iPad mini 6th gen); the app's FirmwareDownload.java has the same members.
+// is iPadOS 27.2.1 (24B156, iPad mini 6th gen); the Mac's is macOS 27.2.1 (26B131, Mac14,2);
+// the app's FirmwareDownload.java has the same members.
 var firmwares = map[string]firmwareSet{
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
 	"iPad14,1":  {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "DeviceTree.j310ap.im4p", 40079},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	"Mac14,2":   {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "DeviceTree.j413ap.im4p", 45081},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
@@ -65,6 +67,7 @@ func install(args []string) error {
 	firmware := fl.String("firmware", "", "directory of the downloaded members")
 	root := fl.String("root", "", "the root to make")
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
+	profileName := fl.String("profile", "", "firmware profile alias (ios, ipados, or macos)")
 	local := fl.Bool("local-ipsw", false, "read a seekable IPSW on stdin or a passed descriptor")
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
@@ -73,6 +76,18 @@ func install(args []string) error {
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
 	}
+	switch *profileName {
+	case "ios":
+		*device = phoneDevice
+	case "ipados":
+		*device = "iPad14,1"
+	case "macos":
+		*device = "Mac14,2"
+	case "":
+	default:
+		return fmt.Errorf("unknown profile %q", *profileName)
+	}
+	isMacOS := strings.HasPrefix(*device, "Mac")
 	fw, ok := firmwares[*device]
 	if !ok {
 		return fmt.Errorf("no firmware known for %s", *device)
@@ -139,17 +154,23 @@ func install(args []string) error {
 		if err != nil {
 			return err
 		}
-		err = extract(im, "", filepath.Join(*root, "private/preboot/Cryptexes/OS"), nil, progressBytes)
+		cryptexDest := "private/preboot/Cryptexes/OS"
+		cacheRel := "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
+		if isMacOS {
+			cryptexDest = "System/Volumes/Preboot/Cryptexes/OS"
+			cacheRel = "System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"
+		}
+		err = extract(im, "", filepath.Join(*root, cryptexDest), nil, progressBytes)
 		im.Close()
 		if err != nil {
 			return fmt.Errorf("OS cryptex: %w", err)
 		}
-		cacheDir = filepath.Join(*root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+		cacheDir = filepath.Join(*root, cacheRel)
 	}
 
 	step("cache")
 	opts := HostOptions()
-	opts.SkipCodePatches = strings.HasPrefix(*device, "iPad")
+	opts.SkipCodePatches = strings.HasPrefix(*device, "iPad") || isMacOS
 	if err := prepareCache(cacheDir, opts,
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
@@ -165,7 +186,11 @@ func install(args []string) error {
 	}
 
 	step("data")
-	if err := prepareData(*root, *ikernel, false); err != nil {
+	if isMacOS {
+		if err := prepareMacOSData(*root, *ikernel); err != nil {
+			return fmt.Errorf("macOS data volume: %w", err)
+		}
+	} else if err := prepareData(*root, *ikernel, false); err != nil {
 		return fmt.Errorf("data volume: %w", err)
 	}
 

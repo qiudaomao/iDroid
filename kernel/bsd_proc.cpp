@@ -139,7 +139,7 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           return copy_out(buf, cap, b, sizeof b);
         }
         case 30: {  // PROC_PIDPLATFORMINFO: the platform the binary was built for
-          uint32_t platform = 2;  // PLATFORM_IOS
+          uint32_t platform = is_macos() ? 1 : 2;  // PLATFORM_MACOS : PLATFORM_IOS
           return copy_out(buf, cap, &platform, 4);
         }
         case 20: {  // PROC_PIDCOALITIONINFO: resource and jetsam coalition ids, then reserved

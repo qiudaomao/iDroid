@@ -31,6 +31,7 @@
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
+#include "trap.h"
 #include "vm.h"
 
 namespace idroid {
@@ -80,6 +81,7 @@ struct Proc {
   char container[512];            // sandbox data container path, if containerized
   uint64_t dyld_info_addr;        // dyld_all_image_infos address (proc_info SET_DYLD_IMAGES)
   uint64_t dyld_info_size;        // dyld_all_image_infos size
+  uint8_t audit_info[48];         // BSM auditinfo_addr_t (auid at +0, asid at +36)
 };
 
 struct Table {
@@ -87,6 +89,7 @@ struct Table {
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
+  std::atomic<int32_t> next_asid;
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -205,7 +208,7 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "fileports"};
+const char* const kSlotNames[8] = {"personas", "fileports", "sysv"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -221,8 +224,10 @@ void* shared_slot(const char* name, size_t size) {
 void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
+  g->next_asid.store(100001, std::memory_order_relaxed);
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
+  shared_slot("sysv", 64 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -230,6 +235,9 @@ void init_first(int32_t pid) {
   p.host_pid = getpid();
   p.task = 0;
   p.persona = kNoPersona;
+  int32_t auid = -1, asid = 100000;
+  memcpy(p.audit_info + 0, &auid, 4);
+  memcpy(p.audit_info + 36, &asid, 4);
   g_self = 0;
 }
 
@@ -283,11 +291,62 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   }
   iosurface::reset();
   gpu::reset();
+  trap::reset_signals_on_exec();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
-  if (int e = loader::map_executable(path_buf, &exe)) {
-    logf("ikernel: cannot load %s: errno %d", path_buf, e);
+  int load_err = loader::map_executable(path_buf, &exe);
+  if (load_err == 8 /* ENOEXEC */) {
+    // Support #! script interpreters (e.g. shell scripts invoked directly).
+    char hscript[path::kMax];
+    if (path::resolve(path_buf, true, hscript) == 0) {
+      int sfd = open(hscript, O_RDONLY | O_CLOEXEC);
+      if (sfd >= 0) {
+        char line[512];
+        ssize_t n = read(sfd, line, sizeof line - 1);
+        close(sfd);
+        if (n >= 3 && line[0] == '#' && line[1] == '!') {
+          line[n] = 0;
+          if (char* nl = strpbrk(line, "\r\n")) *nl = 0;
+          char* p = line + 2;
+          while (*p == ' ' || *p == '\t') ++p;
+          char* interp = p;
+          while (*p && *p != ' ' && *p != '\t') ++p;
+          char* iarg = nullptr;
+          if (*p) {
+            *p++ = 0;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p) {
+              iarg = p;
+              char* end = iarg + strlen(iarg);
+              while (end > iarg && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+            }
+          }
+          if (interp[0] == '/') {
+            int extra = iarg ? 2 : 1;
+            int nargc = extra + (argc > 0 ? argc : 1);
+            char** nargv = static_cast<char**>(calloc(nargc + 1, sizeof(char*)));
+            int k = 0;
+            nargv[k++] = strdup(interp);
+            if (iarg) nargv[k++] = strdup(iarg);
+            nargv[k++] = strdup(path_buf);
+            for (int j = 1; j < argc; ++j) nargv[k++] = argv[j];
+            if (argc > 0) free(argv[0]);
+            free(argv);
+            argv = nargv;
+            argc = k;
+            snprintf(path_buf, sizeof path_buf, "%s", interp);
+            snprintf(g_exe_path, 1024, "%s", path_buf);
+            snprintf(self().path, sizeof self().path, "%s", path_buf);
+            set_comm(self(), path_buf);
+            load_err = loader::map_executable(path_buf, &exe);
+          }
+        }
+      }
+    }
+  }
+  if (load_err) {
+    logf("ikernel: cannot load %s: errno %d", path_buf, load_err);
     on_exit(127 << 8);
     _exit(127);
   }
@@ -391,6 +450,27 @@ bool poll_children() {
     shm::wake_all(&g->events);
   }
   return running;
+}
+
+bool waitable_child(int32_t* pid_out, uint32_t* uid_out, int32_t* status_out, int32_t* code_out) {
+  siginfo_t si{};
+  if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) != 0 || si.si_pid == 0) return false;
+  int32_t gpid = si.si_pid;
+  uint32_t uid = 0;
+  {
+    shm::Hold h(g->lock);
+    if (Proc* p = by_host_pid(si.si_pid)) {
+      gpid = p->pid;
+      uid = p->cred.ruid;
+    }
+  }
+  if (pid_out) *pid_out = gpid;
+  if (uid_out) *uid_out = uid;
+  if (status_out) {
+    *status_out = si.si_code == CLD_EXITED ? (si.si_status & 0xff) : linux_signal_to_darwin(si.si_status);
+  }
+  if (code_out) *code_out = si.si_code == CLD_EXITED ? 1 /*CLD_EXITED*/ : 2 /*CLD_KILLED*/;
+  return true;
 }
 
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
@@ -517,6 +597,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.ppid = self().pid;
     p.cred = self().cred;
     p.persona = self().persona;
+    memcpy(p.audit_info, self().audit_info, sizeof p.audit_info);
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -644,6 +725,7 @@ trap::Sys fork() {
     p.ppid = self().pid;
     p.cred = self().cred;
     p.persona = self().persona;
+    memcpy(p.audit_info, self().audit_info, sizeof p.audit_info);
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -906,6 +988,49 @@ bool info_of_pid(int32_t pid, Info* out) {
   out->cred = p->cred;
   out->exited = p->exited;
   return true;
+}
+
+void get_audit_addr(uint8_t out[48]) {
+  shm::Hold h(g->lock);
+  memcpy(out, self().audit_info, 48);
+}
+
+void set_audit_addr(const uint8_t in[48]) {
+  uint8_t copy[48];
+  memcpy(copy, in, 48);
+  int32_t asid = 0;
+  memcpy(&asid, copy + 36, 4);
+  if (asid == -1 /* AU_ASSIGN_ASID */) {
+    asid = g->next_asid.fetch_add(1, std::memory_order_relaxed);
+    memcpy(copy + 36, &asid, 4);
+  }
+  shm::Hold h(g->lock);
+  memcpy(self().audit_info, copy, 48);
+}
+
+int32_t self_asid() {
+  shm::Hold h(g->lock);
+  int32_t asid = 100000;
+  memcpy(&asid, self().audit_info + 36, 4);
+  return asid;
+}
+
+void set_self_asid(int32_t asid) {
+  shm::Hold h(g->lock);
+  memcpy(self().audit_info + 36, &asid, 4);
+}
+
+void audit_of_pid(int32_t pid, int32_t* auid, int32_t* asid) {
+  int32_t ua = -1, sa = 100000;
+  {
+    shm::Hold h(g->lock);
+    if (Proc* p = by_pid(pid)) {
+      memcpy(&ua, p->audit_info + 0, 4);
+      memcpy(&sa, p->audit_info + 36, 4);
+    }
+  }
+  if (auid) *auid = ua;
+  if (asid) *asid = sa;
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }

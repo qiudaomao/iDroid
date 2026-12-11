@@ -39,6 +39,7 @@
 #include "ipc.h"
 #include "kevent.h"
 #include "proc.h"
+#include "shm.h"
 #include "trap.h"
 #include "vm.h"
 #include "gen/trap_names.inc"
@@ -268,7 +269,7 @@ int linux_prot(uint64_t p) { return static_cast<int>(p & 7); }
 Sys do_mmap(const uint64_t* a) {
   uint64_t addr = a[0], len = vm::round_up(a[1]);
   int prot = linux_prot(a[2]);
-  int flags = static_cast<int>(a[3]);
+  int flags = static_cast<int>(a[3]) & ~0x8000;  // ignore MAP_32BIT on ARM64 (__PAGEZERO is 4 GiB)
   int fd = static_cast<int>(a[4]);
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
@@ -277,8 +278,8 @@ Sys do_mmap(const uint64_t* a) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
   } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
-    bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
-    addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
+    bool heap = !vm::is_macos() && anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
+    addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::alloc_hint()));
     if (!addr) return Sys::fail(d::ENOMEM_);
   }
   // JavaScriptCore remaps MAP_JIT pages into a writable alias. A private
@@ -983,7 +984,90 @@ Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
   return eventlink_result(kr, count);
 }
 
+// Guest POSIX signal dispositions & thread signal mask (Darwin signal numbers 1..31).
+struct GuestSigAction {
+  uint64_t handler = 0;  // 0 = SIG_DFL, 1 = SIG_IGN, else guest handler pointer
+  uint64_t tramp = 0;    // guest _sigtramp pointer from struct __sigaction
+  uint32_t mask = 0;
+  uint32_t flags = 0;
+};
+constexpr uint32_t kSigUnblockable = (1u << 8) | (1u << 16);  // SIGKILL (9), SIGSTOP (17)
+GuestSigAction g_sigact[32];
+thread_local uint32_t t_sigmask = 0;
+
+Sys deliver_guest_signal(Ctx& c, int sig, const GuestSigAction& act, uint32_t restore_mask,
+                         uint32_t handler_mask, int32_t code, int32_t pid, uint32_t uid,
+                         int32_t status) {
+  // Frame layout on the guest stack below the 128-byte ARM64 red zone (16-byte aligned):
+  //   siginfo_t (104 bytes, padded to 112) | ucontext_t (56 bytes, padded to 64) | mcontext64 (816 bytes)
+  constexpr uint64_t kSigInfoOff = 0;
+  constexpr uint64_t kUctxOff = 112;
+  constexpr uint64_t kMctxOff = 176;
+  constexpr uint64_t kFrameSize = (kMctxOff + 816 + 15) & ~15ull;
+  uint64_t frame = (c.uc->uc_mcontext.sp - 128 - kFrameSize) & ~15ull;
+  if (!vm::range_in_guest(frame, kFrameSize)) return Sys::fail(d::EFAULT_);
+
+  uint8_t* base = gp<uint8_t>(frame);
+  memset(base, 0, kFrameSize);
+
+  // siginfo_t
+  uint8_t* si = base + kSigInfoOff;
+  memcpy(si + 0, &sig, 4);
+  memcpy(si + 8, &code, 4);
+  memcpy(si + 12, &pid, 4);
+  memcpy(si + 16, &uid, 4);
+  memcpy(si + 20, &status, 4);
+
+  // mcontext64: __es (16) + __ss (272) + __ns (528)
+  uint8_t* mc = base + kMctxOff;
+  uint8_t* ss = mc + 16;
+  memcpy(ss + 0, c.uc->uc_mcontext.regs, 29 * 8);          // __x[0..28]
+  memcpy(ss + 232, &c.uc->uc_mcontext.regs[29], 8);        // __fp
+  memcpy(ss + 240, &c.uc->uc_mcontext.regs[30], 8);        // __lr
+  memcpy(ss + 248, &c.uc->uc_mcontext.sp, 8);              // __sp
+  memcpy(ss + 256, &c.uc->uc_mcontext.pc, 8);              // __pc
+  uint32_t cpsr = static_cast<uint32_t>(c.uc->uc_mcontext.pstate);
+  memcpy(ss + 264, &cpsr, 4);                              // __cpsr
+  if (c.th && c.uc == &c.th->fast_uc) memcpy(mc + 288, c.th->fast_q, sizeof c.th->fast_q);
+
+  // ucontext_t (56 bytes)
+  uint8_t* uc = base + kUctxOff;
+  uint64_t mcsize = 816;
+  uint64_t mctx_addr = frame + kMctxOff;
+  memcpy(uc + 4, &restore_mask, 4);                        // uc_sigmask
+  memcpy(uc + 40, &mcsize, 8);                             // uc_mcsize
+  memcpy(uc + 48, &mctx_addr, 8);                          // uc_mcontext
+
+  if (act.flags & 0x0004 /* SA_RESETHAND */) g_sigact[sig].handler = 0;
+  t_sigmask = handler_mask & ~kSigUnblockable;
+
+  // Enter _sigtramp(handler, sigstyle, sig, &siginfo, &ucontext, token)
+  uint64_t* x = c.x();
+  x[0] = act.handler;
+  x[1] = (act.flags & 0x0040 /* SA_SIGINFO */) ? 30u /* UC_FLAVOR */ : 1u /* UC_TRAD */;
+  x[2] = static_cast<uint64_t>(sig);
+  x[3] = frame + kSigInfoOff;
+  x[4] = frame + kUctxOff;
+  x[5] = 0;
+  x[30] = 0;
+  c.uc->uc_mcontext.sp = frame;
+  c.uc->uc_mcontext.pc = act.tramp;
+  c.uc->uc_mcontext.pstate &= ~(1ull << 29);
+  return Sys::ctx_switched();
+}
+
 }  // namespace
+
+void reset_signals_on_exec() {
+  for (int s = 1; s < 32; ++s) {
+    if (g_sigact[s].handler > 1) {
+      g_sigact[s].handler = 0;
+      g_sigact[s].tramp = 0;
+      g_sigact[s].mask = 0;
+      g_sigact[s].flags = 0;
+    }
+  }
+}
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
@@ -1049,6 +1133,52 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       return host(writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
+    }
+    case B_sendfile: {
+      // sendfile(int fd, int s, off_t offset, off_t* len, struct sf_hdtr* hdtr, int flags)
+      int in_fd = static_cast<int>(a[0]), out_fd = static_cast<int>(a[1]);
+      off_t off = static_cast<off_t>(a[2]);
+      int64_t want = 0;
+      if (a[3]) memcpy(&want, gp<uint8_t>(a[3]), 8);
+      int64_t sent = 0;
+      int err = 0;
+      struct SfHdtr { uint64_t headers; int32_t hdr_cnt; int32_t pad0; uint64_t trailers; int32_t trl_cnt; int32_t pad1; };
+      SfHdtr hdtr{};
+      if (a[4]) memcpy(&hdtr, gp<uint8_t>(a[4]), sizeof hdtr);
+      auto send_iovs = [&](uint64_t ptr, int32_t cnt) {
+        if (!ptr || cnt <= 0) return;
+        const iovec* v = gp<iovec>(ptr);
+        for (int32_t i = 0; i < cnt && !err; ++i) {
+          const uint8_t* p = static_cast<const uint8_t*>(v[i].iov_base);
+          size_t left = v[i].iov_len;
+          while (left > 0) {
+            ssize_t w = write(out_fd, p, left);
+            if (w <= 0) { err = w < 0 ? d::err(errno) : d::EPIPE_; break; }
+            p += w; left -= static_cast<size_t>(w); sent += w;
+          }
+        }
+      };
+      send_iovs(hdtr.headers, hdtr.hdr_cnt);
+      if (!err && in_fd >= 0) {
+        uint8_t buf[1 << 16];
+        int64_t rem = want;
+        while (!err && (want == 0 || rem > 0)) {
+          size_t chunk = (want == 0 || rem > static_cast<int64_t>(sizeof buf)) ? sizeof buf : static_cast<size_t>(rem);
+          ssize_t r = pread(in_fd, buf, chunk, off);
+          if (r <= 0) { if (r < 0) err = d::err(errno); break; }
+          off += r;
+          ssize_t done = 0;
+          while (done < r) {
+            ssize_t w = write(out_fd, buf + done, static_cast<size_t>(r - done));
+            if (w <= 0) { err = w < 0 ? d::err(errno) : d::EPIPE_; break; }
+            done += w; sent += w;
+            if (want > 0) rem -= w;
+          }
+        }
+      }
+      if (!err) send_iovs(hdtr.trailers, hdtr.trl_cnt);
+      if (a[3]) memcpy(gp<uint8_t>(a[3]), &sent, 8);
+      return err ? Sys::fail(err) : Sys::ok(0);
     }
     case B_guarded_close_np:
     case B_close: case B_close_nocancel: {
@@ -1462,15 +1592,108 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_sigsuspend: case B_sigsuspend_nocancel: {
-      // No guest signals are delivered yet: the thread waits for good (dispatch_main).
+      // sigsuspend(sigset_t mask): mask is passed by value on Darwin arm64.
+      uint32_t temp_mask = static_cast<uint32_t>(a[0]) & ~kSigUnblockable;
+      const uint32_t kSigChldBit = 1u << (20 - 1);
+      if (!(temp_mask & kSigChldBit) && g_sigact[20].handler > 1 && g_sigact[20].tramp) {
+        uint32_t saved_mask = t_sigmask;
+        t_sigmask = temp_mask;
+        while (true) {
+          int32_t cpid = 0, cstatus = 0, ccode = 1;
+          uint32_t cuid = 0;
+          if (proc::waitable_child(&cpid, &cuid, &cstatus, &ccode)) {
+            GuestSigAction act = g_sigact[20];
+            uint32_t hmask = temp_mask | act.mask | ((act.flags & 0x0010 /* SA_NODEFER */) ? 0 : kSigChldBit);
+            // sigsuspend itself resumes with EINTR once sigreturn runs.
+            c.x()[0] = static_cast<uint64_t>(d::EINTR_);
+            c.uc->uc_mcontext.pstate |= (1ull << 29);
+            return deliver_guest_signal(c, 20, act, saved_mask, hmask, ccode, cpid, cuid, cstatus);
+          }
+          if (auto* ev = proc::events_word()) {
+            uint32_t seq = ev->load(std::memory_order_acquire);
+            if (!proc::waitable_child(&cpid, &cuid, &cstatus, &ccode)) shm::wait(ev, seq, 50);
+          } else {
+            usleep(10000);
+          }
+        }
+      }
+      // No deliverable signal handler: sleep for good (e.g. dispatch_main).
       static uint32_t never = 0;
       while (true) syscall(SYS_futex, &never, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
     }
-    case B_sigaction: case B_sigprocmask: case B_sigaltstack: case B___pthread_sigmask:
+    case B_sigaction: {
+      int sig = static_cast<int>(a[0]);
+      if (sig < 1 || sig >= 32) return Sys::fail(d::EINVAL_);
+      if (a[2]) {
+        uint8_t out[16] = {};
+        memcpy(out + 0, &g_sigact[sig].handler, 8);
+        memcpy(out + 8, &g_sigact[sig].mask, 4);
+        memcpy(out + 12, &g_sigact[sig].flags, 4);
+        memcpy(gp<uint8_t>(a[2]), out, 16);
+      }
+      if (a[1]) {
+        if (sig == 9 || sig == 17) return Sys::fail(d::EINVAL_);
+        const uint8_t* in = gp<uint8_t>(a[1]);
+        memcpy(&g_sigact[sig].handler, in + 0, 8);
+        memcpy(&g_sigact[sig].tramp, in + 8, 8);
+        memcpy(&g_sigact[sig].mask, in + 16, 4);
+        memcpy(&g_sigact[sig].flags, in + 20, 4);
+      }
+      return Sys::ok();
+    }
+    case B_sigprocmask: case B___pthread_sigmask: {
+      uint32_t old = t_sigmask;
+      if (a[2]) memcpy(gp<uint8_t>(a[2]), &old, 4);
+      if (a[1]) {
+        uint32_t set = 0;
+        memcpy(&set, gp<uint8_t>(a[1]), 4);
+        int how = static_cast<int>(a[0]);
+        if (how == 1 /* SIG_BLOCK */) t_sigmask |= set;
+        else if (how == 2 /* SIG_UNBLOCK */) t_sigmask &= ~set;
+        else if (how == 3 /* SIG_SETMASK */) t_sigmask = set;
+        else return Sys::fail(d::EINVAL_);
+        t_sigmask &= ~kSigUnblockable;
+      }
+      const uint32_t kSigChldBit = 1u << (20 - 1);
+      if ((old & kSigChldBit) && !(t_sigmask & kSigChldBit) && g_sigact[20].handler > 1 && g_sigact[20].tramp) {
+        int32_t cpid = 0, cstatus = 0, ccode = 1;
+        uint32_t cuid = 0;
+        if (proc::waitable_child(&cpid, &cuid, &cstatus, &ccode)) {
+          GuestSigAction act = g_sigact[20];
+          uint32_t restore = t_sigmask;
+          uint32_t hmask = t_sigmask | act.mask | ((act.flags & 0x0010) ? 0 : kSigChldBit);
+          c.x()[0] = 0;
+          c.uc->uc_mcontext.pstate &= ~(1ull << 29);
+          return deliver_guest_signal(c, 20, act, restore, hmask, ccode, cpid, cuid, cstatus);
+        }
+      }
+      return Sys::ok();
+    }
+    case B_sigreturn: {
+      uint64_t uctx_addr = a[0];
+      if (!vm::range_in_guest(uctx_addr, 56)) return Sys::fail(d::EFAULT_);
+      const uint8_t* uc = gp<uint8_t>(uctx_addr);
+      uint32_t saved_mask = 0;
+      uint64_t mctx_addr = 0;
+      memcpy(&saved_mask, uc + 4, 4);
+      memcpy(&mctx_addr, uc + 48, 8);
+      if (!vm::range_in_guest(mctx_addr, 816)) return Sys::fail(d::EFAULT_);
+      const uint8_t* mc = gp<uint8_t>(mctx_addr);
+      const uint8_t* ss = mc + 16;
+      memcpy(c.uc->uc_mcontext.regs, ss + 0, 29 * 8);
+      memcpy(&c.uc->uc_mcontext.regs[29], ss + 232, 8);
+      memcpy(&c.uc->uc_mcontext.regs[30], ss + 240, 8);
+      memcpy(&c.uc->uc_mcontext.sp, ss + 248, 8);
+      memcpy(&c.uc->uc_mcontext.pc, ss + 256, 8);
+      uint32_t cpsr = 0;
+      memcpy(&cpsr, ss + 264, 4);
+      c.uc->uc_mcontext.pstate = cpsr;
+      if (c.th && c.uc == &c.th->fast_uc) memcpy(c.th->fast_q, mc + 288, sizeof c.th->fast_q);
+      t_sigmask = saved_mask & ~kSigUnblockable;
+      return Sys::ctx_switched();
+    }
+    case B_sigaltstack:
     case B___sigwait:
-      // Guest signal delivery is not there yet; record nothing, succeed.
-      if (n == B_sigaction && a[2]) memset(gp<uint8_t>(a[2]), 0, 16);
-      if ((n == B_sigprocmask || n == B___pthread_sigmask) && a[2]) memset(gp<uint8_t>(a[2]), 0, 4);
       return Sys::ok();
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:
@@ -1562,6 +1785,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
+      if (policy && strcmp(policy, "Quarantine") == 0 && call == 0x57) return Sys::ok();  // qtn_proc_apply_to_self
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
     }

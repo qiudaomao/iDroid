@@ -28,8 +28,10 @@ struct Ctx {
 struct Sys {
   int err = 0;
   uint64_t v0 = 0, v1 = 0;
-  static Sys ok(uint64_t v = 0, uint64_t v1 = 0) { return {0, v, v1}; }
-  static Sys fail(int e) { return {e, 0, 0}; }
+  bool raw = false;  // callee already rewrote uc->uc_mcontext (signal delivery / sigreturn)
+  static Sys ok(uint64_t v = 0, uint64_t v1 = 0) { return {0, v, v1, false}; }
+  static Sys fail(int e) { return {e, 0, 0, false}; }
+  static Sys ctx_switched() { return {0, 0, 0, true}; }
 };
 
 void dispatch(ucontext_t* uc);
@@ -46,6 +48,8 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // In a forked child: forget the parent's psynch mutex handoffs.
 void reset_sync_after_fork();
+// On exec: reset caught guest signal handlers to SIG_DFL (preserving SIG_IGN).
+void reset_signals_on_exec();
 
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".
@@ -58,6 +62,8 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 int32_t volume_dev(const char* host_path);
 int32_t volume_dev(int fd);
 
+void set_macos(bool on);
+bool is_macos();
 const char* bsd_name(int num);
 const char* mach_name(int num);
 

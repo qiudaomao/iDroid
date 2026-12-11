@@ -265,6 +265,18 @@ var ipadFills = map[string][]byte{
 var ipadAdded = map[string][]kv{
 	"chosen": append([]kv{{"display-scale", vData(u32(2))}}, phoneAdded["chosen"]...),
 }
+// What differs on a Mac (Mac14,2: J413AP, M2 / board 0x28, @2x Retina display).
+var macFills = map[string][]byte{
+	"serial-number":           []byte("C02J4130MAC1\x00"),
+	"mlb-serial-number":       []byte("C02J41300000000AB\x00"),
+	"model-number":            []byte("MLXW3\x00"),
+	"regulatory-model-number": []byte("A2681\x00"),
+	"chip-id":                 u32(0x8112),
+	"board-id":                u32(0x28),
+}
+var macAdded = map[string][]kv{
+	"chosen": append([]kv{{"display-scale", vData(u32(2))}}, phoneAdded["chosen"]...),
+}
 var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
@@ -375,10 +387,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	m, _ := dt.prop("model")
 	watch := strings.HasPrefix(cstr(m), "Watch")
 	ipad := strings.HasPrefix(cstr(m), "iPad")
+	mac := strings.HasPrefix(cstr(m), "Mac")
 	if watch {
 		deviceFills, deviceAdded = watchFills, watchAdded
 	} else if ipad {
 		deviceFills, deviceAdded = ipadFills, ipadAdded
+	} else if mac {
+		deviceFills, deviceAdded = macFills, macAdded
 	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
@@ -412,9 +427,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		if sealed {
 			sealedStr = "Yes"
 		}
+		volGroupUUID := "00000000-0000-0000-0000-000000000000"
+		if role == "System" || role == "Data" {
+			volGroupUUID = "6B0E3C9A-1D27-4F2A-9C11-D27A00000002"
+		}
 		props := vDict{{"BSD Name", vStr(bsd)}, {"RoleValue", vNum(roleValues[role])}, {"BSD Major", vNum(1)},
 			{"BSD Minor", vNum(uint64(minor + 3))}, {"Role", strs(role)}, {"FullName", vStr(name)},
-			{"UUID", vStr(volumeUUID(bsd))}, {"Content", vStr(apfsContent)}, {"Writable", vBool(writable)},
+			{"UUID", vStr(volumeUUID(bsd))}, {"VolGroupUUID", vStr(volGroupUUID)}, {"Content", vStr(apfsContent)}, {"Writable", vBool(writable)},
 			{"Sealed", vStr(sealedStr)}, {"Whole", vBool(false)}, {"Leaf", vBool(true)}, {"Removable", vBool(false)},
 			{"Ejectable", vBool(false)}, {"Encrypted", vBool(!sealed)}, {"Size", vNum(4 << 30)},
 			{"Preferred Block Size", vNum(4096)}, {"Open", vBool(true)}, {"Status", vStr("Online")}}
@@ -432,25 +451,64 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		planes: 1, id: id.take(),
 		props: vDict{{"BSD Name", vStr("disk0s1")}, {"Content", vStr("EF57347C-0000-11AA-AA11-00306543ECAC")},
 			{"UUID", vStr("D27A0000-0000-4000-8000-0000000000C0")}}}
-	container.children = []*regNode{
-		volume("disk0s1s1", "System", "System", false, true, "com.apple.os.update-0000000000000000"),
-		volume("disk0s1s2", "Data", "Data", true, false, ""),
-		volume("disk0s1s3", "Preboot", "Preboot", true, false, ""),
-		volume("disk0s1s4", "VM", "VM", true, false, ""),
-		volume("disk0s1s5", "Update", "Update", true, false, ""),
-		volume("disk0s1s6", "xART", "xART", true, false, ""),
-		volume("disk0s1s7", "Hardware", "Hardware", true, false, ""),
+	if mac {
+		container.children = []*regNode{
+			volume("disk0s1s1", "System", "System", false, true, "com.apple.os.update-0000000000000000"),
+			volume("disk0s1s2", "Data", "Data", true, false, ""),
+			volume("disk0s1s3", "Preboot", "Preboot", true, false, ""),
+			volume("disk0s1s4", "VM", "VM", true, false, ""),
+			volume("disk0s1s5", "Update", "Update", true, false, ""),
+		}
+		iscContainer := &regNode{name: "AppleAPFSContainer", class: "AppleAPFSContainer",
+			chain:  []string{"AppleAPFSContainer", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+			planes: 1, id: id.take(),
+			props: vDict{{"BSD Name", vStr("disk1")}, {"Content", vStr("EF57347C-0000-11AA-AA11-00306543ECAC")},
+				{"UUID", vStr("D27A0000-0000-4000-8000-0000000000C1")}}}
+		iscContainer.children = []*regNode{
+			volume("disk1s1", "Preboot", "iSCPreboot", true, false, ""),
+			volume("disk1s2", "xART", "xART", true, false, ""),
+			volume("disk1s3", "Hardware", "Hardware", true, false, ""),
+		}
+		physical := &regNode{name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
+			props: vDict{{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
+				{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
+				{"Content", vStr("GUID_partition_scheme")}}}
+		mainHint := strings.Replace(apfsContent, "41504653", "7C3457EF", 1)
+		iscHint := "69646961-6700-11AA-AA11-00306543ECAC"
+		physical.children = []*regNode{
+			{name: "Container", class: "IOMedia", chain: media, planes: 1, id: id.take(),
+				props: vDict{{"BSD Name", vStr("disk0s1")}, {"Content", vStr(mainHint)}, {"Content Hint", vStr(mainHint)},
+					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
+					{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}},
+				children: []*regNode{container}},
+			{name: "iBootSystemContainer", class: "IOMedia", chain: media, planes: 1, id: id.take(),
+				props: vDict{{"BSD Name", vStr("disk0s2")}, {"Content", vStr(iscHint)}, {"Content Hint", vStr(iscHint)},
+					{"BSD Major", vNum(1)}, {"BSD Minor", vNum(2)}, {"Preferred Block Size", vNum(4096)},
+					{"Whole", vBool(false)}, {"Size", vNum(512 << 20)}},
+				children: []*regNode{iscContainer}},
+		}
+		services = append(services, physical)
+	} else {
+		container.children = []*regNode{
+			volume("disk0s1s1", "System", "System", false, true, "com.apple.os.update-0000000000000000"),
+			volume("disk0s1s2", "Data", "Data", true, false, ""),
+			volume("disk0s1s3", "Preboot", "Preboot", true, false, ""),
+			volume("disk0s1s4", "VM", "VM", true, false, ""),
+			volume("disk0s1s5", "Update", "Update", true, false, ""),
+			volume("disk0s1s6", "xART", "xART", true, false, ""),
+			volume("disk0s1s7", "Hardware", "Hardware", true, false, ""),
+		}
+		physical := &regNode{name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
+			props: vDict{{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
+				{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
+				{"Content", vStr("GUID_partition_scheme")}}}
+		physical.children = []*regNode{{name: "Container", class: "IOMedia", chain: media, planes: 1, id: id.take(),
+			props: vDict{{"BSD Name", vStr("disk0s1")}, {"Content", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
+				{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
+				{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}},
+			children: []*regNode{container}}}
+		services = append(services, physical)
 	}
-	physical := &regNode{name: "APPLE SSD", class: "IOMedia", chain: media, planes: 1, id: id.take(),
-		props: vDict{{"BSD Name", vStr("disk0")}, {"Whole", vBool(true)}, {"Size", vNum(128 << 30)},
-			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(0)}, {"Preferred Block Size", vNum(4096)},
-			{"Content", vStr("GUID_partition_scheme")}}}
-	physical.children = []*regNode{{name: "Container", class: "IOMedia", chain: media, planes: 1, id: id.take(),
-		props: vDict{{"BSD Name", vStr("disk0s1")}, {"Content", vStr(strings.Replace(apfsContent, "41504653", "7C3457EF", 1))},
-			{"BSD Major", vNum(1)}, {"BSD Minor", vNum(1)}, {"Preferred Block Size", vNum(4096)},
-			{"Whole", vBool(false)}, {"Size", vNum(128 << 30)}},
-		children: []*regNode{container}}}
-	services = append(services, physical)
 
 	// Input. Touch: the panel's sensor as a generic HID digitizer (an IOHIDEventService the
 	// HID event system in backboardd opens through IOHIDEventServicePlugin). On the phone
@@ -546,6 +604,8 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	serial := "F2LXJ0NN0D27"
 	if ipad {
 		serial = "F2LXJ0NNJ310"
+	} else if mac {
+		serial = "C02J4130MAC1"
 	}
 	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),

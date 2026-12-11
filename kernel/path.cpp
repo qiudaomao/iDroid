@@ -2,9 +2,9 @@
 
 #include "path.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,6 +19,14 @@ char g_root[kMax];
 char g_shm[kMax + 32];
 size_t g_root_len;
 char g_cwd[kMax] = "/";
+
+struct Firmlink {
+  char sys[256];
+  size_t sys_len;
+  char data[256];
+};
+Firmlink g_firmlinks[32];
+int g_nfirmlinks = 0;
 
 // Appends component c (length n) to the guest path buffer p (length *len).
 bool append(char* p, size_t* len, const char* c, size_t n) {
@@ -37,6 +45,13 @@ void pop(char* p, size_t* len) {
 }
 
 bool to_host(const char* guest, char* host) {
+  for (int i = 0; i < g_nfirmlinks; ++i) {
+    const Firmlink& f = g_firmlinks[i];
+    if (strncmp(guest, f.sys, f.sys_len) == 0 && (guest[f.sys_len] == 0 || guest[f.sys_len] == '/')) {
+      int n = snprintf(host, kMax, "%s/System/Volumes/Data/%s%s", g_root, f.data, guest + f.sys_len);
+      return n > 0 && static_cast<size_t>(n) < kMax;
+    }
+  }
   size_t n = strlen(guest);
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
@@ -55,6 +70,41 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
+}
+
+void load_firmlinks() {
+  g_nfirmlinks = 0;
+  char fpath[kMax];
+  if (snprintf(fpath, sizeof fpath, "%s/usr/share/firmlinks", g_root) >= static_cast<int>(sizeof fpath)) return;
+  FILE* fp = fopen(fpath, "r");
+  if (!fp) return;
+  char line[512];
+  while (g_nfirmlinks < 32 && fgets(line, sizeof line, fp)) {
+    if (char* nl = strpbrk(line, "\r\n")) *nl = 0;
+    if (!line[0] || line[0] == '#') continue;
+    char* tab = strchr(line, '\t');
+    if (!tab) continue;
+    *tab = 0;
+    const char* sys = line;
+    const char* data = tab + 1;
+    while (*data == '\t' || *data == ' ') ++data;
+    if (sys[0] != '/' || !data[0]) continue;
+    char target[kMax];
+    if (snprintf(target, sizeof target, "%s/System/Volumes/Data/%s", g_root, data) >= static_cast<int>(sizeof target))
+      continue;
+    struct stat st;
+    if (stat(target, &st) != 0) continue;
+    Firmlink& f = g_firmlinks[g_nfirmlinks++];
+    snprintf(f.sys, sizeof f.sys, "%s", sys);
+    f.sys_len = strlen(f.sys);
+    while (f.sys_len > 1 && f.sys[f.sys_len - 1] == '/') f.sys[--f.sys_len] = 0;
+    snprintf(f.data, sizeof f.data, "%s", data);
+  }
+  fclose(fp);
+  // Longest prefix first so nested firmlinks win over shallower ones.
+  std::sort(g_firmlinks, g_firmlinks + g_nfirmlinks,
+            [](const Firmlink& a, const Firmlink& b) { return a.sys_len > b.sys_len; });
+  ILOG(kLoad, "loaded %d macOS firmlinks", g_nfirmlinks);
 }
 
 const char* root() { return g_root; }

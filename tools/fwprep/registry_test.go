@@ -429,3 +429,31 @@ func TestMigrateRegistryAddsIomfbSinglePlane(t *testing.T) {
 		t.Fatal("IOMobileFramebufferShim not found after migration")
 	}
 }
+
+func TestBuildRegistryMacOS(t *testing.T) {
+	dt := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte("Mac14,2\x00")},
+			{name: "compatible", value: []byte("J413AP\x00Mac14,2\x00AppleARM\x00")},
+		},
+		children: []*dtNode{
+			{props: []dtProp{{name: "name", value: []byte("chosen\x00")}}},
+			{
+				props: []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+				children: []*dtNode{
+					{props: []dtProp{{name: "name", value: []byte("disp0\x00")}}},
+				},
+			},
+		},
+	}
+	root := buildRegistry(dt, false)
+	platform := root.children[0]
+	if platform.name != "J413AP" {
+		t.Fatalf("platform name = %q, want J413AP", platform.name)
+	}
+	serial, idx := platform.props.get("IOPlatformSerialNumber")
+	if idx < 0 || serial != vStr("C02J4130MAC1") {
+		t.Fatalf("serial = %#v (idx %d)", serial, idx)
+	}
+}

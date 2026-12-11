@@ -38,9 +38,9 @@ struct CacheMapping { uint64_t addr, size, file_off; uint32_t max_prot, init_pro
 // inherited across fork(). Read-only/RX subcache segments + the read-only dynamic region
 // stay mapped across exec_image(); only the writable segments (3 .dylddata files on iOS
 // 27) are remapped fresh per process.
-constexpr int kMaxWrFiles = 64;
-constexpr int kMaxWrMaps = 256;
-constexpr int kMaxRoRanges = 256;
+constexpr int kMaxWrFiles = 128;
+constexpr int kMaxWrMaps = 512;
+constexpr int kMaxRoRanges = 512;
 
 struct WrMap {
   uint64_t addr, size, file_off;
@@ -49,7 +49,6 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
-
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
   static char p[320];
@@ -70,6 +69,14 @@ T rd(const uint8_t* p) {
   T v;
   memcpy(&v, p, sizeof v);
   return v;
+}
+
+uint32_t be32(const uint8_t* p) {
+  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+
+uint64_t be64(const uint8_t* p) {
+  return (uint64_t(be32(p)) << 32) | be32(p + 4);
 }
 
 bool is_cache_file(const char* name) {
@@ -363,8 +370,9 @@ uint64_t alloc_trampoline_near(uint64_t lo, uint64_t hi, uint64_t len) {
   for (uint64_t a = up_start; a + len <= up_end && a + len <= vm::kNestingStart; a += vm::kPage) {
     if (vm::is_free(a, len)) return a;
   }
-  uint64_t dn_end = hi > kMaxSpan ? hi - kMaxSpan : vm::kSharedRegionBase;
-  if (dn_end < vm::kSharedRegionBase) dn_end = vm::kSharedRegionBase;
+  uint64_t dn_floor = vm::is_macos() ? vm::kGuestLo : vm::kSharedRegionBase;
+  uint64_t dn_end = hi > kMaxSpan ? hi - kMaxSpan : dn_floor;
+  if (dn_end < dn_floor) dn_end = dn_floor;
   uint64_t dn_start = vm::round_down(lo);
   if (dn_start >= len + dn_end) {
     for (uint64_t a = dn_start - len; a >= dn_end; a -= vm::kPage) {
@@ -558,8 +566,11 @@ const char* known_path(uint64_t dev, uint64_t ino) {
 }
 
 const char* shared_cache_dir() {
-  // iOS keeps the cache in the OS cryptex; watchOS has none and keeps it on the System volume.
+  // iOS/iPadOS keep the cache in the OS cryptex (Caches/com.apple.dyld); macOS keeps it in
+  // the OS cryptex under System/Library/dyld (or Preboot); watchOS has no cryptex.
   static const char* const kDirs[] = {"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+                                      "/System/Cryptexes/OS/System/Library/dyld",
+                                      "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
                                       "/System/Library/Caches/com.apple.dyld"};
   static const char* found = nullptr;
   if (found) return found;
@@ -698,14 +709,47 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   struct stat st;
   fstat(fd, &st);
   uint8_t hdr[32];
-  if (pread(fd, hdr, 32, 0) != 32 || rd<uint32_t>(hdr) != 0xFEEDFACF ||
-      rd<uint32_t>(hdr + 4) != 0x0100000C || rd<uint32_t>(hdr + 12) != filetype) {
+  if (pread(fd, hdr, 32, 0) != 32) {
     close(fd);
     return 8;  // ENOEXEC
   }
+  uint64_t slice_off = 0;
+  const uint32_t fat_magic = be32(hdr);
+  if (fat_magic == 0xCAFEBABEu || fat_magic == 0xCAFEBABFu) {
+    const bool fat64 = fat_magic == 0xCAFEBABFu;
+    uint32_t nfat = be32(hdr + 4);
+    if (nfat > 32) nfat = 32;
+    bool found = false;
+    for (uint32_t i = 0; i < nfat; ++i) {
+      uint8_t a[32];
+      const size_t esz = fat64 ? 32 : 20;
+      if (pread(fd, a, esz, static_cast<off_t>(8 + i * esz)) != static_cast<ssize_t>(esz)) break;
+      const uint32_t cputype = be32(a);
+      const uint32_t subtype = be32(a + 4);
+      if (cputype == 0x0100000Cu) {
+        slice_off = fat64 ? be64(a + 8) : be32(a + 8);
+        found = true;
+        if ((subtype & 0xFFu) == 2) break;  // prefer arm64e over arm64
+      }
+    }
+    if (!found || pread(fd, hdr, 32, static_cast<off_t>(slice_off)) != 32) {
+      close(fd);
+      return 8;
+    }
+  }
+  if (rd<uint32_t>(hdr) != 0xFEEDFACF || rd<uint32_t>(hdr + 4) != 0x0100000C ||
+      rd<uint32_t>(hdr + 12) != filetype) {
+    close(fd);
+    return 8;  // ENOEXEC
+  }
+  const bool is_arm64e = (rd<uint32_t>(hdr + 8) & 0xFFu) == 2;
+  uint32_t platform = 0;
   uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
   uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
-  if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(slice_off + 32)) != static_cast<ssize_t>(sizeofcmds)) {
+    close(fd);
+    return 8;
+  }
   uint64_t mh = 0, entry = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
@@ -726,6 +770,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
     uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
+    if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 24) {
+      platform = rd<uint32_t>(cmds + off + 8);
+    }
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
     }
@@ -742,8 +789,20 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (filesize) {
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
-          void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
-                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
+          const uint64_t abs_off = slice_off + fileoff;
+          void* r = MAP_FAILED;
+          if ((abs_off & (host_page - 1)) == 0) {
+            r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
+                     MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(abs_off));
+          } else {
+            r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (r != MAP_FAILED &&
+                pread(fd, r, filesize, static_cast<off_t>(abs_off)) != static_cast<ssize_t>(filesize)) {
+              r = MAP_FAILED;
+              errno = EIO;
+            }
+          }
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
@@ -792,6 +851,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (!mh) return 8;
   out->mh = mh;
   out->entry = entry;
+  out->is_arm64e = is_arm64e;
+  out->platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, guest_path);
   out->dev = dev;
@@ -830,7 +891,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
            (unsigned long long)g_cache.ino);
   snprintf(apple[napple++], 160, "executable_cdhash=%040llx", 0ull);
   snprintf(apple[napple++], 160, "executable_boothash=%040llx", 0ull);
-  snprintf(apple[napple++], 160, "arm64e_abi=os");
+  if (exe.is_arm64e) snprintf(apple[napple++], 160, "arm64e_abi=os");
   snprintf(apple[napple++], 160, "th_port=0x%x", main_thread_port);
   snprintf(apple[napple++], 160, "stack_guard=0x%llx", (unsigned long long)(rnd[1] & ~0xFFull));
   snprintf(apple[napple++], 160, "malloc_entropy=0x%llx,0x%llx", (unsigned long long)rnd[2],

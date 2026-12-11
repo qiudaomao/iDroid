@@ -713,7 +713,7 @@ func prepareCacheFile(path string, o Options) error {
 				rewriteCode(b, m, o)
 			}
 		}
-		if o.SkipCodePatches {
+		if o.SkipCodePatches || (len(b) >= 0xdc && le.Uint32(b[0xd8:]) == 1) {
 			return nil
 		}
 		_, err = applyCodePatches(b)
@@ -753,6 +753,9 @@ func patchCache(dir string) error {
 		}
 		if err := mapFile(p, func(b []byte) error {
 			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+				return nil
+			}
+			if len(b) >= 0xdc && le.Uint32(b[0xd8:]) == 1 {
 				return nil
 			}
 			_, err := applyCodePatches(b)
@@ -832,6 +835,7 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
+	fl.BoolVar(&o.SkipCodePatches, "no-patches", false, "skip iPhone-specific QuartzCore code patches (for iPadOS/macOS)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()

@@ -21,6 +21,9 @@ import (
 // computer): what the system has made since is kept, except where it says otherwise.
 // lockscreen leaves the phone's lock screen as the firmware has it.
 func prepareData(root, ikernel string, lockscreen bool) error {
+	if isMacOSRoot(root) {
+		return prepareMacOSData(root, ikernel)
+	}
 	v := filepath.Join(root, "private/var")
 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
 	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
@@ -333,7 +336,7 @@ func dataCmd(args []string) error {
 	ikernel := fl.String("ikernel", "", "ikernel, which runs the firmware's newfs_apfs for the disk")
 	lockscreen := fl.Bool("lockscreen", false, "keep the phone's lock screen")
 	fl.Parse(args)
-	if *root == "" || *ikernel == "" || fl.NArg() != 0 {
+	if *root == "" || fl.NArg() != 0 || (*ikernel == "" && !isMacOSRoot(*root)) {
 		usage()
 	}
 	return prepareData(*root, *ikernel, *lockscreen)

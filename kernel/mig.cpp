@@ -336,6 +336,19 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(ipc::special_port_set(static_cast<int>(rq.kobj_data), arg<int32_t>(rq, 0), name));
       return 0;
     }
+    case gen::MIG_task_policy_set:
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    case gen::MIG_task_policy_get: {
+      // (flavor, policy_infoCnt, get_default) -> policy_info[cnt], get_default
+      uint32_t cnt = arg<uint32_t>(rq, 4);
+      if (cnt > 16) cnt = 16;
+      uint32_t payload[2 + 16] = {};
+      payload[0] = cnt;
+      payload[1 + cnt] = arg<uint32_t>(rq, 8);
+      n = r.simple(KERN_SUCCESS, payload, (2 + cnt) * 4);
+      return 0;
+    }
     case gen::MIG_task_info_from_user: {
       int32_t flavor = arg<int32_t>(rq, 0);
       uint32_t cnt = arg<uint32_t>(rq, 4);
@@ -633,7 +646,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
             unsigned long long a = 0, b2 = 0, o = 0;
             char perm[8] = {};
             if (sscanf(line, "%llx-%llx %7s %llx", &a, &b2, perm, &o) != 4) continue;
-            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::kGuestHi) continue;
+            if (b2 <= want || b2 <= vm::kGuestLo || a >= vm::guest_hi()) continue;
             if (perm[0] == '-' && perm[1] == '-' && perm[2] == '-') continue;
             lo = a < vm::kGuestLo ? vm::kGuestLo : a;
             hi = b2;

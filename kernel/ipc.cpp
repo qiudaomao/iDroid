@@ -608,7 +608,8 @@ bool handle_object(mig::Kobj k) {
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
          k == mig::Kobj::kIoInterest ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
-         k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
+         k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken ||
+         k == mig::Kobj::kAuditSession;
 }
 
 // The other end of eventlink end `p`, while it is alive.
@@ -1272,7 +1273,9 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &meta.seqno, 4);
   int32_t uid = static_cast<int32_t>(m->sender_uid), gid = static_cast<int32_t>(m->sender_gid);
-  int32_t audit[8] = {-1, uid, gid, uid, gid, m->sender_pid, m->sender_pid, 1};
+  int32_t auid = -1, asid = m->sender_pid;
+  if (trap::is_macos()) proc::audit_of_pid(m->sender_pid, &auid, &asid);
+  int32_t audit[8] = {auid, uid, gid, uid, gid, m->sender_pid, asid, 1};
   memcpy(tr + 20, audit, 32);
   memcpy(tr + 52, &meta.context, 8);
   memcpy(out + meta.size, tr, tsize);

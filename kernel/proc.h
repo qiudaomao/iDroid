@@ -50,6 +50,8 @@ int32_t host_pid_of(int32_t pid);  // -1: no such process
 // Finds children of this process that died without saying so (see proc.cpp). Returns
 // whether it has children that run.
 bool poll_children();
+// True if a child process is zombie/waitable on Linux right now (checked with WNOWAIT).
+bool waitable_child(int32_t* pid_out, uint32_t* uid_out, int32_t* status_out, int32_t* code_out);
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 
@@ -99,6 +101,12 @@ struct Info {
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// Per-process BSM auditinfo_addr_t (48 bytes on LP64: auid at +0, asid at +36).
+void get_audit_addr(uint8_t out[48]);
+void set_audit_addr(const uint8_t in[48]);
+int32_t self_asid();
+void set_self_asid(int32_t asid);
+void audit_of_pid(int32_t pid, int32_t* auid, int32_t* asid);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);

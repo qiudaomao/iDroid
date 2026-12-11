@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "path.h"
+#include "trap.h"
 
 namespace idroid::darwin {
 
@@ -155,6 +156,15 @@ bool is_immutable_system_path(const char* host_path) {
   auto match = [&](const char* prefix, size_t n) {
     return strncmp(rel, prefix, n) == 0 && (rel[n] == 0 || rel[n] == '/');
   };
+  if (trap::is_macos()) {
+    if (match("/System/Volumes/Data", 20)) return false;
+    if (match("/System/Library/Caches", 22) || match("/System/Library/Assets", 22) ||
+        match("/System/Library/AssetsV2", 24) || match("/System/Library/PreinstalledAssets", 34) ||
+        match("/System/Library/PreinstalledAssetsV2", 36) || match("/System/Library/Speech", 22) ||
+        match("/usr/local", 10) || match("/usr/libexec/cups", 17) || match("/usr/share/snmp", 15))
+      return false;
+    return match("/System", 7) || match("/usr", 4) || match("/bin", 4) || match("/sbin", 5);
+  }
   return match("/System", 7) || match("/Applications", 13) || match("/usr", 4) ||
          match("/bin", 4) || match("/sbin", 5);
 }
@@ -180,7 +190,18 @@ int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) 
 }
 
 uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
-  if (host_path && is_immutable_system_path(host_path)) return 0;
+  char buf[4096];
+  if (!host_path && fd >= 0 && trap::is_macos()) {
+    char link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, buf, sizeof buf - 1);
+    if (n > 0) { buf[n] = 0; host_path = buf; }
+  }
+  if (host_path && is_immutable_system_path(host_path)) {
+    // On macOS with SIP engaged, files on the sealed System volume carry SF_RESTRICTED
+    // (0x80000); rootless_check_trusted{_fd} requires it for launchd to trust system daemons.
+    return trap::is_macos() ? 0x00080000u : 0;
+  }
   uint32_t flags = 0;
   ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
                       : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
@@ -202,7 +223,12 @@ uint32_t default_owner(const char* host_path, int fd) {
     host_path = buf;
   }
   const char* m = strstr(host_path, "/private/var/mobile");
-  return m && (m[19] == 0 || m[19] == '/') ? 501 : 0;
+  if (m && (m[19] == 0 || m[19] == '/')) return 501;
+  if (trap::is_macos()) {
+    const char* u = strstr(host_path, "/Users/idroid");
+    if (u && (u[13] == 0 || u[13] == '/')) return 501;
+  }
+  return 0;
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {

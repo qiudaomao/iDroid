@@ -23,10 +23,23 @@ char g_cli_machine[32] = {};
 char g_cli_board[32] = {};
 char g_cli_target_type[32] = {};
 char g_cli_hostname[32] = {};
+bool g_cli_macos = false;
 
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
 
 void apply_cli_overrides() {
+  if (g_cli_macos) {
+    if (!g_cli_machine[0] && strncmp(g_id.machine, "Mac", 3) != 0) {
+      set(g_id.machine, sizeof g_id.machine, "Mac14,2");
+      set(g_id.board, sizeof g_id.board, "J413AP");
+      set(g_id.target_type, sizeof g_id.target_type, "J413");
+      set(g_id.hostname, sizeof g_id.hostname, "Mac");
+    }
+    if (strcmp(g_id.os_build, "24B156") == 0) set(g_id.os_build, sizeof g_id.os_build, "26B131");
+    if (strstr(g_id.kern_version, "RELEASE_ARM64_T8110"))
+      set(g_id.kern_version, sizeof g_id.kern_version,
+          "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8112");
+  }
   if (g_cli_machine[0]) set(g_id.machine, sizeof g_id.machine, g_cli_machine);
   if (g_cli_board[0]) set(g_id.board, sizeof g_id.board, g_cli_board);
   if (g_cli_target_type[0]) set(g_id.target_type, sizeof g_id.target_type, g_cli_target_type);
@@ -89,6 +102,12 @@ const Identity& get() {
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
 bool ipad() { return strncmp(get().machine, "iPad", 4) == 0; }
 bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
+bool macos() { return g_cli_macos || strncmp(get().machine, "Mac", 3) == 0; }
+
+void set_macos(bool on) {
+  g_cli_macos = on;
+  if (g_loaded) apply_cli_overrides();
+}
 
 void set_panel(uint32_t width, uint32_t height, uint32_t ppi) {
   if (width >= 200 && width <= 4096 && height >= 200 && height <= 4096) {
@@ -105,6 +124,7 @@ void set_device(const char* product, const char* target) {
     const char* host = "iPhone";
     if (strncmp(product, "iPad", 4) == 0) host = "iPad";
     else if (strncmp(product, "Watch", 5) == 0) host = "Apple-Watch";
+    else if (strncmp(product, "Mac", 3) == 0) host = "Mac";
     set(g_cli_hostname, sizeof g_cli_hostname, host);
   }
   if (target && target[0]) {

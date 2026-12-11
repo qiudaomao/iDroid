@@ -11,6 +11,7 @@ namespace idroid::path {
 inline constexpr size_t kMax = 4096;
 
 void set_root(const char* host_root);
+void load_firmlinks();
 const char* root();
 size_t root_len();
 // The host directory of this boot's shared memory files (POSIX shared memory and

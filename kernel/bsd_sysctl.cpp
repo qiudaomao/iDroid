@@ -65,6 +65,7 @@ struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
 
+bool g_macos = false;
 const Entry kEntries[] = {
     {"kern.ostype", {1, 1}, [] { return str("Darwin"); }},
     {"kern.osrelease", {1, 2}, [] { return str("27.2.0"); }},
@@ -76,14 +77,24 @@ const Entry kEntries[] = {
     {"kern.argmax", {1, 8}, [] { return i32(1048576); }},
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(identity::get().hostname); }},
+    {"kern.hostid", {1, 11}, [] { return i32(0); }},
+    {"kern.wq_max_threads", {0}, [] { return i32(512); }},
+    {"kern.wq_max_constrained_threads", {0}, [] { return i32(64); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},
     {"kern.maxprocperuid", {1, 30}, [] { return i32(1000); }},
     {"kern.usrstack64", {1, 59}, [] { return i64(0x170000000); }},
     {"kern.osversion", {1, 65}, [] { return str(identity::get().os_build); }},
+    {"kern.safeboot", {1, 66}, [] { return i32(0); }},
+    {"kern.netboot", {0}, [] { return i32(0); }},
+    {"kern.serverperfmode", {0}, [] { return i32(0); }},
+    {"kern.bootuuid", {0}, [] { return str("6B0E3C9A-1D27-4F2A-9C11-D27A00000002"); }},
+    {"hw.optional.x86_64", {0}, [] { return i32(0); }},
+    {"hw.use_kernelmanagerd", {0}, [] { return i32(0); }},
     {"kern.osproductversion", {0}, [] { return str(identity::get().os_version); }},
-    {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
+    {"kern.osproductversioncompat", {0}, [] { return str(g_macos ? "10.16" : identity::get().os_version); }},
+    {"kern.iossupportversion", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
     // bluetoothd checks kern.hv_vmm_present to skip BlueTool hardware init and select its
@@ -127,8 +138,8 @@ const Entry kEntries[] = {
     {"vm.ecc.enabled", {0}, [] { return i32(0); }},
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] { return i32(80); }},
-    {"hw.machine", {6, 1}, [] { return str(identity::get().machine); }},
-    {"hw.model", {6, 2}, [] { return str(identity::get().board); }},
+    {"hw.machine", {6, 1}, [] { return str(g_macos ? "arm64" : identity::get().machine); }},
+    {"hw.model", {6, 2}, [] { return str(g_macos ? identity::get().machine : identity::get().board); }},
     {"hw.ncpu", {6, 3}, [] { return i32(ncpu()); }},
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
@@ -182,6 +193,10 @@ constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
 const Entry* by_name(const char* n, size_t len) {
+  // On macOS, returning ENOENT for vm.malloc_ranges makes libmalloc run without
+  // VM user-range voids (same as macOS-DroidVM's malloc-ranges-off=1).
+  if (g_macos && len == 16 && memcmp(n, "vm.malloc_ranges", 16) == 0) return nullptr;
+  if (!g_macos && len == 22 && memcmp(n, "kern.iossupportversion", 22) == 0) return nullptr;
   for (const auto& e : kEntries)
     if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
   return nullptr;
@@ -566,6 +581,50 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const int* name = reinterpret_cast<const int*>(a[0]);
   unsigned n = static_cast<unsigned>(a[1]);
+  if (n >= 3 && name[0] == 0 && name[1] == 1) {
+    // CTL_SYSCTL_NAME: {0, 1, oid...} -> name string
+    const Entry* e = by_oid(name + 2, n - 2);
+    if (!e) return Sys::fail(d::ENOENT_);
+    uint64_t len = strlen(e->name) + 1;
+    if (a[2] && a[3]) {
+      uint64_t cap = 0;
+      memcpy(&cap, reinterpret_cast<void*>(a[3]), 8);
+      if (cap < len) return Sys::fail(d::ENOMEM_);
+      memcpy(reinterpret_cast<void*>(a[2]), e->name, len);
+    }
+    if (a[3]) memcpy(reinterpret_cast<void*>(a[3]), &len, 8);
+    return Sys::ok();
+  }
+  if (n >= 3 && name[0] == 0 && name[1] == 4) {
+    // CTL_SYSCTL_OIDFMT: {0, 4, oid...} -> {uint32_t kind, char fmt[]}
+    const Entry* e = by_oid(name + 2, n - 2);
+    if (!e) return Sys::fail(d::ENOENT_);
+    Value v = e->get();
+    uint32_t kind = 0x80000000u;  // CTLFLAG_RD
+    const char* fmt = "S";
+    switch (v.type) {
+      case T::kStr: kind |= 3u; fmt = "A"; break;      // CTLTYPE_STRING
+      case T::kI32: kind |= 2u; fmt = "I"; break;      // CTLTYPE_INT
+      case T::kI64: kind |= 5u; fmt = "Q"; break;      // CTLTYPE_QUAD
+      case T::kOpaque:
+        kind |= 4u;                                    // CTLTYPE_OPAQUE
+        if (strcmp(e->name, "kern.boottime") == 0 || strcmp(e->name, "kern.waketime") == 0) fmt = "S,timeval";
+        break;
+    }
+    uint8_t out[32];
+    memcpy(out, &kind, 4);
+    size_t flen = strlen(fmt) + 1;
+    memcpy(out + 4, fmt, flen);
+    uint64_t len = 4 + flen;
+    if (a[2] && a[3]) {
+      uint64_t cap = 0;
+      memcpy(&cap, reinterpret_cast<void*>(a[3]), 8);
+      if (cap < len) return Sys::fail(d::ENOMEM_);
+      memcpy(reinterpret_cast<void*>(a[2]), out, len);
+    }
+    if (a[3]) memcpy(reinterpret_cast<void*>(a[3]), &len, 8);
+    return Sys::ok();
+  }
   if (n >= 2 && name[0] == 0 && name[1] == 3) {
     // sysctl.name2oid: newp = name, oldp = int[]
     const char* nm = reinterpret_cast<const char*>(a[4]);
@@ -670,4 +729,10 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   return read_value(*e, a[2], a[3]);
 }
 
+void set_macos(bool on) {
+  g_macos = on;
+  identity::set_macos(on);
+}
+
+bool is_macos() { return g_macos; }
 }  // namespace idroid::trap

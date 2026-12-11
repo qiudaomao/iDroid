@@ -38,12 +38,14 @@ struct Image {
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid
   uint64_t dev = 0, ino = 0;
+  bool is_arm64e = true;
+  uint32_t platform = 0;  // LC_BUILD_VERSION platform (1 macOS, 2 iOS)
 };
-// Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
+// Maps /usr/lib/dyld (MH_DYLINKER, thin or fat) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
-// Maps a thin arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
+// Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 
 // Allocates the main thread's stack and writes KernelArgs:

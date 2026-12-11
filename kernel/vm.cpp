@@ -21,13 +21,15 @@
 namespace idroid::vm {
 namespace {
 
-constexpr uint64_t kPages = (kGuestHi - kGuestLo) / kPage;
-uint64_t g_bits[kPages / 64];  // 1 = used
+constexpr uint64_t kMaxPages = (kMaxGuestHi - kGuestLo) / kPage;
+uint64_t g_bits[kMaxPages / 64];  // 1 = used
 std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
-uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
+uint64_t g_alloc_cur = 0;  // next-fit page cursor for default alloc hint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
+uint64_t g_guest_hi = kGuestHi;
+bool g_macos = false;
 
-constexpr int kMaxRoRanges = 256;
+constexpr int kMaxRoRanges = 512;
 Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 uint64_t g_ro_lo = 0, g_ro_hi = 0;
@@ -142,22 +144,53 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 }  // namespace
 
+void set_macos(bool on) { g_macos = on; }
+bool is_macos() { return g_macos; }
+uint64_t guest_hi() { return g_guest_hi; }
+uint64_t alloc_hint() { return g_macos ? kMacAllocHint : kAllocHint; }
+
 void reserve_all() {
-  void* r = mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-  if (r != reinterpret_cast<void*>(kGuestLo))
-    fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
-          (unsigned long long)kGuestHi, strerror(errno));
+  static bool g_reserved = false;
+  if (g_reserved) return;
+  g_reserved = true;
+  if (g_macos) {
+    // Cap at 488 GiB (0x7a00000000) so shm::init()'s 8 GiB arena + host allocations fit
+    // cleanly below 39-bit Android scudo/stack (~0x7de6e00000..0x8000000000) while covering
+    // macOS xzone_malloc's 0x7180000000..0x7780000000 range.
+    constexpr uint64_t kMacTargetHi = 0x7a00000000ull;
+    uint64_t reserved = 0;
+    for (uint64_t hi = kMacTargetHi; hi >= kGuestHi; hi -= (4ull << 30)) {
+      void* r = mmap(reinterpret_cast<void*>(kGuestLo), hi - kGuestLo, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+      if (r == reinterpret_cast<void*>(kGuestLo)) {
+        reserved = hi;
+        break;
+      }
+      if (hi < kGuestHi + (4ull << 30)) break;
+    }
+    if (!reserved)
+      fatal("cannot reserve macOS guest range from %#llx: %s", (unsigned long long)kGuestLo, strerror(errno));
+    g_guest_hi = reserved;
+    ILOG(kLoad, "macOS guest VA reserved: %#llx..%#llx (%llu GiB)", (unsigned long long)kGuestLo,
+         (unsigned long long)g_guest_hi, (unsigned long long)((g_guest_hi - kGuestLo) >> 30));
+  } else {
+    g_guest_hi = kGuestHi;
+    void* r = mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (r != reinterpret_cast<void*>(kGuestLo))
+      fatal("cannot reserve the guest range %#llx..%#llx: %s", (unsigned long long)kGuestLo,
+            (unsigned long long)g_guest_hi, strerror(errno));
+  }
   // Keep the commpage nesting area out of the allocator.
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
 }
 
 void reset() {
   memobj::reset_local();
-  mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
+  mmap(reinterpret_cast<void*>(kGuestLo), g_guest_hi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   // (Not memset: untouched pages of the map stay shared with the parent.)
-  clear_outside_nesting(kGuestLo, kGuestHi);
+  clear_outside_nesting(kGuestLo, g_guest_hi);
   set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -177,12 +210,12 @@ void reset_keeping(const Range* kept, int nkept) {
     }
     if (kept[i].hi > cur) cur = kept[i].hi;
   }
-  if (cur < kGuestHi) {
-    if (any_used(cur, kGuestHi)) {
-      mmap(reinterpret_cast<void*>(cur), kGuestHi - cur, PROT_NONE,
+  if (cur < g_guest_hi) {
+    if (any_used(cur, g_guest_hi)) {
+      mmap(reinterpret_cast<void*>(cur), g_guest_hi - cur, PROT_NONE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
     }
-    clear_outside_nesting(cur, kGuestHi);
+    clear_outside_nesting(cur, g_guest_hi);
   }
   g_alloc_cur = 0;
   g_heap_cur = 0;
@@ -256,13 +289,16 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
     }
     return UINT64_MAX;
   };
+  if (hint == 0) hint = alloc_hint();
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
-  uint64_t top = kPages;
-  uint64_t* cur = hint == kAllocHint ? &g_alloc_cur : (hint == kHeapRangeLo ? &g_heap_cur : nullptr);
+  uint64_t top = (g_guest_hi - kGuestLo) / kPage;
+  const uint64_t def_hint = alloc_hint();
+  uint64_t* cur = hint == def_hint ? &g_alloc_cur : (!g_macos && hint == kHeapRangeLo ? &g_heap_cur : nullptr);
   // Keep default-range allocations in [kAllocHint, kDefaultRangeEnd) before spilling above,
-  // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling.
-  uint64_t pref_hi = hint == kAllocHint ? (kDefaultRangeEnd - kGuestLo) / kPage
-                   : (hint == kHeapRangeLo ? (kHeapRangeHi - kGuestLo) / kPage : top);
+  // and heap-range allocations in [kHeapRangeLo, kHeapRangeHi) before spilling (iOS only).
+  uint64_t pref_hi = g_macos ? top
+                   : (hint == kAllocHint ? (kDefaultRangeEnd - kGuestLo) / kPage
+                   : (hint == kHeapRangeLo ? (kHeapRangeHi - kGuestLo) / kPage : top));
   uint64_t r = UINT64_MAX;
   if (cur && *cur >= h && *cur < pref_hi) {
     r = search(*cur, pref_hi);
@@ -310,18 +346,27 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   uint64_t align = kPage;
   if (mask >= kPage) align = mask + 1;
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
-    bool heap = is_heap_tag(flags >> 24);
-    uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
-    uint64_t hint = (addr >= lo && addr < hi) ? addr : (heap ? kHeapRangeLo : kAllocHint);
-    addr = allocate(len, hint, align);
-    if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range
-      mark(addr, len, false);
-      addr = 0;
+    if (g_macos) {
+      uint64_t hint = (addr >= kGuestLo && addr < g_guest_hi) ? addr : alloc_hint();
+      addr = allocate(len, hint, align);
+    } else {
+      bool heap = is_heap_tag(flags >> 24);
+      uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
+      uint64_t hint = (addr >= lo && addr < hi) ? addr : (heap ? kHeapRangeLo : kAllocHint);
+      addr = allocate(len, hint, align);
+      if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range
+        mark(addr, len, false);
+        addr = 0;
+      }
     }
     if (!addr) return 3;  // KERN_NO_SPACE
   } else if (!range_in_guest(addr, len) || (addr & (kPage - 1))) {
+    ILOG(kMissing, "vm_map fixed out of guest: %#llx+%#llx flags %#x (guest_hi %#llx)",
+         (unsigned long long)addr, (unsigned long long)len, flags, (unsigned long long)g_guest_hi);
     return 1;  // KERN_INVALID_ADDRESS
   } else if (!(flags & 0x4000) && !is_free(addr, len)) {
+    ILOG(kMissing, "vm_map fixed busy: %#llx+%#llx flags %#x", (unsigned long long)addr,
+         (unsigned long long)len, flags);
     return 3;
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);

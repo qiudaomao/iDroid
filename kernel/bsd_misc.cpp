@@ -7,6 +7,9 @@
 #include <unistd.h>
 #include <cerrno>
 #include <cstdio>
+#include <linux/futex.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
 
@@ -17,9 +20,11 @@
 #include "identity.h"
 #include "ipc.h"
 #include "log.h"
+#include "path.h"
 #include "proc.h"
 #include "shm.h"
 #include "trap.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
 
 namespace idroid::trap {
@@ -215,6 +220,306 @@ Sys persona_call(const uint64_t* a) {
 
 
 
+// System V shared memory and semaphores (macOS IPC; Android kernels omit CONFIG_SYSVIPC).
+// Backed by shared arena metadata + files under path::shm_dir() mapped into guest VA.
+struct SysVShmSeg {
+  bool used;
+  bool removed;
+  int32_t key;
+  uint32_t id;
+  uint64_t size;
+  uint32_t mode;
+  int32_t cpid;
+  int32_t nattch;
+};
+struct SysVSemSet {
+  bool used;
+  int32_t key;
+  uint32_t id;
+  int32_t nsems;
+  uint32_t mode;
+  int32_t vals[32];
+};
+struct SysVTable {
+  shm::Lock lock;
+  uint32_t next_id;
+  std::atomic<uint32_t> sem_seq;
+  SysVShmSeg shm[64];
+  SysVSemSet sem[64];
+};
+static_assert(sizeof(SysVTable) <= 64 * 1024);
+
+SysVTable* sysv_table() {
+  static SysVTable* t;
+  if (!t) {
+    t = static_cast<SysVTable*>(proc::shared_slot("sysv", sizeof(SysVTable)));
+    shm::Hold h(t->lock);
+    if (t->next_id == 0) t->next_id = 1;
+  }
+  return t;
+}
+
+struct LocalShmAttach {
+  uint64_t addr;
+  uint64_t len;
+  int slot;
+};
+LocalShmAttach g_local_shm[64];
+
+void sysv_shm_file(uint32_t id, char* out, size_t cap) {
+  const char* hdir = path::shm_dir();
+  mkdir(hdir, 0777);
+  snprintf(out, cap, "%s/sysv-shm-%u", hdir, id);
+}
+
+Sys do_shmget(int32_t key, uint64_t size, int32_t flags) {
+  SysVTable* t = sysv_table();
+  shm::Hold h(t->lock);
+  constexpr int32_t kIpcPrivate = 0, kIpcCreat = 0x200, kIpcExcl = 0x400;
+  if (key != kIpcPrivate) {
+    for (int i = 0; i < 64; ++i) {
+      if (t->shm[i].used && !t->shm[i].removed && t->shm[i].key == key) {
+        if ((flags & (kIpcCreat | kIpcExcl)) == (kIpcCreat | kIpcExcl)) return Sys::fail(d::EEXIST_);
+        if (size > t->shm[i].size) return Sys::fail(d::EINVAL_);
+        return Sys::ok(t->shm[i].id);
+      }
+    }
+    if (!(flags & kIpcCreat)) return Sys::fail(d::ENOENT_);
+  }
+  if (size == 0) return Sys::fail(d::EINVAL_);
+  int free_i = -1;
+  for (int i = 0; i < 64; ++i)
+    if (!t->shm[i].used) { free_i = i; break; }
+  if (free_i < 0) return Sys::fail(d::ENOSPC_);
+  uint64_t rsize = vm::round_up(size);
+  uint32_t id = (t->next_id++ << 6) | static_cast<uint32_t>(free_i);
+  char path[path::kMax];
+  sysv_shm_file(id, path, sizeof path);
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+  if (fd < 0) return Sys::fail(d::err(errno));
+  if (ftruncate(fd, static_cast<off_t>(rsize)) != 0) {
+    int e = errno;
+    close(fd);
+    unlink(path);
+    return Sys::fail(d::err(e));
+  }
+  close(fd);
+  t->shm[free_i] = {true, false, key, id, rsize, static_cast<uint32_t>(flags & 0777), proc::self_pid(), 0};
+  return Sys::ok(id);
+}
+
+Sys do_shmat(int32_t shmid, uint64_t addr, int32_t flags) {
+  SysVTable* t = sysv_table();
+  int slot = -1;
+  uint64_t size = 0;
+  uint32_t id = static_cast<uint32_t>(shmid);
+  {
+    shm::Hold h(t->lock);
+    for (int i = 0; i < 64; ++i)
+      if (t->shm[i].used && t->shm[i].id == id) { slot = i; size = t->shm[i].size; break; }
+    if (slot < 0) return Sys::fail(d::EINVAL_);
+    t->shm[slot].nattch++;
+  }
+  char path[path::kMax];
+  sysv_shm_file(id, path, sizeof path);
+  bool rdonly = (flags & 0x1000 /* SHM_RDONLY */) != 0;
+  int fd = open(path, rdonly ? O_RDONLY | O_CLOEXEC : O_RDWR | O_CLOEXEC);
+  if (fd < 0) {
+    shm::Hold h(t->lock);
+    t->shm[slot].nattch--;
+    return Sys::fail(d::err(errno));
+  }
+  uint64_t target = addr;
+  if (!target || (target & (vm::kPage - 1)) || !vm::is_free(target, size)) {
+    target = vm::allocate(size, vm::alloc_hint());
+  }
+  if (!target) {
+    close(fd);
+    shm::Hold h(t->lock);
+    t->shm[slot].nattch--;
+    return Sys::fail(d::ENOMEM_);
+  }
+  void* r = mmap(reinterpret_cast<void*>(target), size, rdonly ? PROT_READ : (PROT_READ | PROT_WRITE),
+                 MAP_SHARED | MAP_FIXED, fd, 0);
+  close(fd);
+  if (r == MAP_FAILED) {
+    int e = errno;
+    vm::release(target, size);
+    shm::Hold h(t->lock);
+    t->shm[slot].nattch--;
+    return Sys::fail(d::err(e));
+  }
+  vm::mark(target, size, true);
+  for (auto& a : g_local_shm) {
+    if (!a.addr) { a = {target, size, slot}; break; }
+  }
+  return Sys::ok(target);
+}
+
+Sys do_shmdt(uint64_t addr) {
+  for (auto& a : g_local_shm) {
+    if (a.addr == addr && a.len) {
+      vm::release(a.addr, a.len);
+      SysVTable* t = sysv_table();
+      shm::Hold h(t->lock);
+      SysVShmSeg& seg = t->shm[a.slot];
+      if (seg.nattch > 0) seg.nattch--;
+      if (seg.removed && seg.nattch == 0) {
+        char path[path::kMax];
+        sysv_shm_file(seg.id, path, sizeof path);
+        unlink(path);
+        seg.used = false;
+      }
+      a = {};
+      return Sys::ok(0);
+    }
+  }
+  return Sys::fail(d::EINVAL_);
+}
+
+Sys do_shmctl(int32_t shmid, int32_t cmd, uint64_t buf) {
+  SysVTable* t = sysv_table();
+  shm::Hold h(t->lock);
+  int slot = -1;
+  for (int i = 0; i < 64; ++i)
+    if (t->shm[i].used && t->shm[i].id == static_cast<uint32_t>(shmid)) { slot = i; break; }
+  if (slot < 0) return Sys::fail(d::EINVAL_);
+  SysVShmSeg& seg = t->shm[slot];
+  if (cmd == 0 /* IPC_RMID */) {
+    seg.removed = true;
+    if (seg.nattch <= 0) {
+      char path[path::kMax];
+      sysv_shm_file(seg.id, path, sizeof path);
+      unlink(path);
+      seg.used = false;
+    }
+    return Sys::ok(0);
+  }
+  if (cmd == 2 /* IPC_STAT */) {
+    if (!buf) return Sys::fail(d::EFAULT_);
+    uint8_t ds[76] = {};
+    uint32_t segsz = static_cast<uint32_t>(seg.size);
+    uint16_t mode = static_cast<uint16_t>(seg.mode);
+    uint16_t nattch = static_cast<uint16_t>(seg.nattch);
+    memcpy(ds + 16, &mode, 2);       // shm_perm.mode
+    memcpy(ds + 24, &segsz, 4);      // shm_segsz
+    memcpy(ds + 36, &seg.cpid, 4);   // shm_cpid
+    memcpy(ds + 40, &nattch, 2);     // shm_nattch
+    memcpy(gp<uint8_t>(buf), ds, sizeof ds);
+    return Sys::ok(0);
+  }
+  if (cmd == 1 /* IPC_SET */) return Sys::ok(0);
+  return Sys::fail(d::EINVAL_);
+}
+
+Sys do_semget(int32_t key, int32_t nsems, int32_t flags) {
+  SysVTable* t = sysv_table();
+  shm::Hold h(t->lock);
+  constexpr int32_t kIpcPrivate = 0, kIpcCreat = 0x200, kIpcExcl = 0x400;
+  if (key != kIpcPrivate) {
+    for (int i = 0; i < 64; ++i) {
+      if (t->sem[i].used && t->sem[i].key == key) {
+        if ((flags & (kIpcCreat | kIpcExcl)) == (kIpcCreat | kIpcExcl)) return Sys::fail(d::EEXIST_);
+        if (nsems > t->sem[i].nsems) return Sys::fail(d::EINVAL_);
+        return Sys::ok(t->sem[i].id);
+      }
+    }
+    if (!(flags & kIpcCreat)) return Sys::fail(d::ENOENT_);
+  }
+  if (nsems <= 0 || nsems > 32) return Sys::fail(d::EINVAL_);
+  int free_i = -1;
+  for (int i = 0; i < 64; ++i)
+    if (!t->sem[i].used) { free_i = i; break; }
+  if (free_i < 0) return Sys::fail(d::ENOSPC_);
+  uint32_t id = (t->next_id++ << 6) | static_cast<uint32_t>(free_i);
+  t->sem[free_i] = {true, key, id, nsems, static_cast<uint32_t>(flags & 0777), {}};
+  return Sys::ok(id);
+}
+
+Sys do_semop(int32_t semid, uint64_t sops_ptr, uint64_t nsops) {
+  if (nsops == 0) return Sys::ok(0);
+  if (!sops_ptr || nsops > 32) return Sys::fail(d::EINVAL_);
+  struct Sembuf { uint16_t num; int16_t op; int16_t flg; };
+  Sembuf ops[32];
+  memcpy(ops, gp<uint8_t>(sops_ptr), nsops * sizeof(Sembuf));
+  SysVTable* t = sysv_table();
+  while (true) {
+    uint32_t seq = t->sem_seq.load(std::memory_order_acquire);
+    bool would_block = false;
+    {
+      shm::Hold h(t->lock);
+      int slot = -1;
+      for (int i = 0; i < 64; ++i)
+        if (t->sem[i].used && t->sem[i].id == static_cast<uint32_t>(semid)) { slot = i; break; }
+      if (slot < 0) return Sys::fail(d::EINVAL_);
+      SysVSemSet& s = t->sem[slot];
+      for (uint64_t i = 0; i < nsops; ++i) {
+        if (ops[i].num >= s.nsems) return Sys::fail(27 /* EFBIG */);
+        int32_t v = s.vals[ops[i].num];
+        if ((ops[i].op < 0 && v + ops[i].op < 0) || (ops[i].op == 0 && v != 0)) {
+          if (ops[i].flg & 0x800 /* IPC_NOWAIT */) return Sys::fail(d::EAGAIN_);
+          would_block = true;
+          break;
+        }
+      }
+      if (!would_block) {
+        for (uint64_t i = 0; i < nsops; ++i) s.vals[ops[i].num] += ops[i].op;
+        t->sem_seq.fetch_add(1, std::memory_order_release);
+        shm::wake_all(&t->sem_seq);
+        return Sys::ok(0);
+      }
+    }
+    shm::wait(&t->sem_seq, seq, 50);
+  }
+}
+
+Sys do_semctl(int32_t semid, int32_t semnum, int32_t cmd, uint64_t arg) {
+  SysVTable* t = sysv_table();
+  shm::Hold h(t->lock);
+  int slot = -1;
+  for (int i = 0; i < 64; ++i)
+    if (t->sem[i].used && t->sem[i].id == static_cast<uint32_t>(semid)) { slot = i; break; }
+  if (slot < 0) return Sys::fail(d::EINVAL_);
+  SysVSemSet& s = t->sem[slot];
+  switch (cmd) {
+    case 0:  // IPC_RMID
+      s.used = false;
+      t->sem_seq.fetch_add(1, std::memory_order_release);
+      shm::wake_all(&t->sem_seq);
+      return Sys::ok(0);
+    case 5:  // GETVAL
+      if (semnum < 0 || semnum >= s.nsems) return Sys::fail(d::EINVAL_);
+      return Sys::ok(static_cast<uint64_t>(s.vals[semnum]));
+    case 8:  // SETVAL
+      if (semnum < 0 || semnum >= s.nsems) return Sys::fail(d::EINVAL_);
+      s.vals[semnum] = static_cast<int32_t>(arg);
+      t->sem_seq.fetch_add(1, std::memory_order_release);
+      shm::wake_all(&t->sem_seq);
+      return Sys::ok(0);
+    case 6:  // GETALL
+      if (!arg) return Sys::fail(d::EFAULT_);
+      for (int i = 0; i < s.nsems; ++i) {
+        uint16_t v = static_cast<uint16_t>(s.vals[i]);
+        memcpy(gp<uint8_t>(arg) + i * 2, &v, 2);
+      }
+      return Sys::ok(0);
+    case 9:  // SETALL
+      if (!arg) return Sys::fail(d::EFAULT_);
+      for (int i = 0; i < s.nsems; ++i) {
+        uint16_t v = 0;
+        memcpy(&v, gp<uint8_t>(arg) + i * 2, 2);
+        s.vals[i] = v;
+      }
+      t->sem_seq.fetch_add(1, std::memory_order_release);
+      shm::wake_all(&t->sem_seq);
+      return Sys::ok(0);
+    case 1: case 2:  // IPC_SET, IPC_STAT
+      return Sys::ok(0);
+    default:
+      return Sys::fail(d::EINVAL_);
+  }
+}
+
 }  // namespace
 
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
@@ -255,8 +560,8 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_objc_bp_assist_cfg_np:
     case B_pid_shutdown_sockets:
     case B_auditon:
-    case B_setaudit_addr:
-    case B_audit_session_join:
+    case B_record_system_event:
+    case B___disable_threadsignal:
       *out = Sys::ok(0);
       return true;
     case B_work_interval_ctl: {
@@ -342,14 +647,134 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = fileport_makefd(static_cast<uint32_t>(a[0]));
       return true;
     case B_csrctl:
+      if (is_macos()) {
+        uint32_t op = static_cast<uint32_t>(a[0]);
+        if (op == 1 && a[1] && a[2] >= 4) {  // CSR_SYSCALL_GET_ACTIVE_CONFIG
+          uint32_t cfg = 0;
+          memcpy(gp<uint8_t>(a[1]), &cfg, 4);
+          *out = Sys::ok(0);
+          return true;
+        }
+        if (op == 0 && a[1] && a[2] >= 4) {  // CSR_SYSCALL_CHECK
+          uint32_t mask = 0;
+          memcpy(&mask, gp<uint8_t>(a[1]), 4);
+          *out = mask == 0 ? Sys::ok(0) : Sys::fail(d::EPERM_);
+          return true;
+        }
+      }
       *out = Sys::fail(d::EPERM_);    // all protections on
       return true;
-    case B_audit_session_self:
-      *out = Sys::ok(0);              // MACH_PORT_NULL: no audit sessions
+    case B_pid_hibernate:
+      *out = Sys::fail(d::ENOSYS_);
       return true;
+    case B_audit_session_self:
+      if (is_macos()) {
+        uint32_t port = ipc::kobject_port(mig::Kobj::kAuditSession, static_cast<uint64_t>(proc::self_asid()));
+        *out = Sys::ok(port);
+        return true;
+      }
+      *out = Sys::ok(0);              // MACH_PORT_NULL: no audit sessions on iOS
+      return true;
+    case B_audit_session_join:
+      if (is_macos()) {
+        uint64_t asid = 0;
+        if (ipc::kobject_of(static_cast<uint32_t>(a[0]), &asid) != mig::Kobj::kAuditSession) {
+          *out = Sys::fail(d::EINVAL_);
+          return true;
+        }
+        proc::set_self_asid(static_cast<int32_t>(asid));
+        *out = Sys::ok(asid);
+        return true;
+      }
+      *out = Sys::ok(0);
+      return true;
+    case B_audit_session_port: {
+      // (au_asid_t asid, mach_port_name_t* portname_out)
+      int32_t asid = static_cast<int32_t>(a[0]);
+      if (asid == 0) asid = proc::self_asid();
+      uint32_t port = is_macos() ? ipc::kobject_port(mig::Kobj::kAuditSession, static_cast<uint64_t>(asid)) : 0;
+      if (a[1]) memcpy(gp<uint8_t>(a[1]), &port, 4);
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_getaudit_addr:
-      if (a[0] && a[1]) memset(gp<uint8_t>(a[0]), 0, a[1]);
+      if (a[0] && a[1]) {
+        if (is_macos() && a[1] >= 48) {
+          uint8_t buf[48];
+          proc::get_audit_addr(buf);
+          memcpy(gp<uint8_t>(a[0]), buf, 48);
+        } else {
+          memset(gp<uint8_t>(a[0]), 0, a[1]);
+        }
+      }
       *out = Sys::ok();
+      return true;
+    case B_setaudit_addr:
+      if (is_macos() && a[0] && a[1] >= 48) {
+        uint8_t buf[48];
+        memcpy(buf, gp<uint8_t>(a[0]), 48);
+        proc::set_audit_addr(buf);
+      }
+      *out = Sys::ok(0);
+      return true;
+    case B_identitysvc: {
+      // KAUTH_EXTLOOKUP_REGISTER (0), RESULT (1), WORKER (2), DEREGISTER (4).
+      // opendirectoryd spawns worker threads calling WORKER (2) to wait for kernel kauth
+      // identity lookup requests; sleep cleanly so they do not busy-spin.
+      uint32_t op = static_cast<uint32_t>(a[0]);
+      if (op == 2) {
+        static uint32_t idle = 0;
+        while (true) syscall(SYS_futex, &idle, FUTEX_WAIT_PRIVATE, 0, nullptr, nullptr, 0);
+      }
+      *out = Sys::ok(0);
+      return true;
+    }
+    case B_shmget:
+      *out = do_shmget(static_cast<int32_t>(a[0]), a[1], static_cast<int32_t>(a[2]));
+      return true;
+    case B_shmat:
+      *out = do_shmat(static_cast<int32_t>(a[0]), a[1], static_cast<int32_t>(a[2]));
+      return true;
+    case B_shmdt:
+      *out = do_shmdt(a[0]);
+      return true;
+    case B_shmctl:
+      *out = do_shmctl(static_cast<int32_t>(a[0]), static_cast<int32_t>(a[1]), a[2]);
+      return true;
+    case B_shmsys: {
+      int which = static_cast<int>(a[0]);
+      if (which == 0) *out = do_shmat(static_cast<int32_t>(a[1]), a[2], static_cast<int32_t>(a[3]));
+      else if (which == 1) *out = do_shmctl(static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]);
+      else if (which == 2) *out = do_shmdt(a[1]);
+      else if (which == 3) *out = do_shmget(static_cast<int32_t>(a[1]), a[2], static_cast<int32_t>(a[3]));
+      else *out = Sys::fail(d::EINVAL_);
+      return true;
+    }
+    case B_semget:
+      *out = do_semget(static_cast<int32_t>(a[0]), static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]));
+      return true;
+    case B_semop:
+      *out = do_semop(static_cast<int32_t>(a[0]), a[1], a[2]);
+      return true;
+    case B_semctl:
+      *out = do_semctl(static_cast<int32_t>(a[0]), static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]);
+      return true;
+    case B_semsys: {
+      int which = static_cast<int>(a[0]);
+      if (which == 0) *out = do_semctl(static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]), static_cast<int32_t>(a[3]), a[4]);
+      else if (which == 1) *out = do_semget(static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]), static_cast<int32_t>(a[3]));
+      else if (which == 2) *out = do_semop(static_cast<int32_t>(a[1]), a[2], a[3]);
+      else *out = Sys::fail(d::EINVAL_);
+      return true;
+    }
+    case B_msgsys:
+    case B_msgget:
+    case B_msgsnd:
+    case B_msgsnd_nocancel:
+    case B_msgrcv:
+    case B_msgrcv_nocancel:
+    case B_msgctl:
+      *out = Sys::fail(d::ENOSYS_);
       return true;
     case B_kas_info:
       *out = Sys::fail(d::ENOTSUP_);
@@ -398,5 +823,6 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return false;
   }
 }
+
 
 }  // namespace idroid::trap
