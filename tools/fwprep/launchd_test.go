@@ -436,3 +436,26 @@ func TestLocationdIsThePhonesAlone(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneBackboardLibEDR(t *testing.T) {
+	doc := map[string]any{
+		"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.backboardd.plist": map[string]any{
+				"Label": "com.apple.backboardd",
+				"MachServices": map[string]any{
+					"com.apple.iohideventsystem":    true,
+					"com.apple.libEDR.Notification": true,
+				},
+			},
+		},
+	}
+	pruneLaunchdDoc(doc)
+	bb := doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchDaemons/com.apple.backboardd.plist"].(map[string]any)
+	ms := bb["MachServices"].(map[string]any)
+	if _, exists := ms["com.apple.libEDR.Notification"]; exists {
+		t.Fatal("com.apple.libEDR.Notification was not removed from com.apple.backboardd")
+	}
+	if ms["com.apple.iohideventsystem"] != true {
+		t.Fatal("com.apple.iohideventsystem should remain registered")
+	}
+}

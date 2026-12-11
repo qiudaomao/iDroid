@@ -23,9 +23,11 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <notify.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -49,7 +51,120 @@ extern SInt32 displayNotice(CFTimeInterval timeout, CFOptionFlags flags, CFURLRe
 
 static NSString* const kInbox = @"/private/var/mobile/Media/iDroidInbox";
 // (Not in /var/run, which the boot makes anew: the app watches the directory.)
+static const char kIdroidDir[] = "/private/var/idroid";
+static const char kOrientDir[] = "/private/var/idroid/orient";
 static const char kHomeReady[] = "/private/var/idroid/home-ready";
+static const char kDeviceOrientation[] = "/private/var/idroid/orient/device";
+static const char kOrientationWake[] = "/private/var/idroid/orient/.wake";
+static const char kUiOrientation[] = "/private/var/idroid/orient/ui";
+
+typedef void (*SetDeviceOrientationFn)(int orientation);
+typedef mach_port_t (*SpringBoardPortFn)(void);
+typedef kern_return_t (*GetInterfaceOrientationFn)(mach_port_t port, int* outOrientation);
+
+static SetDeviceOrientationFn gSetDeviceOrientation;
+static SpringBoardPortFn gSpringBoardPort;
+static GetInterfaceOrientationFn gGetInterfaceOrientation;
+static int gEffectiveOrientToken = -1;
+static int gLastPublishedUiOrient = 0;
+
+static void writeAtomicString(const char* path, const char* content) {
+  mkdir(kIdroidDir, 0755);
+  mkdir(kOrientDir, 0755);
+  char part[256];
+  snprintf(part, sizeof part, "%s.part", path);
+  int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  size_t len = strlen(content);
+  bool written = fd >= 0 && write(fd, content, len) == (ssize_t)len;
+  if (fd >= 0 && close(fd) != 0) written = false;
+  if (!written || rename(part, path) != 0)
+    NSLog(@"%s: %s", path, strerror(errno));
+}
+
+static void publishUiOrientation(void) {
+  int ui = 0;
+  kern_return_t kr = -1;
+  if (gSpringBoardPort && gGetInterfaceOrientation) {
+    mach_port_t port = gSpringBoardPort();
+    if (port != MACH_PORT_NULL) kr = gGetInterfaceOrientation(port, &ui);
+  }
+  uint64_t eff = 0;
+  if (gEffectiveOrientToken != -1) notify_get_state(gEffectiveOrientToken, &eff);
+  int chosen = (kr == KERN_SUCCESS && ui >= 1 && ui <= 4) ? ui : (eff >= 1 && eff <= 4 ? (int)eff : 1);
+  if (chosen == gLastPublishedUiOrient) return;
+  gLastPublishedUiOrient = chosen;
+  char buf[8];
+  snprintf(buf, sizeof buf, "%d\n", chosen);
+  writeAtomicString(kUiOrientation, buf);
+  NSLog(@"orientation: ui=%d (kr=%d) effective=%llu -> published=%d", ui, kr, (unsigned long long)eff, chosen);
+}
+
+static void applyDeviceOrientation(void) {
+  if (!gSetDeviceOrientation) return;
+  int fd = open(kDeviceOrientation, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[16] = {};
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return;
+  int orient = atoi(buf);
+  if (orient < 1 || orient > 4) return;
+  gSetDeviceOrientation(orient);
+  NSLog(@"orientation: set device orientation %d", orient);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)),
+                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                   publishUiOrientation();
+                 });
+}
+
+static void* orientationThreadMain(void* arg) {
+  (void)arg;
+  mkdir(kIdroidDir, 0755);
+  mkdir(kOrientDir, 0755);
+  struct stat st;
+  if (lstat(kOrientationWake, &st) != 0 || !S_ISFIFO(st.st_mode)) {
+    unlink(kOrientationWake);
+    mkfifo(kOrientationWake, 0666);
+  }
+  int fd = open(kOrientationWake, O_RDWR | O_CLOEXEC);
+  while (true) {
+    applyDeviceOrientation();
+    char buf[64];
+    if (fd < 0) sleep(2);
+    else if (read(fd, buf, sizeof buf) < 0 && errno != EINTR) sleep(1);
+  }
+  return NULL;
+}
+
+static void watchOrientation(void) {
+  void* bbs = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+  if (bbs) gSetDeviceOrientation = (SetDeviceOrientationFn)dlsym(bbs, "BKSHIDServicesSetDeviceOrientationForAutomation");
+  void* sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+  if (sbs) {
+    gSpringBoardPort = (SpringBoardPortFn)dlsym(sbs, "SBSSpringBoardServerPort");
+    gGetInterfaceOrientation = (GetInterfaceOrientationFn)dlsym(sbs, "SBGetInterfaceOrientation");
+  }
+  NSLog(@"orientation: bridge ready (setDev=%p, sbPort=%p, getUI=%p)",
+        gSetDeviceOrientation, gSpringBoardPort, gGetInterfaceOrientation);
+
+  dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+  notify_register_dispatch("com.apple.backboardd.orientation", &gEffectiveOrientToken, q, ^(int t) {
+    (void)t;
+    publishUiOrientation();
+  });
+  static int uiToken;
+  notify_register_dispatch("com.apple.backboardd.deviceinterfaceorientation", &uiToken, q, ^(int t) {
+    (void)t;
+    publishUiOrientation();
+  });
+
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  pthread_create(&t, &attr, orientationThreadMain, NULL);
+  pthread_attr_destroy(&attr);
+}
 
 // kHomeReady once SpringBoard says it has finished starting (written whole: the app sees it
 // appear by its name).
@@ -58,16 +173,15 @@ static void watchHome(void) {
   notify_register_dispatch("com.apple.springboard.finishedstartup", &token,
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
     (void)t;
-    mkdir("/private/var/idroid", 0755);
-    char part[sizeof kHomeReady + 5];
-    snprintf(part, sizeof part, "%s.part", kHomeReady);
-    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    bool written = fd >= 0 && write(fd, "1\n", 2) == 2;
-    if (fd >= 0 && close(fd) != 0) written = false;
-    if (!written || rename(part, kHomeReady) != 0)
-      NSLog(@"%s: %s", kHomeReady, strerror(errno));
-    else
-      NSLog(@"the Home Screen is up");
+    writeAtomicString(kHomeReady, "1\n");
+    NSLog(@"the Home Screen is up");
+    applyDeviceOrientation();
+    publishUiOrientation();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                     applyDeviceOrientation();
+                     publishUiOrientation();
+                   });
   });
 }
 
@@ -180,6 +294,7 @@ static void scan(void) {
 
 int main(void) {
   @autoreleasepool {
+    watchOrientation();
     watchHome();  // first: SpringBoard may finish while the inbox is scanned
     dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
     [NSFileManager.defaultManager createDirectoryAtPath:kInbox withIntermediateDirectories:YES attributes:nil error:nil];

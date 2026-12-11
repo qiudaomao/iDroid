@@ -61,7 +61,7 @@ var codePatches = []codePatch{
 	// kernel/loader.cpp.)
 	{0x184301BB4, []uint32{0xD503237F}, []uint32{branch(0x184301BB4, 0x1846713D8)}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service: return NULL at once.
-	{0x1846BA540, nil, []uint32{0xD2800000, 0xD65F03C0}},
+	{0x1846BA540, []uint32{0xD503237F, 0xA9BE4FF4}, []uint32{0xD2800000, 0xD65F03C0}},
 }
 
 var le = binary.LittleEndian
@@ -588,8 +588,9 @@ func applyCodePatches(b []byte) (int, error) {
 
 // Options are the host-dependent parts of the preparation.
 type Options struct {
-	Ldar    bool // LDAPR to LDAR: for a host without RCpc
-	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	Ldar            bool // LDAPR to LDAR: for a host without RCpc
+	NoPauth         bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	SkipCodePatches bool // leave QuartzCore unpatched (caches without a list, e.g. iPadOS)
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
@@ -628,7 +629,9 @@ func hostHWCap(bit uint64) bool {
 // prepareCache prepares the cache files in dir in place and deletes what the device has no
 // use for (the symbols, the atlas).
 func prepareCache(dir string, o Options, progress func(done, total int)) error {
-	selectCodePatches(dir)
+	if !o.SkipCodePatches {
+		selectCodePatches(dir)
+	}
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
 		return err
@@ -677,6 +680,9 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	if failure != nil {
 		return failure
 	}
+	if o.SkipCodePatches {
+		return nil
+	}
 	return saveRestoreFiles(dir)
 }
 
@@ -706,6 +712,9 @@ func prepareCacheFile(path string, o Options) error {
 				rewriteTpidrro(b, m)
 				rewriteCode(b, m, o)
 			}
+		}
+		if o.SkipCodePatches {
+			return nil
 		}
 		_, err = applyCodePatches(b)
 		return err

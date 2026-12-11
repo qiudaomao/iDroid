@@ -16,6 +16,7 @@
 #include "battery.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "identity.h"
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
@@ -117,6 +118,23 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--pid") && i + 1 < argc) first_pid = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
+      uint32_t pw = 0, ph = 0, ppi = 0;
+      int n = sscanf(argv[++i], "%ux%u@%u", &pw, &ph, &ppi);
+      if (n >= 2) identity::set_panel(pw, ph, n >= 3 ? ppi : 0);
+    }
+    else if (!strcmp(argv[i], "--device") && i + 1 < argc) {
+      const char* spec = argv[++i];
+      const char* colon = strchr(spec, ':');
+      if (colon && colon > spec && colon[1]) {
+        char prod[32];
+        size_t len = static_cast<size_t>(colon - spec);
+        if (len >= sizeof prod) len = sizeof prod - 1;
+        memcpy(prod, spec, len);
+        prod[len] = 0;
+        identity::set_device(prod, colon + 1);
+      }
+    }
     else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
       // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation

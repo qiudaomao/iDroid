@@ -18,6 +18,7 @@
 #include <CoreFoundation/CFPlugInCOM.h>
 #include <CoreFoundation/CFPreferences.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,13 +29,21 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
 #include <string.h>
 #include <unistd.h>
 
-enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3, kObjActuator, kObjActuatorStream };
+enum {
+  kObjPlugIn = kAudioObjectPlugInObject,
+  kObjDevice = 2,
+  kObjStream = 3,
+  kObjActuator,
+  kObjActuatorStream,
+  kObjInStream,
+};
 enum { kSpeaker, kActuator, kDeviceCount };  // the devices, as the arrays below have them
 
 #define kDeviceUID CFSTR("Speaker")
@@ -42,6 +51,8 @@ enum { kSpeaker, kActuator, kDeviceCount };  // the devices, as the arrays below
 #define kSampleRate 48000.0
 #define kChannels 2
 #define kBytesPerFrame (kChannels * 2)
+#define kTelemetryChannels 4
+#define kTelemetryBytesPerFrame (kTelemetryChannels * 2)
 // The device's clock: a time stamp every kPeriodFrames, counted from when IO started.
 #define kPeriodFrames 4800
 
@@ -54,6 +65,7 @@ static UInt64 gAnchorHostTime[kDeviceCount];  // guarded by gLock: host time of 
 static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps given so far
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
+static bool gHasTelemetryInput;    // true when the firmware's speaker DSP graph wires inTelemetry
 static int gHaptic = -1;           // /dev/idroid-haptic, replaced under gLock
 static atomic_bool gHapticGone = true;  // nobody is at its other end: the IO thread leaves it alone
 static int gVolumeDev = -1;        // /dev/idroid-volume: iOS's volume, one record a change
@@ -79,6 +91,17 @@ static const AudioStreamBasicDescription kActuatorFormat = {
     .mFramesPerPacket = 1,
     .mBytesPerFrame = 2,
     .mChannelsPerFrame = 1,
+    .mBitsPerChannel = 16,
+};
+
+static const AudioStreamBasicDescription kTelemetryFormat = {
+    .mSampleRate = kSampleRate,
+    .mFormatID = kAudioFormatLinearPCM,
+    .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+    .mBytesPerPacket = kTelemetryBytesPerFrame,
+    .mFramesPerPacket = 1,
+    .mBytesPerFrame = kTelemetryBytesPerFrame,
+    .mChannelsPerFrame = kTelemetryChannels,
     .mBitsPerChannel = 16,
 };
 
@@ -238,7 +261,9 @@ static OSStatus put_array(const void* items, UInt32 count, UInt32 item_size, UIn
 static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress* a, UInt32 qualifierSize,
                          const void* qualifier, UInt32 inSize, UInt32* outSize, void* out) {
   const bool output_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeOutput;
+  const bool input_side = a->mScope == kAudioObjectPropertyScopeInput;
   static const AudioObjectID kDevices[kDeviceCount] = {kObjDevice, kObjActuator};
+  static const AudioObjectID kInStream[1] = {kObjInStream}, kSpeakerBothStreams[2] = {kObjStream, kObjInStream};
   const int index = object == kObjActuator || object == kObjActuatorStream ? kActuator : kSpeaker;
   const CFStringRef uid = index == kActuator ? kActuatorUID : kDeviceUID;
   const AudioStreamBasicDescription* format = index == kActuator ? &kActuatorFormat : &kFormat;
@@ -293,7 +318,13 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioDevicePropertyStreams: return put_array(stream, output_side, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioDevicePropertyStreams:
+          if (index == kSpeaker && gHasTelemetryInput) {
+            if (a->mScope == kAudioObjectPropertyScopeGlobal)
+              return put_array(kSpeakerBothStreams, 2, sizeof(AudioObjectID), inSize, outSize, out);
+            if (input_side) return put_array(kInStream, 1, sizeof(AudioObjectID), inSize, outSize, out);
+          }
+          return put_array(stream, output_side, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioObjectPropertyControlList: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyNominalSampleRate: PUT(Float64, kSampleRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
@@ -329,26 +360,31 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
       break;
     case kObjStream:
     case kObjActuatorStream:
+    case kObjInStream: {
+      const bool is_in = object == kObjInStream;
+      if (is_in && !gHasTelemetryInput) return kAudioHardwareBadObjectError;
+      const AudioStreamBasicDescription* stream_format = is_in ? &kTelemetryFormat : format;
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioStreamClassID);
-        case kAudioObjectPropertyOwner: PUT(AudioObjectID, device[0]);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, is_in ? kObjDevice : device[0]);
         case kAudioObjectPropertyOwnedObjects: return put_array(stream, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioStreamPropertyIsActive: PUT(UInt32, 1);
-        case kAudioStreamPropertyDirection: PUT(UInt32, 0);  // output
+        case kAudioStreamPropertyDirection: PUT(UInt32, is_in ? 1 : 0);
         case kAudioStreamPropertyTerminalType:
-          PUT(UInt32, index == kActuator ? kAudioStreamTerminalTypeUnknown : kAudioStreamTerminalTypeSpeaker);
+          PUT(UInt32, is_in || index == kActuator ? kAudioStreamTerminalTypeUnknown : kAudioStreamTerminalTypeSpeaker);
         case kAudioStreamPropertyStartingChannel: PUT(UInt32, 1);
         case kAudioStreamPropertyLatency: PUT(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
-        case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, *format);
+        case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, *stream_format);
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-          const AudioStreamRangedDescription kFormats[1] = {{*format, {kSampleRate, kSampleRate}}};
+          const AudioStreamRangedDescription kFormats[1] = {{*stream_format, {kSampleRate, kSampleRate}}};
           return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
         }
       }
       break;
+    }
     default:
       return kAudioHardwareBadObjectError;
   }
@@ -357,7 +393,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 
 static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
   if (object == kObjDevice || object == kObjActuator) return selector == kAudioDevicePropertyNominalSampleRate;
-  if (object == kObjStream || object == kObjActuatorStream)
+  if (object == kObjStream || object == kObjActuatorStream || (gHasTelemetryInput && object == kObjInStream))
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
            selector == kAudioStreamPropertyPhysicalFormat;
   return false;
@@ -426,7 +462,8 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     default: {  // the stream's format: there is one
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
       const AudioStreamBasicDescription* f = inData;
-      const AudioStreamBasicDescription* own = object == kObjActuatorStream ? &kActuatorFormat : &kFormat;
+      const AudioStreamBasicDescription* own =
+          object == kObjActuatorStream ? &kActuatorFormat : object == kObjInStream ? &kTelemetryFormat : &kFormat;
       bool same = f->mSampleRate == own->mSampleRate && f->mFormatID == own->mFormatID &&
                   f->mFormatFlags == own->mFormatFlags && f->mChannelsPerFrame == own->mChannelsPerFrame &&
                   f->mBitsPerChannel == own->mBitsPerChannel;
@@ -454,8 +491,36 @@ static ULONG Release(void* driver) {
   return n;
 }
 
+// Some firmware tunings (e.g. iPad speaker protection graphs using AUSpeakerProtectionV3)
+// wire a 4-channel IV-sense telemetry input ("inTelemetry") from the Speaker HAL device and
+// output silence when no input stream is present; others expect an output-only Speaker device.
+static bool detect_telemetry_input(void) {
+  DIR* dir = opendir("/Library/Audio/Tunings");
+  if (!dir) return false;
+  bool needed = false;
+  struct dirent* ent;
+  while (!needed && (ent = readdir(dir)) != NULL) {
+    if (ent->d_name[0] == '.') continue;
+    char path[256];
+    snprintf(path, sizeof path, "/Library/Audio/Tunings/%s/VAD/speaker_general.dspg", ent->d_name);
+    FILE* f = fopen(path, "r");
+    if (!f) continue;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+      if (strstr(line, "inTelemetry")) {
+        needed = true;
+        break;
+      }
+    }
+    fclose(f);
+  }
+  closedir(dir);
+  return needed;
+}
+
 static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host) {
   gHost = host;
+  gHasTelemetryInput = detect_telemetry_input();
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
@@ -474,7 +539,8 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
     pthread_t t;
     if (pthread_create(&t, NULL, volume_reader, NULL) == 0) pthread_detach(t);
   }
-  os_log(gLog, "device '%{public}@', %.0f Hz, %d channels, 16-bit: %{public}s", kDeviceUID, kSampleRate, kChannels,
+  os_log(gLog, "device '%{public}@', %.0f Hz, %d channels, 16-bit%s: %{public}s", kDeviceUID, kSampleRate, kChannels,
+         gHasTelemetryInput ? " + 4ch telemetry in" : "",
          gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
   return kAudioHardwareNoError;
 }
@@ -557,7 +623,8 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
                                   UInt32 operation, Boolean* outWillDo, Boolean* outWillDoInPlace) {
-  *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix;
+  *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix ||
+               (device == kObjDevice && gHasTelemetryInput && operation == kAudioServerPlugInIOOperationReadInput);
   *outWillDoInPlace = true;
   return kAudioHardwareNoError;
 }
@@ -570,6 +637,10 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef driver, AudioObjectI
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
                               void* mainBuffer, void* secondaryBuffer) {
+  if (operation == kAudioServerPlugInIOOperationReadInput && stream == kObjInStream) {
+    memset(mainBuffer, 0, (size_t)frames * kTelemetryBytesPerFrame);
+    return kAudioHardwareNoError;
+  }
   if (operation != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
   if (stream == kObjActuatorStream) {
     // A cycle the app has no room for is lost; where there is no app, volume_reader looks for it.

@@ -252,6 +252,19 @@ var watchFills = map[string][]byte{
 var watchAdded = map[string][]kv{
 	"chosen": {{"display-scale", vData(u32(2))}},
 }
+// What differs on an iPad (iPad14,1: J310AP, A15 / board 4, @2x display). Keeps the
+// demoted fuse state from phoneAdded so mobileactivationd skips activation as on iPhone.
+var ipadFills = map[string][]byte{
+	"serial-number":           []byte("F2LXJ0NNJ310\x00"),
+	"mlb-serial-number":       []byte("C07J31000000000AB\x00"),
+	"model-number":            []byte("MK7M3\x00"),
+	"regulatory-model-number": []byte("A2567\x00"),
+	"chip-id":                 u32(0x8110),
+	"board-id":                u32(0x04),
+}
+var ipadAdded = map[string][]kv{
+	"chosen": append([]kv{{"display-scale", vData(u32(2))}}, phoneAdded["chosen"]...),
+}
 var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
@@ -361,8 +374,11 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	deviceFills, deviceAdded = nil, phoneAdded
 	m, _ := dt.prop("model")
 	watch := strings.HasPrefix(cstr(m), "Watch")
+	ipad := strings.HasPrefix(cstr(m), "iPad")
 	if watch {
 		deviceFills, deviceAdded = watchFills, watchAdded
+	} else if ipad {
+		deviceFills, deviceAdded = ipadFills, ipadAdded
 	}
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
@@ -491,13 +507,25 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
 	// for a baseband that never boots.
 	drop(tree, "baseband")
+	// No external display pipe is emulated (iPad models carry dispext0 for USB-C DisplayPort):
+	// leaving dispext0 in the tree makes IOMobileFramebuffer expect two display framebuffers
+	// while only disp0 is published, stalling backboardd and CoreBrightness for 30 s per
+	// enumeration and tripping BacklightServices watchdogs in SpringBoard.
+	drop(tree, "dispext0")
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
 	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
 	if disp0 := find(tree, "disp0"); disp0 != nil {
+		props := vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
+			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}
+		if ipad {
+			// CoreBrightness on LCD iPads looks up a service with backlight-control=true during
+			// display container startup; without it Display(id: 1) fails to start and
+			// BacklightServices hits its boot DisplayMode watchdog in SpringBoard.
+			props = append(props, kv{"backlight-control", vBool(true)})
+		}
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
 			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
+			props: props})
 	}
 	// The platform expert is named after the board and carries the device tree root's model
 	// and compatible; a tree without them is taken for the phone's.
@@ -508,9 +536,13 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	if c, ok := dt.prop("compatible"); ok && len(c) > 1 {
 		compatible, board = c, cstr(c)
 	}
+	serial := "F2LXJ0NN0D27"
+	if ipad {
+		serial = "F2LXJ0NNJ310"
+	}
 	platform := &regNode{name: board, class: "AppleARMPE",
 		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
-		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
+		props: vDict{{"IOPlatformSerialNumber", vStr(serial)},
 			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
@@ -684,7 +716,7 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "6\n"
+const registryVersion = "8\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
@@ -733,7 +765,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

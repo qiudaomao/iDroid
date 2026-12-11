@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 )
@@ -39,10 +40,11 @@ type firmwareSet struct {
 
 const phoneDevice = "iPhone14,7"
 
-// The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118); the app's
-// FirmwareDownload.java has the same members.
+// The firmwares install knows, by device. The watch's is watchOS 27.2 (24S118); the iPad's
+// is iPadOS 27.2.1 (24B156, iPad mini 6th gen); the app's FirmwareDownload.java has the same members.
 var firmwares = map[string]firmwareSet{
 	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
+	"iPad14,1":  {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "DeviceTree.j310ap.im4p", 40079},
 	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
 }
 
@@ -146,7 +148,9 @@ func install(args []string) error {
 	}
 
 	step("cache")
-	if err := prepareCache(cacheDir, HostOptions(),
+	opts := HostOptions()
+	opts.SkipCodePatches = strings.HasPrefix(*device, "iPad")
+	if err := prepareCache(cacheDir, opts,
 		func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 		return fmt.Errorf("shared cache: %w", err)
 	}

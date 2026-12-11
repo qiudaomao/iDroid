@@ -282,3 +282,66 @@ func TestMotionServicesAreThePhonesAlone(t *testing.T) {
 		t.Errorf("watch: %d motion services, want none", n)
 	}
 }
+
+func TestBuildRegistryIPad(t *testing.T) {
+	dt := &dtNode{
+		props: []dtProp{
+			{name: "name", value: []byte("device-tree\x00")},
+			{name: "model", value: []byte("iPad14,1\x00")},
+			{name: "compatible", value: []byte("J310AP\x00iPad14,1\x00AppleARM\x00")},
+		},
+		children: []*dtNode{
+			{props: []dtProp{{name: "name", value: []byte("chosen\x00")}}},
+			{
+				props: []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+				children: []*dtNode{
+					{props: []dtProp{{name: "name", value: []byte("disp0\x00")}}},
+					{props: []dtProp{{name: "name", value: []byte("dispext0\x00")}}},
+				},
+			},
+		},
+	}
+	root := buildRegistry(dt, false)
+	platform := root.children[0]
+	if platform.name != "J310AP" {
+		t.Fatalf("platform name = %q, want J310AP", platform.name)
+	}
+	if serial, idx := platform.props.get("IOPlatformSerialNumber"); idx < 0 || serial != vStr("F2LXJ0NNJ310") {
+		t.Fatalf("IOPlatformSerialNumber = %#v (idx %d), want F2LXJ0NNJ310", serial, idx)
+	}
+	tree := root.children[1]
+	var walk func(n *regNode, name string) *regNode
+	walk = func(n *regNode, name string) *regNode {
+		if n.name == name {
+			return n
+		}
+		for _, c := range n.children {
+			if r := walk(c, name); r != nil {
+				return r
+			}
+		}
+		return nil
+	}
+	if walk(tree, "dispext0") != nil {
+		t.Fatal("dispext0 should be dropped from the device tree")
+	}
+	chosen := walk(tree, "chosen")
+	if chosen == nil {
+		t.Fatal("missing chosen node")
+	}
+	scale, idx := chosen.props.get("display-scale")
+	if idx < 0 || !bytes.Equal([]byte(scale.(vData)), u32(2)) {
+		t.Fatalf("display-scale = %#v (idx %d), want u32(2)", scale, idx)
+	}
+	if ap, idx := chosen.props.get("effective-production-status-ap"); idx < 0 || !bytes.Equal([]byte(ap.(vData)), u32(0)) {
+		t.Fatalf("effective-production-status-ap = %#v (idx %d), want u32(0)", ap, idx)
+	}
+	disp0 := walk(tree, "disp0")
+	if disp0 == nil || len(disp0.children) == 0 {
+		t.Fatal("missing IOMobileFramebufferShim under disp0")
+	}
+	bl, idx := disp0.children[0].props.get("backlight-control")
+	if idx < 0 || bl != vBool(true) {
+		t.Fatalf("backlight-control = %#v (idx %d), want true", bl, idx)
+	}
+}

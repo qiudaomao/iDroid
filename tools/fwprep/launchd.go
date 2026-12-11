@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v8\n"
+const launchdPruneVersion = "p1-2-v9\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -483,6 +483,16 @@ func pruneLaunchdDocFor(doc map[string]any, watch bool) {
 				continue
 			}
 			label, _ := job["Label"].(string)
+			if label == "com.apple.backboardd" {
+				// CoreBrightness never checks in to com.apple.libEDR.Notification without
+				// hardware backlight/DCP modules. On iPadOS (J310AP), WindowServer's libEDR
+				// client looks up this service and blocks 5 s per frame waiting for a reply
+				// while holding the render mutex, capping the compositor to 0.2 FPS. Removing
+				// the unserved MachService makes bootstrap_look_up fail immediately.
+				if ms, ok := job["MachServices"].(map[string]any); ok {
+					delete(ms, "com.apple.libEDR.Notification")
+				}
+			}
 			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}

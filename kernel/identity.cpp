@@ -17,7 +17,26 @@ namespace {
 Identity g_id;
 bool g_loaded = false;
 
+// CLI overrides (--panel, --device) preserved across lazy identity file load.
+uint32_t g_cli_panel_w = 0, g_cli_panel_h = 0, g_cli_panel_ppi = 0;
+char g_cli_machine[32] = {};
+char g_cli_board[32] = {};
+char g_cli_target_type[32] = {};
+char g_cli_hostname[32] = {};
+
 void set(char* dst, size_t cap, const char* v) { snprintf(dst, cap, "%s", v); }
+
+void apply_cli_overrides() {
+  if (g_cli_machine[0]) set(g_id.machine, sizeof g_id.machine, g_cli_machine);
+  if (g_cli_board[0]) set(g_id.board, sizeof g_id.board, g_cli_board);
+  if (g_cli_target_type[0]) set(g_id.target_type, sizeof g_id.target_type, g_cli_target_type);
+  if (g_cli_hostname[0]) set(g_id.hostname, sizeof g_id.hostname, g_cli_hostname);
+  if (g_cli_panel_w && g_cli_panel_h) {
+    g_id.panel_width = g_cli_panel_w;
+    g_id.panel_height = g_cli_panel_h;
+  }
+  if (g_cli_panel_ppi) g_id.panel_ppi = g_cli_panel_ppi;
+}
 
 void apply(const char* k, const char* v) {
   if (!*v) return;
@@ -39,23 +58,27 @@ const Identity& get() {
   if (g_loaded) return g_id;
   g_loaded = true;
   char hp[path::kMax];
-  if (path::resolve("/System/Library/Caches/idroid/identity", true, hp) != 0) return g_id;
-  int fd = open(hp, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return g_id;
-  char buf[2048];
-  ssize_t n = read(fd, buf, sizeof buf - 1);
-  close(fd);
-  if (n <= 0) return g_id;
-  buf[n] = 0;
-  for (char* line = buf; line && *line;) {
-    char* nl = strchr(line, '\n');
-    if (nl) *nl = 0;
-    if (char* eq = strchr(line, '=')) {
-      *eq = 0;
-      apply(line, eq + 1);
+  if (path::resolve("/System/Library/Caches/idroid/identity", true, hp) == 0) {
+    int fd = open(hp, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+      char buf[2048];
+      ssize_t n = read(fd, buf, sizeof buf - 1);
+      close(fd);
+      if (n > 0) {
+        buf[n] = 0;
+        for (char* line = buf; line && *line;) {
+          char* nl = strchr(line, '\n');
+          if (nl) *nl = 0;
+          if (char* eq = strchr(line, '=')) {
+            *eq = 0;
+            apply(line, eq + 1);
+          }
+          line = nl ? nl + 1 : nullptr;
+        }
+      }
     }
-    line = nl ? nl + 1 : nullptr;
   }
+  apply_cli_overrides();
   if (!g_id.panel_width || !g_id.panel_height || !g_id.panel_ppi) {
     Identity phone;
     g_id.panel_width = phone.panel_width, g_id.panel_height = phone.panel_height, g_id.panel_ppi = phone.panel_ppi;
@@ -64,5 +87,35 @@ const Identity& get() {
 }
 
 bool phone() { return strncmp(get().machine, "iPhone", 6) == 0; }
+bool ipad() { return strncmp(get().machine, "iPad", 4) == 0; }
+bool watch() { return strncmp(get().machine, "Watch", 5) == 0; }
+
+void set_panel(uint32_t width, uint32_t height, uint32_t ppi) {
+  if (width >= 200 && width <= 4096 && height >= 200 && height <= 4096) {
+    g_cli_panel_w = width;
+    g_cli_panel_h = height;
+  }
+  if (ppi >= 100 && ppi <= 1000) g_cli_panel_ppi = ppi;
+  if (g_loaded) apply_cli_overrides();
+}
+
+void set_device(const char* product, const char* target) {
+  if (product && product[0]) {
+    set(g_cli_machine, sizeof g_cli_machine, product);
+    const char* host = "iPhone";
+    if (strncmp(product, "iPad", 4) == 0) host = "iPad";
+    else if (strncmp(product, "Watch", 5) == 0) host = "Apple-Watch";
+    set(g_cli_hostname, sizeof g_cli_hostname, host);
+  }
+  if (target && target[0]) {
+    set(g_cli_board, sizeof g_cli_board, target);
+    size_t len = strlen(g_cli_board);
+    if (len > 2 && strcmp(g_cli_board + len - 2, "AP") == 0) len -= 2;
+    if (len >= sizeof g_cli_target_type) len = sizeof g_cli_target_type - 1;
+    memcpy(g_cli_target_type, g_cli_board, len);
+    g_cli_target_type[len] = 0;
+  }
+  if (g_loaded) apply_cli_overrides();
+}
 
 }  // namespace idroid::identity

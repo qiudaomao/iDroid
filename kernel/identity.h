@@ -23,7 +23,14 @@ struct Identity {
 
 // Read once a process, from the root set at start.
 const Identity& get();
-// Whether the root is a phone's (the firmware iDroid was made for).
+// Whether the root is a phone's, iPad's, or watch's.
 bool phone();
+bool ipad();
+bool watch();
+
+// CLI overrides (--panel, --device) taking precedence over the root's identity file.
+// Must be called before the first fork.
+void set_panel(uint32_t width, uint32_t height, uint32_t ppi);
+void set_device(const char* product, const char* target);
 
 }  // namespace idroid::identity
