@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Sat, 12 Dec 2026 06:45:18 +0800
+Subject: [PATCH] Exclude two-plane RGB10A8_2P_XR10 from single-plane surface
+ shapes
+
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ crates/reims-vgpu/src/graphics/decode/mod.rs           |  6 +++++-
+ .../src/graphics/decode/surface_cache/shapes.rs        | 10 ++++++++--
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 58afba6ef450f52e6c9093a31989b6d3f9b4f42b..3a5cabcb90d701da3adc61099098412096842d20 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -5858,7 +5858,11 @@ impl<P: Platform> GraphicsDecoder<P> {
+                     }
+                 };
+                 let info = device.pixel_format_info(u64::from(m.desc.pixel_format));
+-                let row_bytes = video::row_bytes(&info, m.desc.width, m.bytes_per_row);
++                let row_bytes = if matches!(m.desc.pixel_format, 550 | 551) {
++                    m.bytes_per_row
++                } else {
++                    video::row_bytes(&info, m.desc.width, m.bytes_per_row)
++                };
+                 // In the per-shape form a texture over a cache is a view of its shape's image
+                 // (`surface_shapes`).
+                 let shaped =
+diff --git a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+index 6d2f2bfba2acb9764ac1efc0ed44374e310f7725..00f57afdf2748bae3b01ffd178efae7836f005cf 100644
+--- a/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
++++ b/crates/reims-vgpu/src/graphics/decode/surface_cache/shapes.rs
+@@ -660,14 +660,20 @@ const BLOCKS: u64 = 0x400;
+ /// `Depth32Float_Stencil8`, `X32_Stencil8`, `X24_Stencil8`.
+ const DEPTH_STENCIL_FORMATS: [u64; 7] = [250, 252, 253, 255, 260, 261, 262];
+ 
++/// Two-plane extended-range formats (`RGB10A8_2P_XR10` 550, `RGB10A8_2P_XR10_sRGB` 551):
++/// `MTLPixelFormatInfo` reports `block_bytes = 2` while plane 0 is 4 bytes/texel (`BGR10_XR`)
++/// and plane 1 is 1 byte/texel (`R8Unorm`), so they must use the unshaped two-plane surface path.
++const TWO_PLANE_XR10_FORMATS: [u64; 2] = [550, 551];
++
+ /// The bytes of a texel of `pixel_format`, described by `info`, where a texture of it can be a
+ /// view of a shape's image: a colour format of texels, not of blocks ([`BLOCKS`]), that Metal
+ /// makes views in ([`no_view`]), of some bytes. `None` for a compressed, 4:2:2, two-plane YCbCr,
+-/// depth or stencil format, or one the platform describes with no bytes.
++/// two-plane XR10, depth or stencil format, or one the platform describes with no bytes.
+ pub(crate) fn texel_bytes(pixel_format: u64, info: &PixelFormatInfo) -> Option<u64> {
+     let shaped = info.flags & BLOCKS == 0
+         && !no_view(pixel_format)
+-        && !DEPTH_STENCIL_FORMATS.contains(&pixel_format);
++        && !DEPTH_STENCIL_FORMATS.contains(&pixel_format)
++        && !TWO_PLANE_XR10_FORMATS.contains(&pixel_format);
+     (shaped && info.block_bytes != 0).then_some(info.block_bytes)
+ }
+ 

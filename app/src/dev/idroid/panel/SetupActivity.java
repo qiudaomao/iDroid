@@ -364,6 +364,12 @@ public final class SetupActivity extends Activity {
 
     private void firmware() {
         title.setText(words(getText(R.string.firmware_title)));
+        if (installOnly) {
+            Device d = Device.current(this);
+            stepLabel.setText(d.system + " " + d.version);
+            back.setVisibility(View.VISIBLE);
+            back.setOnClickListener(v -> finish());
+        }
         firmwareShape = firmwareShape();
         if (Kernel.hasFirmware(this)) {
             item(R.string.firmware_title, getString(R.string.firmware_installed), GREEN);

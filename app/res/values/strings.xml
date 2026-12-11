@@ -133,6 +133,7 @@
     <string name="boot_ios_desc">iPhone interface with draggable floating Home &amp; App Switcher pill</string>
     <string name="boot_ipados_desc">Full-screen tablet interface with draggable floating Home &amp; App Switcher pill</string>
     <string name="boot_watch_desc">Apple Watch interface inside a watch case with Digital Crown and side button</string>
+    <string name="boot_macos_desc">Full-screen Aqua desktop (1440×900 Retina) with pointer &amp; keyboard input</string>
     <string name="boot_status_running">Running</string>
     <string name="boot_status_installed">Installed</string>
     <string name="boot_status_installing">Installing…</string>
@@ -160,14 +161,14 @@
     <string name="nav_switcher">App Switcher</string>
     <string name="settings_title">Settings</string>
     <string name="settings_boot_menu">Switch OS / Boot menu</string>
-    <string name="settings_boot_menu_detail">Current: %1$s — choose or install iOS / iPadOS / watchOS</string>
+    <string name="settings_boot_menu_detail">Current: %1$s — choose or install iOS / iPadOS / watchOS / macOS</string>
     <string name="settings_floating_nav">Floating navigation pill</string>
     <string name="settings_floating_nav_on">On — draggable Home &amp; App Switcher pill for iOS and iPadOS</string>
     <string name="settings_floating_nav_off">Off — use edge swipes and system Back</string>
     <string name="settings_res">Display resolution</string>
     <string name="settings_res_auto">Auto — native Android (%1$s) for iPadOS, device default for iOS</string>
     <string name="settings_res_native">Native Android — %1$s (1:1 pixels, restarts OS)</string>
-    <string name="settings_res_device">Device default — iPhone 1170×2532 / iPad 1488×2266</string>
+    <string name="settings_res_device">Device default — iPhone 1170×2532 / iPad 1488×2266 / Mac 1440×900</string>
     <string name="settings_res_custom">Custom — %1$s (restarts OS)</string>
     <string name="settings_refresh">Refresh rate &amp; battery</string>
     <string name="settings_refresh_auto">Auto — up to %1$d Hz with idle VRR drop (60 Hz in Battery Saver)</string>

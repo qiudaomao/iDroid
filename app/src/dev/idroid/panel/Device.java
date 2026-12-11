@@ -13,11 +13,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
 /**
- * The devices this app can be: an iPhone, an iPad, or an Apple Watch. Each has its own
+ * The devices this app can be: an iPhone, an iPad, an Apple Watch, or a Mac. Each has its own
  * firmware (one build, for one model; tools/fwprep/install.go has the same members) and its
- * own place under files/: the phone's is files/ itself, the iPad's files/ipados/, and the
- * watch's files/watch/. One runs at a time; files/device names the selected model (absent
- * for the phone).
+ * own place under files/: the phone's is files/ itself, the iPad's files/ipados/, the
+ * watch's files/watch/, and the Mac's files/macos/. One runs at a time; files/device names
+ * the selected model (absent for the phone).
  */
 enum Device {
     PHONE("iPhone14,7", "D27AP", "iPhone 14", "iOS", "27.2.1", "24B156", null,
@@ -45,7 +45,16 @@ enum Device {
             new String[] {"Firmware/all_flash/DeviceTree.n207sap.im4p", "141-08453-168.dmg.aea"},
             new long[] {39628L, 5033164800L},
             new long[] {11_201_016_522L, 0L, 1_200_000_000L, 10_000_000L, 300_000_000L},
-            24_000_000_000L, 352, 430, 326);
+            24_000_000_000L, 352, 430, 326),
+    /** MacBook Air (M2, J413AP), landscape 1440×900 Retina desktop. */
+    MAC("Mac14,2", "J413AP", "MacBook Air (M2)", "macOS", "27.2.1", "26B131", "macos",
+            "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
+                    + "UniversalMac_27.2.1_26B131_Restore.ipsw",
+            25595954706L,
+            new String[] {"Firmware/all_flash/DeviceTree.j413ap.im4p", "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
+            new long[] {45081L, 2415919104L, 11274289152L},
+            new long[] {16_000_000_000L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
+            60_000_000_000L, 1440, 900, 224);
 
     /** Resolved portrait panel geometry passed to ikernel (--panel) and gpu-host (--mode). */
     static final class Panel {
@@ -125,11 +134,15 @@ enum Device {
         this.aspect = (float) panelWidth / panelHeight;
     }
 
+    boolean isMacOS() {
+        return this == MAC;
+    }
+
     Panel defaultPanel() {
         return new Panel(panelWidth, panelHeight, panelPpi, Panel.KIND_DEFAULT);
     }
 
-    /** Native Android physical display pixels normalized to portrait (even width/height). */
+    /** Native Android physical display pixels normalized to portrait (or landscape for macOS). */
     @SuppressWarnings("deprecation")
     Panel nativePanel(Context c) {
         DisplayManager dm = (DisplayManager) c.getSystemService(Context.DISPLAY_SERVICE);
@@ -148,8 +161,10 @@ enum Device {
                 ph = rm.heightPixels;
             }
         }
-        int w = Math.min(pw, ph) & ~1;
-        int h = Math.max(pw, ph) & ~1;
+        int shortSide = Math.min(pw, ph) & ~1;
+        int longSide = Math.max(pw, ph) & ~1;
+        int w = isMacOS() ? longSide : shortSide;
+        int h = isMacOS() ? shortSide : longSide;
         if (w < 320 || h < 320) return defaultPanel();
         return new Panel(w, h, nativePpi(display), Panel.KIND_NATIVE);
     }
@@ -166,8 +181,10 @@ enum Device {
     }
 
     Panel customPanel(Context c, int width, int height) {
-        int w = Math.max(320, Math.min(8192, Math.min(width, height))) & ~1;
-        int h = Math.max(320, Math.min(8192, Math.max(width, height))) & ~1;
+        int shortSide = Math.max(320, Math.min(8192, Math.min(width, height))) & ~1;
+        int longSide = Math.max(320, Math.min(8192, Math.max(width, height))) & ~1;
+        int w = isMacOS() ? longSide : shortSide;
+        int h = isMacOS() ? shortSide : longSide;
         DisplayManager dm = (DisplayManager) c.getSystemService(Context.DISPLAY_SERVICE);
         Display display = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
         return new Panel(w, h, nativePpi(display), Panel.KIND_CUSTOM);
@@ -237,7 +254,7 @@ enum Device {
     CharSequence words(CharSequence text) {
         if (this == PHONE || text == null) return text;
         android.text.SpannableStringBuilder b = new android.text.SpannableStringBuilder(text);
-        String shortDevice = this == IPAD ? "iPad" : "Apple Watch";
+        String shortDevice = this == IPAD ? "iPad" : this == MAC ? "Mac" : "Apple Watch";
         String[][] swaps = {{PHONE.name, name}, {"iPhone", shortDevice}, {PHONE.system, system}};
         for (String[] swap : swaps)
             for (int at = 0; (at = b.toString().indexOf(swap[0], at)) >= 0; at += swap[1].length())
@@ -263,6 +280,7 @@ enum Device {
             // Migrate legacy pre-rebase OsProfile selection if present.
             String legacy = c.getSharedPreferences("os", Context.MODE_PRIVATE).getString("selected", null);
             if ("ipados".equals(legacy) && IPAD.installed(c)) d = IPAD;
+            else if ("macos".equals(legacy) && MAC.installed(c)) d = MAC;
         }
         current = d;
         return d;

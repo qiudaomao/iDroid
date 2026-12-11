@@ -46,6 +46,7 @@ constexpr int32_t kIOReturnAborted = static_cast<int32_t>(0xE00002EB);
 // selector 0 its configuration (0x40 bytes out), each with no input and at its exact size,
 // or there is no device; selector 4 (0x20 bytes out) may fail.
 constexpr uint32_t kIOGPUDeviceClient = 1;
+constexpr uint32_t kIOGPUDeviceClientMac = 5;
 constexpr uint32_t kIOGPUSelConfig = 0, kIOGPUSelDeviceInfo = 2;
 constexpr uint32_t kIOGPUConfigSize = 0x40, kIOGPUDeviceInfoSize = 0x218;
 constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's size
@@ -493,7 +494,8 @@ int32_t open(uint32_t type) {
     g_opens++;
     return 0;
   }
-  if ((type & 0xffff) == kIOGPUDeviceClient) return 0;
+  uint32_t lo = type & 0xffff;
+  if (lo == kIOGPUDeviceClient || (vm::is_macos() && lo == kIOGPUDeviceClientMac)) return 0;
   return kIOReturnUnsupported;
 }
 

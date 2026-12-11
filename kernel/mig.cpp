@@ -468,18 +468,31 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_allocate: {
       // address, size, flags
       uint64_t addr = arg<uint64_t>(rq, 0);
-      int kr = vm::map_anon(&addr, arg<uint64_t>(rq, 8), 0, arg<uint32_t>(rq, 16), 3);
+      int target = static_cast<int>(rq.kobj_data);
+      int kr = target == ipc::current_task()
+                   ? vm::map_anon(&addr, arg<uint64_t>(rq, 8), 0, arg<uint32_t>(rq, 16), 3)
+                   : memobj::map_anon_remote(target, &addr, arg<uint64_t>(rq, 8), 0,
+                                             arg<uint32_t>(rq, 16), 3);
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
       return 0;
     }
-    case gen::MIG_mach_vm_deallocate:
-      n = r.simple(vm::deallocate(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8)));
+    case gen::MIG_mach_vm_deallocate: {
+      int target = static_cast<int>(rq.kobj_data);
+      int kr = target == ipc::current_task()
+                   ? vm::deallocate(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8))
+                   : memobj::deallocate_remote(target, arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8));
+      n = r.simple(kr);
       return 0;
-    case gen::MIG_mach_vm_protect:
+    }
+    case gen::MIG_mach_vm_protect: {
       // address, size, set_maximum, new_protection
-      n = r.simple(arg<int32_t>(rq, 16) ? KERN_SUCCESS
-                                        : vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8), arg<int32_t>(rq, 20) & 7));
+      int target = static_cast<int>(rq.kobj_data);
+      n = r.simple(arg<int32_t>(rq, 16) || target != ipc::current_task()
+                       ? KERN_SUCCESS
+                       : vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8),
+                                     arg<int32_t>(rq, 20) & 7));
       return 0;
+    }
     case gen::MIG_mach_ports_lookup: {
       // _kernelrpc_mach_ports_lookup3 (same id): three port descriptors
       uint32_t names[3] = {0, 0, 0}, disp[3] = {MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_TYPE_MOVE_SEND};
@@ -578,6 +591,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint64_t size = arg<uint64_t>(rq, 8), mask = arg<uint64_t>(rq, 16);
       uint32_t flags = arg<uint32_t>(rq, 24);
       int32_t cur = arg<int32_t>(rq, 40);
+      int target = static_cast<int>(rq.kobj_data);
+      bool remote = target != ipc::current_task();
       if (rq.nports && rq.ports[0]) {
         uint64_t idx = 0;
         if (ipc::kobject_of(rq.ports[0], &idx) != Kobj::kMemEntry) {
@@ -585,12 +600,16 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
-        int kr = memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
-                                   arg<int32_t>(rq, 36) != 0, cur & 7);
+        int kr = remote ? memobj::map_entry_remote(target, idx, &addr, size, mask, flags,
+                                                   arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0,
+                                                   cur & 7)
+                        : memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
+                                            arg<int32_t>(rq, 36) != 0, cur & 7);
         n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
         return 0;
       }
-      int kr = vm::map_anon(&addr, size, mask, flags, cur & 7);
+      int kr = remote ? memobj::map_anon_remote(target, &addr, size, mask, flags, cur & 7)
+                      : vm::map_anon(&addr, size, mask, flags, cur & 7);
       n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
       return 0;
     }

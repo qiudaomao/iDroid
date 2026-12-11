@@ -51,13 +51,19 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile
   mkdir -p "$O/assets/gpu"
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
-  # The watch's (build-gpu.sh bundle), where it is built.
+  # The watch's and macOS's (build-gpu.sh bundle / bundle-macos), where they are built.
   if [ -d build/gpu/bundle-watch/reims-graphics.bundle ]; then
     mkdir -p "$O/assets/gpu-watch"
     cp -R build/gpu/bundle-watch/reims-graphics.bundle "$O/assets/gpu-watch/"
   fi
+  if [ -d build/gpu/bundle-macos/reims-graphics.bundle ]; then
+    mkdir -p "$O/assets/gpu-macos"
+    cp -R build/gpu/bundle-macos/reims-graphics.bundle "$O/assets/gpu-macos/"
+  fi
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
-    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu $([ -d assets/gpu-watch ] && echo assets/gpu-watch))
+    lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu \
+    $([ -d assets/gpu-watch ] && echo assets/gpu-watch) \
+    $([ -d assets/gpu-macos ] && echo assets/gpu-macos))
   # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
   # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
   if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
@@ -81,7 +87,7 @@ if command -v go >/dev/null; then
   MODS="$(go env GOMODCACHE)"
   mkdir -p "$O/assets"
   {
-    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE"; echo
+    echo "== Go $(go env GOVERSION)"; cat "$(go env GOROOT)/LICENSE" 2>/dev/null || cat "$(go env GOROOT)/../LICENSE" 2>/dev/null || true; echo
     go version -m build/android/fwprep | awk '$1 == "dep" { print $2, $3 }' | while read -r mod ver; do
       dir="$MODS/$(echo "$mod" | sed 's/[A-Z]/!&/g' | tr 'A-Z' 'a-z')@$ver"
       lic="$(ls "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/COPYING* "$dir"/UNLICENSE* 2>/dev/null | head -1)"

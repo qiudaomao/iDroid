@@ -30,6 +30,7 @@
 
 #include "battery.h"
 #include "log.h"
+#include "shm.h"
 
 namespace idroid::hostlink {
 
@@ -65,6 +66,56 @@ struct PanelClient {
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
+std::atomic<bool> g_consumer_started{false};
+
+struct SharedInput {
+  shm::Lock lock;
+  std::atomic<uint32_t> tail{0};
+  std::atomic<uint32_t> consumers{0};
+  static constexpr uint32_t kCap = 256;
+  Input ring[kCap];
+};
+SharedInput* g_shared_input = nullptr;
+
+void publish_input(const Input& in) {
+  if (InputSink sink = g_sink.load()) sink(in);
+  if (g_shared_input && g_shared_input->consumers.load(std::memory_order_acquire) > 0) {
+    {
+      shm::Hold hold(g_shared_input->lock);
+      uint32_t t = g_shared_input->tail.load(std::memory_order_relaxed);
+      g_shared_input->ring[t % SharedInput::kCap] = in;
+      g_shared_input->tail.store(t + 1, std::memory_order_release);
+    }
+    shm::futex_wake_all(&g_shared_input->tail);
+  }
+}
+
+void* input_consumer_main(void*) {
+  if (!g_shared_input) return nullptr;
+  g_shared_input->consumers.fetch_add(1, std::memory_order_acq_rel);
+  uint32_t head = g_shared_input->tail.load(std::memory_order_acquire);
+  while (true) {
+    uint32_t tail = g_shared_input->tail.load(std::memory_order_acquire);
+    if (head == tail) {
+      shm::wait(&g_shared_input->tail, tail, -1);
+      continue;
+    }
+    if (tail - head > SharedInput::kCap) head = tail - SharedInput::kCap;
+    while (head != tail) {
+      Input in;
+      {
+        shm::Hold hold(g_shared_input->lock);
+        in = g_shared_input->ring[head % SharedInput::kCap];
+      }
+      ++head;
+      // Avoid double-delivery if this process also started the TCP listener itself.
+      if (!g_started.load(std::memory_order_acquire)) {
+        if (InputSink sink = g_sink.load()) sink(in);
+      }
+    }
+  }
+  return nullptr;
+}
 
 bool write_all(int fd, const void* p, size_t n) {
   const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -148,12 +199,12 @@ void* touch_main(void* arg) {
     } else {
       break;
     }
-    if (InputSink sink = g_sink.load()) sink(in);
+    publish_input(in);
   }
   Input ended{};
   ended.kind = Input::kDisconnected;
   ended.source = fd;
-  if (InputSink sink = g_sink.load()) sink(ended);
+  publish_input(ended);
   pthread_mutex_lock(&g_lock);
   client->gone = true;
   pthread_cond_broadcast(&g_cond);
@@ -184,50 +235,69 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
   const uint8x16_t kSwiz = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
   const uint8x16_t kAlpha = {0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff, 0, 0, 0, 0xff};
 #endif
-  for (uint32_t y = 0; y < p.height; ++y) {
-    const uint8_t* s = p.pixels + y * p.bytes_per_row;
-    if (p.rgba16f) {
-      for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
-        __fp16 ch[4];
-        memcpy(ch, s, sizeof ch);
-        for (int c = 0; c < 3; ++c) {
-          float v = ch[c];
-          d[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
-        }
-        d[3] = 0xff;
+  if (p.pixel_format == 0x62336138) {  // 'b3a8' (RGB10A8_2P_XR10, plane 0 = BGR10_XR)
+    auto xr8 = [](uint32_t c) -> uint8_t {
+      int v = (static_cast<int>(c) - 384) * 255 / 510;
+      return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v);
+    };
+    for (uint32_t y = 0; y < p.height; ++y) {
+      const uint8_t* s = p.pixels + y * p.bytes_per_row;
+      for (uint32_t x = 0; x < p.width; ++x, s += 4, d += 4) {
         uint32_t px;
-        memcpy(&px, d, 4);
+        memcpy(&px, s, 4);
         h0 = (h0 ^ px) * kPrime;
+        d[0] = xr8((px >> 20) & 0x3ff);
+        d[1] = xr8((px >> 10) & 0x3ff);
+        d[2] = xr8(px & 0x3ff);
+        d[3] = 0xff;
       }
-      continue;
     }
-    uint32_t x = 0;
+  } else {
+    for (uint32_t y = 0; y < p.height; ++y) {
+      const uint8_t* s = p.pixels + y * p.bytes_per_row;
+      if (p.rgba16f) {
+        for (uint32_t x = 0; x < p.width; ++x, s += 8, d += 4) {
+          __fp16 ch[4];
+          memcpy(ch, s, sizeof ch);
+          for (int c = 0; c < 3; ++c) {
+            float v = ch[c];
+            d[c] = v > 0 ? (v >= 1 ? 255 : static_cast<uint8_t>(v * 255 + 0.5f)) : 0;
+          }
+          d[3] = 0xff;
+          uint32_t px;
+          memcpy(&px, d, 4);
+          h0 = (h0 ^ px) * kPrime;
+        }
+        continue;
+      }
+      uint32_t x = 0;
 #ifdef __aarch64__
-    for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
-      uint8x16_t v0 = vld1q_u8(s);
-      uint8x16_t v1 = vld1q_u8(s + 16);
-      uint8x16_t v2 = vld1q_u8(s + 32);
-      uint8x16_t v3 = vld1q_u8(s + 48);
-      vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
-      vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
-      vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
-      vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
-      uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
-      uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
-      h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
-      h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
-      h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
-      h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
-    }
+      for (; x + 16 <= p.width; x += 16, s += 64, d += 64) {
+        uint8x16_t v0 = vld1q_u8(s);
+        uint8x16_t v1 = vld1q_u8(s + 16);
+        uint8x16_t v2 = vld1q_u8(s + 32);
+        uint8x16_t v3 = vld1q_u8(s + 48);
+        vst1q_u8(d, vorrq_u8(vqtbl1q_u8(v0, kSwiz), kAlpha));
+        vst1q_u8(d + 16, vorrq_u8(vqtbl1q_u8(v1, kSwiz), kAlpha));
+        vst1q_u8(d + 32, vorrq_u8(vqtbl1q_u8(v2, kSwiz), kAlpha));
+        vst1q_u8(d + 48, vorrq_u8(vqtbl1q_u8(v3, kSwiz), kAlpha));
+        uint64x2_t q0 = veorq_u64(vreinterpretq_u64_u8(v0), vreinterpretq_u64_u8(v2));
+        uint64x2_t q1 = veorq_u64(vreinterpretq_u64_u8(v1), vreinterpretq_u64_u8(v3));
+        h0 = (h0 ^ vgetq_lane_u64(q0, 0)) * kPrime;
+        h1 = (h1 ^ vgetq_lane_u64(q0, 1)) * kPrime;
+        h2 = (h2 ^ vgetq_lane_u64(q1, 0)) * kPrime;
+        h3 = (h3 ^ vgetq_lane_u64(q1, 1)) * kPrime;
+      }
 #endif
-    for (; x < p.width; ++x, s += 4, d += 4) {
-      uint32_t px;
-      memcpy(&px, s, 4);
-      h0 = (h0 ^ px) * kPrime;
-      d[0] = s[2];
-      d[1] = s[1];
-      d[2] = s[0];
-      d[3] = 0xff;
+      for (; x < p.width; ++x, s += 4, d += 4) {
+        uint32_t px;
+        memcpy(&px, s, 4);
+        h0 = (h0 ^ px) * kPrime;
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 0xff;
+      }
     }
   }
   unlock();
@@ -863,7 +933,20 @@ void battery_after_fork(bool child) {
   g_battery_fds_lock.unlock();
 }
 
+void init() { g_shared_input = shm::make<SharedInput>(); }
+
 void set_input_sink(InputSink sink) { g_sink.store(sink); }
+
+void start_input_consumer() {
+  if (!g_shared_input || g_started.load(std::memory_order_acquire)) return;
+  if (g_consumer_started.exchange(true)) return;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  if (create_host_thread(&t, &attr, input_consumer_main, nullptr) != 0) g_consumer_started.store(false);
+  pthread_attr_destroy(&attr);
+}
 
 void power(bool on) {
   pthread_mutex_lock(&g_lock);

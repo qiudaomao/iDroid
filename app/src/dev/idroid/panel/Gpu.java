@@ -35,6 +35,7 @@ final class Gpu {
     /** The Metal bundle: the phone's, and the same marked as watchOS's for the watch. */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
+    private static final String BUNDLE_MACOS = "assets/gpu-macos/reims-graphics.bundle/";
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
@@ -72,7 +73,10 @@ final class Gpu {
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
-            if (!installBundle(c, Device.current(c) == Device.WATCH ? WATCH_BUNDLE : BUNDLE,
+            Device device = Device.current(c);
+            String bundle = device == Device.WATCH ? WATCH_BUNDLE
+                    : device.isMacOS() ? BUNDLE_MACOS : BUNDLE;
+            if (!installBundle(c, bundle,
                     new File(home, "root/System/Library/Extensions/reims-graphics.bundle"))) {
                 return Collections.emptyList();  // a package without this device's bundle
             }

@@ -662,6 +662,10 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
     return;
   }
+  // A cross-task mach_vm_map queued by another process (e.g. coreservicesd): materialize and retry.
+  if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
+      pc != reinterpret_cast<uint64_t>(si->si_addr) &&
+      memobj::on_remote_map_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,

@@ -23,10 +23,72 @@ namespace {
 namespace d = idroid::darwin;
 
 uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+uint64_t be64(const uint8_t* p) { return (uint64_t(be32(p)) << 32) | be32(p + 4); }
 uint32_t le32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+// Clean-room FIPS 180-4 SHA-256, used to compute CS_OPS_CDHASH from a Mach-O CodeDirectory.
+void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+  static constexpr uint32_t k[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+  };
+  uint32_t h[8] = {
+      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+  };
+  auto ror = [](uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); };
+  auto compress = [&](const uint8_t* blk) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) w[i] = be32(blk + i * 4);
+    for (int i = 16; i < 64; ++i) {
+      uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d_ = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+      uint32_t S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25);
+      uint32_t ch = (e & f) ^ (~e & g);
+      uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+      uint32_t S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      hh = g; g = f; f = e; e = d_ + t1;
+      d_ = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d_;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  };
+  size_t off = 0;
+  for (; off + 64 <= len; off += 64) compress(data + off);
+  uint8_t tail[128] = {};
+  const size_t rem = len - off;
+  if (rem) memcpy(tail, data + off, rem);
+  tail[rem] = 0x80;
+  const size_t total_blk = (rem + 9 <= 64) ? 64 : 128;
+  const uint64_t bits = static_cast<uint64_t>(len) * 8;
+  for (int i = 0; i < 8; ++i) tail[total_blk - 1 - i] = static_cast<uint8_t>(bits >> (i * 8));
+  compress(tail);
+  if (total_blk == 128) compress(tail + 64);
+  for (int i = 0; i < 8; ++i) {
+    out[i * 4 + 0] = static_cast<uint8_t>(h[i] >> 24);
+    out[i * 4 + 1] = static_cast<uint8_t>(h[i] >> 16);
+    out[i * 4 + 2] = static_cast<uint8_t>(h[i] >> 8);
+    out[i * 4 + 3] = static_cast<uint8_t>(h[i]);
+  }
+}
 
 struct Sig {
   uint32_t hash;
+  uint64_t base;      // fat slice offset (0 for thin Mach-O)
+  uint8_t cdhash[20];
+  bool has_cdhash;
   char path[256];
   char ident[256];
   char team[64];
@@ -58,15 +120,22 @@ bool load(const char* guest_path, Sig* s) {
   uint8_t h[32];
   uint64_t base = 0;
   bool ok = false;
-  if (pread(fd, h, 32, 0) == 32 && be32(h) == 0xCAFEBABE) {  // fat: pick arm64
+  const uint32_t fat_magic = pread(fd, h, 32, 0) == 32 ? be32(h) : 0;
+  if (fat_magic == 0xCAFEBABEu || fat_magic == 0xCAFEBABFu) {  // fat: pick arm64e, else arm64
+    const bool fat64 = fat_magic == 0xCAFEBABFu;
+    const size_t esz = fat64 ? 32 : 20;
     uint32_t n = be32(h + 4);
-    for (uint32_t i = 0; i < n && i < 8; ++i) {
-      uint8_t a[20];
-      if (pread(fd, a, 20, 8 + i * 20) != 20) break;
-      if (be32(a) == 0x0100000C) { base = be32(a + 8); if ((be32(a + 4) & 0xff) == 2) break; }
+    for (uint32_t i = 0; i < n && i < 32; ++i) {
+      uint8_t a[32];
+      if (pread(fd, a, esz, static_cast<off_t>(8 + i * esz)) != static_cast<ssize_t>(esz)) break;
+      if (be32(a) == 0x0100000C) {
+        base = fat64 ? be64(a + 8) : be32(a + 8);
+        if ((be32(a + 4) & 0xff) == 2) break;
+      }
     }
     pread(fd, h, 32, static_cast<off_t>(base));
   }
+  s->base = base;
   if (le32(h) == 0xFEEDFACF) {
     uint32_t ncmds = le32(h + 16), sz = le32(h + 20);
     uint8_t* cmds = static_cast<uint8_t*>(malloc(sz));
@@ -79,20 +148,31 @@ bool load(const char* guest_path, Sig* s) {
           if (pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) == static_cast<ssize_t>(datasize) &&
               be32(blob) == 0xfade0cc0) {
             uint32_t count = be32(blob + 8);
+            bool have_sha256_cd = false;
             for (uint32_t k = 0; k < count; ++k) {
               uint32_t type = be32(blob + 12 + k * 8), boff = be32(blob + 16 + k * 8);
               if (boff + 8 > datasize) continue;
               const uint8_t* b = blob + boff;
               uint32_t magic = be32(b), blen = be32(b + 4);
               if (boff + blen > datasize) continue;
-              if (type == 0 && magic == 0xfade0c02) {
-                uint32_t version = be32(b + 8), ioff = be32(b + 20);
-                if (ioff < blen) snprintf(s->ident, sizeof s->ident, "%s", reinterpret_cast<const char*>(b + ioff));
-                if (version >= 0x20200) {
-                  uint32_t toff = be32(b + 48);
-                  if (toff && toff < blen) snprintf(s->team, sizeof s->team, "%s", reinterpret_cast<const char*>(b + toff));
+              if (magic == 0xfade0c02 && (type == 0 || (type >= 0x1000 && type < 0x1005))) {
+                const uint8_t hash_type = blen >= 38 ? b[37] : 0;
+                if (type == 0) {
+                  uint32_t version = be32(b + 8), ioff = be32(b + 20);
+                  if (ioff < blen) snprintf(s->ident, sizeof s->ident, "%s", reinterpret_cast<const char*>(b + ioff));
+                  if (version >= 0x20200 && blen >= 52) {
+                    uint32_t toff = be32(b + 48);
+                    if (toff && toff < blen) snprintf(s->team, sizeof s->team, "%s", reinterpret_cast<const char*>(b + toff));
+                  }
+                  ok = true;
                 }
-                ok = true;
+                if ((hash_type == 2 || hash_type == 3) || (!have_sha256_cd && type == 0)) {
+                  uint8_t digest[32];
+                  sha256(b, blen, digest);
+                  memcpy(s->cdhash, digest, 20);
+                  s->has_cdhash = true;
+                  if (hash_type == 2 || hash_type == 3) have_sha256_cd = true;
+                }
               } else if (magic == 0xfade7171) {
                 s->ents = static_cast<uint8_t*>(malloc(blen));
                 memcpy(s->ents, b, blen);
@@ -202,7 +282,17 @@ Sys csops(Ctx&, const uint64_t* a) {
     }
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::EINVAL_);
-      memset(reinterpret_cast<void*>(uaddr), 0, 20);
+      std::lock_guard<std::mutex> lock(g_sig_mu);
+      const Sig* s = sig_of(gpath);
+      if (s->has_cdhash) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
+      else memset(reinterpret_cast<void*>(uaddr), 0, 20);
+      return Sys::ok();
+    }
+    case 6: {  // PIDOFFSET: Mach-O slice offset in a fat binary (off_t)
+      if (usize < 8) return Sys::fail(d::EINVAL_);
+      std::lock_guard<std::mutex> lock(g_sig_mu);
+      const Sig* s = sig_of(gpath);
+      memcpy(reinterpret_cast<void*>(uaddr), &s->base, 8);
       return Sys::ok();
     }
     case 7: case 16: {  // ENTITLEMENTS_BLOB, DER_ENTITLEMENTS_BLOB

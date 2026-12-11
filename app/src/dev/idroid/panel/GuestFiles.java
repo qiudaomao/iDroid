@@ -30,10 +30,15 @@ final class GuestFiles {
     private GuestFiles() { }
 
     static void install(Context c, File root) {
-        if (Device.current(c) == Device.WATCH) {  // the daemons and the driver are built for iOS/iPadOS
+        Device device = Device.current(c);
+        if (device == Device.WATCH) {  // the daemons and the driver are built for iOS/iPadOS
             // fwprep's part of an update all the same: its daemon lists and the cache's code
             // patches for a root an older build prepared (iDroid's own jobs it leaves out there).
             daemonJobs(c, root);
+            registry(c, root);
+            return;
+        }
+        if (device.isMacOS()) {
             registry(c, root);
             return;
         }
@@ -43,7 +48,7 @@ final class GuestFiles {
         shallowFramebuffer(root);
         timeZone(root);
         registry(c, root);
-        if (Device.current(c) == Device.PHONE) camera(c, root);
+        if (device == Device.PHONE) camera(c, root);
     }
 
     private static void camera(Context c, File root) {

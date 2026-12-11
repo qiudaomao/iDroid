@@ -62,7 +62,7 @@ public final class MainActivity extends Activity {
             scheduleOrientationConfirm();
         }
     };
-    private boolean watch;
+    private boolean watch, mac;
     private Thread bootWatch;  // the boot's end, if this app process started it (watchBoot)
     private int bootWatched = -1;  // the boot that watcher belongs to: a new boot gets its own
 
@@ -118,6 +118,7 @@ public final class MainActivity extends Activity {
         Device.select(this, target);
         device = target;
         watch = device == Device.WATCH;
+        mac = device.isMacOS();
         setRequestedOrientation(watch ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                 : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
 
@@ -140,8 +141,10 @@ public final class MainActivity extends Activity {
             setContentView(withWatchCase(panel));
         } else {
             homeReady = new HomeReady(this, panel);
-            orientationLink = new OrientationLink(this, device, panel::setGuestOrientation);
-            displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            if (!mac) {
+                orientationLink = new OrientationLink(this, device, panel::setGuestOrientation);
+                displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+            }
             floatingNav = new FloatingNav(this, panel::pressHome, panel::pressAppSwitcher);
             panel.setLayoutListener(floatingNav::setScreenBounds);
             FrameLayout root = new FrameLayout(this);
@@ -240,7 +243,8 @@ public final class MainActivity extends Activity {
                     public void onBackStarted(BackEvent e) {
                         // The left edge alone is iOS's: from the right, and from no edge (the
                         // button's, as Android 16 tells it), a back ends in backWithoutGesture.
-                        fromLeft = e.getSwipeEdge() == BackEvent.EDGE_LEFT;
+                        // macOS uses pointer input without edge-back.
+                        fromLeft = !mac && e.getSwipeEdge() == BackEvent.EDGE_LEFT;
                         following = fromLeft && panel.backStart(e.getTouchX(), e.getTouchY());
                     }
 
@@ -285,7 +289,16 @@ public final class MainActivity extends Activity {
         switch (e.getKeyCode()) {
             case KeyEvent.KEYCODE_VOLUME_UP: usage = PanelLink.USAGE_VOLUME_UP; break;
             case KeyEvent.KEYCODE_VOLUME_DOWN: usage = PanelLink.USAGE_VOLUME_DOWN; break;
-            default: return super.dispatchKeyEvent(e);
+            default:
+                if (mac && link != null
+                        && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP)) {
+                    int hid = hidUsageForKeyCode(e.getKeyCode());
+                    if (hid != 0) {
+                        link.key(0x07, hid, e.getAction() == KeyEvent.ACTION_DOWN);
+                        return true;
+                    }
+                }
+                return super.dispatchKeyEvent(e);
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
         // go on turning it while held (the crown is pressed, and the side button, on the case).
@@ -309,6 +322,48 @@ public final class MainActivity extends Activity {
                 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(attrs);
+    }
+
+    /** Maps common Android KeyEvent keycodes to USB HID Keyboard/Keypad (page 0x07) usages. */
+    private static int hidUsageForKeyCode(int keyCode) {
+        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z)
+            return 0x04 + (keyCode - KeyEvent.KEYCODE_A);
+        if (keyCode >= KeyEvent.KEYCODE_1 && keyCode <= KeyEvent.KEYCODE_9)
+            return 0x1E + (keyCode - KeyEvent.KEYCODE_1);
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_0: return 0x27;
+            case KeyEvent.KEYCODE_ENTER: return 0x28;
+            case KeyEvent.KEYCODE_ESCAPE: return 0x29;
+            case KeyEvent.KEYCODE_DEL: return 0x2A;
+            case KeyEvent.KEYCODE_TAB: return 0x2B;
+            case KeyEvent.KEYCODE_SPACE: return 0x2C;
+            case KeyEvent.KEYCODE_MINUS: return 0x2D;
+            case KeyEvent.KEYCODE_EQUALS: return 0x2E;
+            case KeyEvent.KEYCODE_LEFT_BRACKET: return 0x2F;
+            case KeyEvent.KEYCODE_RIGHT_BRACKET: return 0x30;
+            case KeyEvent.KEYCODE_BACKSLASH: return 0x31;
+            case KeyEvent.KEYCODE_SEMICOLON: return 0x33;
+            case KeyEvent.KEYCODE_APOSTROPHE: return 0x34;
+            case KeyEvent.KEYCODE_GRAVE: return 0x35;
+            case KeyEvent.KEYCODE_COMMA: return 0x36;
+            case KeyEvent.KEYCODE_PERIOD: return 0x37;
+            case KeyEvent.KEYCODE_SLASH: return 0x38;
+            case KeyEvent.KEYCODE_CAPS_LOCK: return 0x39;
+            case KeyEvent.KEYCODE_FORWARD_DEL: return 0x4C;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return 0x4F;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return 0x50;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return 0x51;
+            case KeyEvent.KEYCODE_DPAD_UP: return 0x52;
+            case KeyEvent.KEYCODE_CTRL_LEFT: return 0xE0;
+            case KeyEvent.KEYCODE_SHIFT_LEFT: return 0xE1;
+            case KeyEvent.KEYCODE_ALT_LEFT: return 0xE2;
+            case KeyEvent.KEYCODE_META_LEFT: return 0xE3;
+            case KeyEvent.KEYCODE_CTRL_RIGHT: return 0xE4;
+            case KeyEvent.KEYCODE_SHIFT_RIGHT: return 0xE5;
+            case KeyEvent.KEYCODE_ALT_RIGHT: return 0xE6;
+            case KeyEvent.KEYCODE_META_RIGHT: return 0xE7;
+            default: return 0;
+        }
     }
 
     /** Re-hides system bars if they stay visible unexpectedly, without fighting transient peeks or IME. */

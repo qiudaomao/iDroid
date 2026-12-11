@@ -81,9 +81,17 @@ struct Input {
 };
 using InputSink = void (*)(const Input&);
 
+// Shared cross-process input ring: made once before the first fork, so macOS WindowServer
+// (serving the panel TCP link) can forward host pointer/key events to hidd (which owns the
+// IOHIDEventService queues in a separate process).
+void init();
+
 // Starts serving (once per process). Input goes to the sink, on the link's thread.
 void start();
 void set_input_sink(InputSink sink);
+// Starts a reader thread draining the shared input ring into this process's sink (used by
+// macOS HID consumers that do not host the panel TCP listener themselves).
+void start_input_consumer();
 
 // Serves the battery link from the first process, which lives as long as the system: the
 // gauge has its first reading before the processes that read it start. Readings go to
@@ -106,7 +114,8 @@ struct Picture {
   const uint8_t* pixels;
   uint32_t width, height;
   uint64_t bytes_per_row;
-  bool rgba16f;
+  bool rgba16f = false;
+  uint32_t pixel_format = 0x42475241;  // 'BGRA' by default; 'b3a8' (RGB10A8_2P_XR10) decoded on CPU fallback
 };
 inline constexpr int kMaxFps = 30;
 void set_scanout(bool (*lock)(Picture*), void (*unlock)());

@@ -559,11 +559,51 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_coalition_ledger:
     case B_objc_bp_assist_cfg_np:
     case B_pid_shutdown_sockets:
-    case B_auditon:
     case B_record_system_event:
     case B___disable_threadsignal:
       *out = Sys::ok(0);
       return true;
+    case B_auditon: {
+      // (int cmd, void* data, u_int length)
+      uint32_t cmd = static_cast<uint32_t>(a[0]);
+      uint64_t addr = a[1];
+      uint32_t len = static_cast<uint32_t>(a[2]);
+      if (is_macos() && addr) {
+        if (cmd == 32 /* A_GETSINFO_ADDR */ && len >= 48) {
+          uint8_t buf[48];
+          memcpy(buf, gp<uint8_t>(addr), 48);
+          int32_t asid = 0;
+          memcpy(&asid, buf + 36, 4);
+          if (!proc::get_audit_session_info(asid, buf)) {
+            *out = Sys::fail(d::ENOENT_);
+            return true;
+          }
+          memcpy(gp<uint8_t>(addr), buf, 48);
+        } else if (cmd == 28 /* A_GETPINFO_ADDR */ && len >= 56) {
+          int32_t pid = 0;
+          memcpy(&pid, gp<uint8_t>(addr), 4);
+          uint8_t info[48];
+          if (!proc::get_audit_pid_info(pid ? pid : proc::self_pid(), info)) {
+            *out = Sys::fail(d::ESRCH_);
+            return true;
+          }
+          uint8_t out_buf[56] = {};
+          memcpy(out_buf, &pid, 4);
+          memcpy(out_buf + 4, info, 40);       // ap_auid..ap_asid
+          memcpy(out_buf + 48, info + 40, 8);  // ap_flags (8-byte aligned)
+          memcpy(gp<uint8_t>(addr), out_buf, 56);
+        } else if (cmd == 39 /* A_GETSFLAGS */ && len >= 8) {
+          uint64_t flags = proc::get_audit_session_flags();
+          memcpy(gp<uint8_t>(addr), &flags, 8);
+        } else if (cmd == 40 /* A_SETSFLAGS */ && len >= 8) {
+          uint64_t flags = 0;
+          memcpy(&flags, gp<uint8_t>(addr), 8);
+          proc::set_audit_session_flags(flags);
+        }
+      }
+      *out = Sys::ok(0);
+      return true;
+    }
     case B_work_interval_ctl: {
       // (operation, id, arg, len). Work intervals tell the scheduler about deadlines;
       // nothing is scheduled by them here. They exist as objects: a joinable one is a
@@ -783,6 +823,14 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_microstackshot:
     case B_grab_pgo_data:
       *out = Sys::fail(d::ENOTSUP_);
+      return true;
+    case B_ptrace:
+      // PT_DENY_ATTACH (31): mark process non-debuggable (SecurityAgent requires this).
+      if (static_cast<int>(a[0]) == 31) {
+        *out = Sys::ok(0);
+        return true;
+      }
+      *out = Sys::fail(d::EPERM_);
       return true;
     case B_thread_selfusage:
       *out = Sys::ok(0);

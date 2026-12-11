@@ -132,7 +132,11 @@ final class PanelLink {
     }
 
     void key(int usage, boolean down) {
-        send(packet(KEY).putInt(0x0C).putInt(usage).putInt(down ? 1 : 0).putInt(0));
+        key(0x0C, usage, down);
+    }
+
+    void key(int usagePage, int usage, boolean down) {
+        send(packet(KEY).putInt(usagePage).putInt(usage).putInt(down ? 1 : 0).putInt(0));
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */

@@ -27,6 +27,17 @@ void port_gone(uint64_t index);
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot);
 
+// Cross-task mach_vm_map / mach_vm_allocate / mach_vm_deallocate when target_task != current_task.
+// Queues the mapping in shared memory; the target materializes it on mach_msg return or SIGSEGV.
+int map_entry_remote(int target_task, uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask,
+                     uint32_t flags, uint64_t offset, bool copy, int cur_prot);
+int map_anon_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
+                    int prot);
+int deallocate_remote(int target_task, uint64_t addr, uint64_t size);
+void sync_remote_maps();
+bool on_remote_map_fault(uint64_t addr);
+void task_gone(int task);
+
 // mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
 // ranges map the same file; others are copied). Returns a kern_return_t.
 int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,

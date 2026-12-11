@@ -34,11 +34,13 @@ final class HomeReady {
     }
 
     private final File dir;
+    private final boolean mac;
     private final PanelView panel;
     private FileObserver observer;
 
     HomeReady(Context c, PanelView panel) {
         this.dir = dir(c);
+        this.mac = Device.current(c).isMacOS();
         this.panel = panel;
     }
 
@@ -46,6 +48,10 @@ final class HomeReady {
     @SuppressWarnings("deprecation")  // FileObserver(File, int) is Android 10's
     synchronized void start() {
         stop();
+        if (mac) {
+            panel.onReady(true);
+            return;
+        }
         dir.mkdirs();
         observer = new FileObserver(dir.getPath(), FileObserver.MOVED_TO | FileObserver.CLOSE_WRITE | FileObserver.CREATE) {
             @Override

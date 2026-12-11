@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Builds the GPU path's three parts into build/gpu (the sources: scripts/gpu-sources.sh).
-#   scripts/build-gpu.sh [lib] [bundle] [host] [record]     (default: lib bundle host)
+#   scripts/build-gpu.sh [lib] [bundle] [bundle-macos] [host] [record]  (default: lib bundle host)
 #
 #   lib     reims-vgpu's host library for Android arm64, laid out as `cargo xtask dist` lays
 #           one out on Linux: build/gpu/dist/lib/libreims_vgpu.so, bin/reims-vgpu-compile (the
@@ -122,6 +122,15 @@ build_bundle() {
     : > "$W/wire-version-$WIRE"
     codesign --force --sign - "$W"
     echo "built $W"
+}
+
+build_bundle_macos() {
+    local SRC=$RVG/guest/bundle OUT=$GPU_OUT/bundle-macos B=$GPU_OUT/bundle-macos/reims-graphics.bundle
+    make -C "$SRC" ARCH=arm64e PACKAGE_ARCHS="arm64e arm64" -j"${JOBS:-10}" package
+    rm -rf "$B" && mkdir -p "$OUT"
+    cp -R "$SRC/build/reims-graphics.bundle" "$B"
+    codesign --force --deep --sign - "$B"
+    echo "built $B (macOS universal arm64e+arm64)"
 }
 
 build_host() {
@@ -276,9 +285,10 @@ for part in "$@"; do
     case "$part" in
         lib) build_lib ;;
         bundle) build_bundle ;;
+        bundle-macos) build_bundle_macos ;;
         host) build_host ;;
         record) build_record ;;
         driver) build_driver ;;
-        *) echo "build-gpu.sh: no part '$part' (lib, bundle, host, record, driver)" >&2; exit 2 ;;
+        *) echo "build-gpu.sh: no part '$part' (lib, bundle, bundle-macos, host, record, driver)" >&2; exit 2 ;;
     esac
 done

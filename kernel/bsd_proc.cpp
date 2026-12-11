@@ -53,7 +53,7 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a) {
 }
 
 // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
-Sys proc_info(Ctx&, const uint64_t* a) {
+Sys proc_info(Ctx& c, const uint64_t* a) {
   int call = static_cast<int>(a[0]);
   int pid = static_cast<int>(a[1]);
   int flavor = static_cast<int>(a[2]);
@@ -151,6 +151,16 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           ILOG(kMissing, "proc_info pidinfo flavor %d", flavor);
           return Sys::fail(d::ENOTSUP_);
       }
+    }
+    case 7: {  // PROC_INFO_CALL_TERMINATE (proc_terminate): clean-process termination
+      uint64_t ka[2] = {static_cast<uint64_t>(pid), 9 /* SIGKILL */};
+      Sys r = proc::kill(c, ka);
+      if (r.err) return r;
+      if (buf && cap >= 4) {
+        int32_t sig = 9;
+        memcpy(reinterpret_cast<void*>(buf), &sig, 4);
+      }
+      return Sys::ok();
     }
     case 9: {  // PIDRUSAGE (proc_pid_rusage): rusage_info_v0..v6, all zero
       static const uint32_t kSizes[7] = {96, 144, 160, 248, 296, 304, 464};

@@ -111,7 +111,7 @@ final class Kernel {
         Integer override = overridePort(extra);
         int port = override != null ? override : freePorts();
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
-        if (device != Device.WATCH) OrientationLink.forget(c, device);
+        if (device != Device.WATCH && !device.isMacOS()) OrientationLink.forget(c, device);
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
@@ -123,11 +123,15 @@ final class Kernel {
             cmd.add("--device");
             cmd.add(device.deviceSpec());
         }
+        if (device.isMacOS()) {
+            cmd.add("--os");
+            cmd.add("macos");
+        }
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         // Hardware rendering, where the GPU's host starts.
-        boolean iosLike = device != Device.WATCH;
+        boolean iosLike = device == Device.PHONE || device == Device.IPAD;
         java.util.List<String> gpu = Gpu.start(c, home, panel);
         cmd.addAll(gpu);
         if (iosLike && gpu.isEmpty()) {

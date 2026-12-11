@@ -84,12 +84,20 @@ struct Proc {
   uint8_t audit_info[48];         // BSM auditinfo_addr_t (auid at +0, asid at +36)
 };
 
+struct AuditSession {
+  int32_t asid;
+  uint8_t info[48];
+};
+
+constexpr int kMaxAuditSessions = 64;
+
 struct Table {
   shm::Lock lock;
   std::atomic<uint32_t> events;  // bumped on every exec, fork and exit (EVFILT_PROC)
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
   std::atomic<int32_t> next_asid;
+  AuditSession sessions[kMaxAuditSessions];
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -236,8 +244,12 @@ void init_first(int32_t pid) {
   p.task = 0;
   p.persona = kNoPersona;
   int32_t auid = -1, asid = 100000;
+  uint64_t aflags = 1;  // AU_SESSION_FLAG_IS_INITIAL
   memcpy(p.audit_info + 0, &auid, 4);
   memcpy(p.audit_info + 36, &asid, 4);
+  memcpy(p.audit_info + 40, &aflags, 8);
+  g->sessions[0].asid = asid;
+  memcpy(g->sessions[0].info, p.audit_info, 48);
   g_self = 0;
 }
 
@@ -990,6 +1002,19 @@ bool info_of_pid(int32_t pid, Info* out) {
   return true;
 }
 
+static AuditSession* find_or_alloc_session(int32_t asid, bool create) {
+  AuditSession* empty = nullptr;
+  for (int i = 0; i < kMaxAuditSessions; ++i) {
+    if (g->sessions[i].asid == asid) return &g->sessions[i];
+    if (!empty && g->sessions[i].asid == 0) empty = &g->sessions[i];
+  }
+  if (!create) return nullptr;
+  AuditSession* slot = empty ? empty : &g->sessions[kMaxAuditSessions - 1];
+  slot->asid = asid;
+  memset(slot->info, 0, sizeof slot->info);
+  return slot;
+}
+
 void get_audit_addr(uint8_t out[48]) {
   shm::Hold h(g->lock);
   memcpy(out, self().audit_info, 48);
@@ -1005,6 +1030,17 @@ void set_audit_addr(const uint8_t in[48]) {
     memcpy(copy + 36, &asid, 4);
   }
   shm::Hold h(g->lock);
+  uint64_t in_flags = 0;
+  memcpy(&in_flags, copy + 40, 8);
+  if (AuditSession* s = find_or_alloc_session(asid, true)) {
+    if (in_flags == 0) {
+      // Updating auid/mask on an existing session without explicitly clearing flags: preserve them.
+      uint64_t prev_flags = 0;
+      memcpy(&prev_flags, s->info + 40, 8);
+      if (prev_flags != 0) memcpy(copy + 40, &prev_flags, 8);
+    }
+    memcpy(s->info, copy, 48);
+  }
   memcpy(self().audit_info, copy, 48);
 }
 
@@ -1017,7 +1053,11 @@ int32_t self_asid() {
 
 void set_self_asid(int32_t asid) {
   shm::Hold h(g->lock);
-  memcpy(self().audit_info + 36, &asid, 4);
+  if (AuditSession* s = find_or_alloc_session(asid, false)) {
+    memcpy(self().audit_info, s->info, 48);
+  } else {
+    memcpy(self().audit_info + 36, &asid, 4);
+  }
 }
 
 void audit_of_pid(int32_t pid, int32_t* auid, int32_t* asid) {
@@ -1031,6 +1071,49 @@ void audit_of_pid(int32_t pid, int32_t* auid, int32_t* asid) {
   }
   if (auid) *auid = ua;
   if (asid) *asid = sa;
+}
+
+bool get_audit_session_info(int32_t asid, uint8_t out[48]) {
+  shm::Hold h(g->lock);
+  if (AuditSession* s = find_or_alloc_session(asid, false)) {
+    memcpy(out, s->info, 48);
+    return true;
+  }
+  for (int i = 0; i < kMaxProcs; ++i) {
+    if (!g->procs[i].used) continue;
+    int32_t pasid = 0;
+    memcpy(&pasid, g->procs[i].audit_info + 36, 4);
+    if (pasid == asid) {
+      memcpy(out, g->procs[i].audit_info, 48);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool get_audit_pid_info(int32_t pid, uint8_t out[48]) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  memcpy(out, p->audit_info, 48);
+  return true;
+}
+
+uint64_t get_audit_session_flags() {
+  shm::Hold h(g->lock);
+  uint64_t flags = 0;
+  memcpy(&flags, self().audit_info + 40, 8);
+  return flags;
+}
+
+void set_audit_session_flags(uint64_t flags) {
+  shm::Hold h(g->lock);
+  memcpy(self().audit_info + 40, &flags, 8);
+  int32_t asid = 0;
+  memcpy(&asid, self().audit_info + 36, 4);
+  if (AuditSession* s = find_or_alloc_session(asid, true)) {
+    memcpy(s->info, self().audit_info, 48);
+  }
 }
 
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }

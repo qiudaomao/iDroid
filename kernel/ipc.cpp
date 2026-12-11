@@ -66,7 +66,8 @@ struct Msg {
   uint8_t* body;
   uint32_t body_len;
   int32_t sender_pid;
-  uint32_t sender_uid, sender_gid;  // effective, at send time
+  uint32_t sender_uid, sender_gid;    // effective, at send time
+  uint32_t sender_ruid, sender_rgid;  // real, at send time
 };
 
 struct NotifyRef {
@@ -1035,8 +1036,11 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   m->bits = bits & 0x80000000u;
   m->id = id;
   m->sender_pid = g->tasks[g_task].pid;
-  m->sender_uid = proc::cred().euid;
-  m->sender_gid = proc::cred().egid;
+  const auto cr = proc::cred();
+  m->sender_uid = cr.euid;
+  m->sender_gid = cr.egid;
+  m->sender_ruid = cr.ruid;
+  m->sender_rgid = cr.rgid;
   uint32_t local_disp = (bits >> 8) & 0x1F;
   if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
     shm::free(m);
@@ -1273,9 +1277,10 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &meta.seqno, 4);
   int32_t uid = static_cast<int32_t>(m->sender_uid), gid = static_cast<int32_t>(m->sender_gid);
+  int32_t ruid = static_cast<int32_t>(m->sender_ruid), rgid = static_cast<int32_t>(m->sender_rgid);
   int32_t auid = -1, asid = m->sender_pid;
   if (trap::is_macos()) proc::audit_of_pid(m->sender_pid, &auid, &asid);
-  int32_t audit[8] = {auid, uid, gid, uid, gid, m->sender_pid, asid, 1};
+  int32_t audit[8] = {auid, uid, gid, ruid, rgid, m->sender_pid, asid, 1};
   memcpy(tr + 20, audit, 32);
   memcpy(tr + 52, &meta.context, 8);
   memcpy(out + meta.size, tr, tsize);
@@ -1618,59 +1623,62 @@ void become_task(int t) {
 }
 
 void task_destroy(int t) {
-  IpcHold h;
-  Task& tk = g->tasks[t];
-  if (!tk.used) return;
-  Entry* tbl = names(t);
-  uint32_t hi = tk.name_hi;
-  if (hi > kMaxNames) hi = kMaxNames;
-  for (uint32_t i = 0x10; i < hi; ++i) {
-    Entry& e = tbl[i];
-    if (!e.used) continue;
-    uint32_t ep = e.port;
-    uint32_t ep_gen = e.port_gen;
-    bool was_pset = e.pset;
-    bool was_recv = e.recv;
-    uint32_t send_urefs = e.send_urefs;
-    uint32_t sonce = e.sonce;
-    NotifyRef dn = e.dn_notify;
-    detach_dn_notify(t, i, e);
-    clear_rev(t, ep, i);
-    e = {};
-    if (was_pset) {
-      destroy_set(ep, false);
-    } else {
-      if (was_recv && port_alive(ep, ep_gen)) kill_port(ep, false);
-      // If a port-destroyed notification kept the port alive, still drop this task's send rights.
-      if (send_urefs && port_alive(ep, ep_gen)) {
-        for (uint32_t k = 0; k < send_urefs; ++k) drop_send(ep);
+  {
+    IpcHold h;
+    Task& tk = g->tasks[t];
+    if (!tk.used) return;
+    Entry* tbl = names(t);
+    uint32_t hi = tk.name_hi;
+    if (hi > kMaxNames) hi = kMaxNames;
+    for (uint32_t i = 0x10; i < hi; ++i) {
+      Entry& e = tbl[i];
+      if (!e.used) continue;
+      uint32_t ep = e.port;
+      uint32_t ep_gen = e.port_gen;
+      bool was_pset = e.pset;
+      bool was_recv = e.recv;
+      uint32_t send_urefs = e.send_urefs;
+      uint32_t sonce = e.sonce;
+      NotifyRef dn = e.dn_notify;
+      detach_dn_notify(t, i, e);
+      clear_rev(t, ep, i);
+      e = {};
+      if (was_pset) {
+        destroy_set(ep, false);
+      } else {
+        if (was_recv && port_alive(ep, ep_gen)) kill_port(ep, false);
+        // If a port-destroyed notification kept the port alive, still drop this task's send rights.
+        if (send_urefs && port_alive(ep, ep_gen)) {
+          for (uint32_t k = 0; k < send_urefs; ++k) drop_send(ep);
+        }
       }
+      if (sonce && port_alive(ep, ep_gen))
+        for (uint32_t k = 0; k < sonce; ++k) notify_send_once(ep);
+      if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
+        notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
     }
-    if (sonce && port_alive(ep, ep_gen))
-      for (uint32_t k = 0; k < sonce; ++k) notify_send_once(ep);
-    if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
-      notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
+    for (uint32_t i = 0; i < 0x10; ++i) {
+      Entry& e = tbl[i];
+      if (!e.used) continue;
+      NotifyRef dn = e.dn_notify;
+      detach_dn_notify(t, i, e);
+      clear_rev(t, e.port, i);
+      e = {};
+      if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
+        notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
+    }
+    for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
+    for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
+    // Its threads and semaphores go with it (whoever else holds a right has a dead name).
+    while (uint32_t id = tk.owned_head) {
+      owner_unlink(id);
+      kill_port(id);
+    }
+    tk.owned = 0;
+    kill_port(tk.task_port);
+    tk.used = false;
   }
-  for (uint32_t i = 0; i < 0x10; ++i) {
-    Entry& e = tbl[i];
-    if (!e.used) continue;
-    NotifyRef dn = e.dn_notify;
-    detach_dn_notify(t, i, e);
-    clear_rev(t, e.port, i);
-    e = {};
-    if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
-      notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
-  }
-  for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
-  for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
-  // Its threads and semaphores go with it (whoever else holds a right has a dead name).
-  while (uint32_t id = tk.owned_head) {
-    owner_unlink(id);
-    kill_port(id);
-  }
-  tk.owned = 0;
-  kill_port(tk.task_port);
-  tk.used = false;
+  memobj::task_gone(t);
 }
 
 int32_t pid_of_task(int t) {
@@ -2517,7 +2525,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
     return r;
   }
   m->sender_pid = 0;
-  m->sender_uid = m->sender_gid = 0;
+  m->sender_uid = m->sender_gid = m->sender_ruid = m->sender_rgid = 0;
   m->dest_right = right;
   if (notifier) {
     m->descs[0].port = notifier;
@@ -2585,8 +2593,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 2) {
     int64_t timeout = (a.options & 0x100) ? static_cast<int64_t>(a.timeout_ms) : -1;
     uint32_t out_size = 0;
-    return receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    uint64_t r = receive(a.rcv_name, a.options, reinterpret_cast<uint8_t*>(a.buf), a.rcv_size, timeout, &out_size);
+    memobj::sync_remote_maps();
+    return r;
   }
+  memobj::sync_remote_maps();
   return MACH_MSG_SUCCESS;
 }
 
@@ -2604,7 +2615,9 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size) {
-  return receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size);
+  uint64_t r = receive(name, options, reinterpret_cast<uint8_t*>(buf), size, 0, out_size);
+  memobj::sync_remote_maps();
+  return r;
 }
 
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {

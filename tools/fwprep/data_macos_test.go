@@ -38,8 +38,8 @@ func TestPrepareMacOSData(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustMkdir("System/Library/LaunchDaemons")
-	if err := writePlist(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.WindowServer.plist"), map[string]any{
-		"Label":     "com.apple.WindowServer",
+	if err := writePlist(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.watchdogd.plist"), map[string]any{
+		"Label":     "com.apple.watchdogd",
 		"RunAtLoad": true,
 	}); err != nil {
 		t.Fatal(err)
@@ -57,8 +57,8 @@ func TestPrepareMacOSData(t *testing.T) {
 				"Label":     "com.apple.opendirectoryd",
 				"KeepAlive": true,
 			},
-			"/System/Library/LaunchDaemons/com.apple.WindowServer.plist": map[string]any{
-				"Label":     "com.apple.WindowServer",
+			"/System/Library/LaunchDaemons/com.apple.watchdogd.plist": map[string]any{
+				"Label":     "com.apple.watchdogd",
 				"RunAtLoad": true,
 			},
 			"/System/Library/LaunchDaemons/com.apple.other.plist": map[string]any{
@@ -111,7 +111,7 @@ func TestPrepareMacOSData(t *testing.T) {
 		t.Fatalf("admin group missing idroid: %v", users)
 	}
 
-	// Verify launchd.plist pruning: opendirectoryd kept with KeepAlive, WindowServer removed, other stripped of RunAtLoad.
+	// Verify launchd.plist pruning: opendirectoryd kept with KeepAlive, watchdogd removed, other stripped of RunAtLoad.
 	rawLD, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
 	if err != nil {
 		t.Fatal(err)
@@ -121,8 +121,8 @@ func TestPrepareMacOSData(t *testing.T) {
 		t.Fatal(err)
 	}
 	lds := ld["LaunchDaemons"].(map[string]any)
-	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.WindowServer.plist"]; ok {
-		t.Errorf("WindowServer should be pruned in Gate 2")
+	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.watchdogd.plist"]; ok {
+		t.Errorf("watchdogd should be pruned")
 	}
 	od := lds["/System/Library/LaunchDaemons/com.apple.opendirectoryd.plist"].(map[string]any)
 	if od["KeepAlive"] != true {
@@ -137,11 +137,11 @@ func TestPrepareMacOSData(t *testing.T) {
 	}
 
 	// Verify on-disk LaunchDaemons pruning mirrors launchd.plist and backs up originals.
-	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.WindowServer.plist")); !os.IsNotExist(err) {
-		t.Errorf("WindowServer plist should be removed from LaunchDaemons")
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.watchdogd.plist")); !os.IsNotExist(err) {
+		t.Errorf("watchdogd plist should be removed from LaunchDaemons")
 	}
-	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons.orig/com.apple.WindowServer.plist")); err != nil {
-		t.Errorf("WindowServer plist should be backed up in LaunchDaemons.orig: %v", err)
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons.orig/com.apple.watchdogd.plist")); err != nil {
+		t.Errorf("watchdogd plist should be backed up in LaunchDaemons.orig: %v", err)
 	}
 	rawUEA, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.UserEventAgent-System.plist"))
 	if err != nil {

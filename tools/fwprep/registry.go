@@ -398,15 +398,26 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	tree := dtToNodes(dt, id)
 	// Only services the kernel implements (or that are harmless when present) are published:
 	// a published service sends its clients down the hardware path.
+	resources := service("IOResources", "IOResources", base, vDict{{"IOKit", vBool(true)}, {"IOBSD", vBool(true)},
+		{"IOConsoleUsers", vBool(true)}}, id)
+	surfaceRootName := "IOCoreSurfaceRoot"
+	if mac {
+		surfaceRootName = "IOSurfaceRoot"
+	}
+	surfaceRoot := service(surfaceRootName, "IOSurfaceRoot", base, nil, id)
+	keyStore := service("AppleKeyStore", "AppleKeyStore", base, nil, id)
+	if mac {
+		resources.children = append(resources.children, keyStore, surfaceRoot)
+	}
 	services := []*regNode{
-		service("IOResources", "IOResources", base, vDict{{"IOKit", vBool(true)}, {"IOBSD", vBool(true)},
-			{"IOConsoleUsers", vBool(true)}}, id),
+		resources,
 		service("AppleMobileFileIntegrity", "AppleMobileFileIntegrity", base, nil, id),
 		service("IOPMrootDomain", "IOPMrootDomain", base,
 			vDict{{"SleepSupported", vBool(false)}, {"System Capabilities", vNum(0x1f)}}, id),
-		service("IOCoreSurfaceRoot", "IOSurfaceRoot", base, nil, id), // IOSurface matches it by this name
 		service("AppleSEPManager", "AppleSEPManager", base, nil, id),
-		service("AppleKeyStore", "AppleKeyStore", base, nil, id),
+	}
+	if !mac {
+		services = append(services, surfaceRoot, keyStore)
 	}
 	if camera {
 		services = append(services, cameraServices(id)...)
@@ -415,6 +426,12 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
 	)
+	var rootChildren []*regNode
+	if mac {
+		// On macOS, IOResources sits directly under Root (IOService:/IOResources/IOHIDSystem,
+		// IOService:/IOResources/AppleKeyStore, IOService:/IOResources/IOSurfaceRoot).
+		services = services[1:] // remove resources from AppleARMPE children
+	}
 	// Storage: the NVMe-backed APFS container and its volumes, as the boot sees them.
 	media := []string{"IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"}
 	const apfsContent = "41504653-0000-11AA-AA11-00306543ECAC"
@@ -516,12 +533,52 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 	// with firmware and calibration that are not here; a touch screen that reports
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
-	services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
-	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
-	// The motion sensors: the phone's (a watch's are not fed by anything yet).
-	if !watch {
-		services = append(services, motionServices(id)...)
-		services = append(services, ringerService(id))
+	if mac {
+		resources.children = append(resources.children, service("IOHIDSystem", "IOHIDSystem", base, vDict{
+			{"IOMatchCategory", vStr("IOHID")},
+			{"IOUserClientClass", vStr("IOHIDParamUserClient")},
+			{"HIDIdleTime", vNum(0)},
+			{"HIDParameters", vDict{
+				{"HIDDefaultParameters", vBool(true)},
+				{"HIDKeyRepeat", vNum(33333333)},
+				{"HIDInitialKeyRepeat", vNum(250000000)},
+				{"HIDClickTime", vNum(500000000)},
+				{"HIDClickSpace", vArray{vNum(0), vNum(0)}},
+				{"HIDPointerAcceleration", vNum(45056)},
+				{"HIDScrollAcceleration", vNum(20480)},
+				{"HIDMouseAcceleration", vNum(131072)},
+				{"HIDMouseScrollAcceleration", vNum(65536)},
+				{"HIDTrackpadAcceleration", vNum(32768)},
+				{"HIDPointerButtonMode", vNum(2)},
+				{"HIDScrollZoomModifierMask", vNum(0)},
+				{"HIDF12EjectDelay", vNum(250)},
+				{"HIDFKeyMode", vNum(0)},
+				{"HIDKeyboardModifierMappingPairs", vArray{}},
+				{"HIDStickyKeysOn", vNum(0)},
+				{"HIDStickyKeysDisabled", vNum(0)},
+				{"HIDStickyKeysShiftToggles", vNum(0)},
+				{"HIDSlowKeysDelay", vNum(0)},
+				{"HIDMouseKeysOptionToggles", vNum(0)},
+				{"EjectDelay", vNum(0)},
+				{"version", vNum(1)},
+			}},
+		}, id))
+		services = append(services, hidService(id, "keyboard", "Apple Internal Keyboard", 0x01, 0x06, vDict{
+			{"CountryCode", vNum(0)},
+			{"KeyboardLanguage", vStr("U.S.")},
+		}))
+		services = append(services, hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, vDict{
+			{"PointerResolution", vNum(26214400)},
+		}))
+		services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
+	} else {
+		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+		services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
+		// The motion sensors: the phone's (a watch's are not fed by anything yet).
+		if !watch {
+			services = append(services, motionServices(id)...)
+			services = append(services, ringerService(id))
+		}
 	}
 
 	services = append(services, batteryService(id))
@@ -614,11 +671,15 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 			{"model", vData(model)}, {"compatible", vData(compatible)},
 			{"IOPolledInterface", vStr("")}},
 		children: services}
+	rootChildren = append(rootChildren, platform, tree)
+	if mac {
+		rootChildren = append([]*regNode{resources}, rootChildren...)
+	}
 	return &regNode{name: "Root", class: "IORegistryEntry", chain: []string{"IORegistryEntry", "OSObject"}, planes: 3,
 		id: 0x100000100 - 1, props: vDict{{"IOKitBuildVersion", vStr("Darwin Kernel Version 27.2.0")},
 			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(2)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
-		children: []*regNode{platform, tree}}
+		children: rootChildren}
 }
 
 // powerd matches this IOPMPowerSource. The kernel overlays one host reading per
@@ -801,15 +862,18 @@ func iomfbSinglePlaneProps() vDict {
 // next boot (refreshRegistry).
 const registryVersion = "9\n"
 
-// The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
-// the watches' registries again and leaves the phones' (which keep no tree to make one from
-// where an older fwprep installed them).
+// The same for what buildRegistry makes of a watch's or Mac's tree alone, so that a change
+// there makes their registries again and leaves the phones' (which keep no tree to make one
+// from where an older fwprep installed them).
 const watchRegistryVersion = "3.1\n"
+const macRegistryVersion = "11\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
 		return watchRegistryVersion
+	} else if strings.HasPrefix(cstr(m), "Mac") {
+		return macRegistryVersion
 	}
 	return registryVersion
 }
@@ -827,29 +891,77 @@ const (
 // kept device tree, from a downloaded tree, or by updating the battery service in place.
 func refreshRegistry(root, tree string) (bool, error) {
 	dir := filepath.Join(root, registryDir)
+	// On macOS, /System/Library/Caches is a firmlink to /System/Volumes/Data/System/Library/Caches;
+	// keep the Data-volume copy updated too so firmlink resolution sees the refreshed registry.
+	dataDir := filepath.Join(root, "System", "Volumes", "Data", registryDir)
+	hasData := false
+	if st, err := os.Stat(filepath.Join(root, "System", "Volumes", "Data", "System", "Library", "Caches")); err == nil && st.IsDir() {
+		hasData = true
+	}
+	syncData := func() error {
+		if !hasData {
+			return nil
+		}
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			return err
+		}
+		for _, name := range []string{registryFile, registryStamp, registryTree} {
+			b, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+			if err := writeFileAtomic(filepath.Join(dataDir, name), b); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
 	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
 	if keptErr == nil {
-		if string(stamp) == stampFor(dt) {
+		want := stampFor(dt)
+		if string(stamp) == want {
+			if hasData {
+				if ds, derr := os.ReadFile(filepath.Join(dataDir, registryStamp)); derr != nil || string(ds) != want {
+					return true, syncData()
+				}
+			}
 			return false, nil
 		}
-		return true, writeRegistry(dir, dt, nil)
+		if err := writeRegistry(dir, dt, nil); err != nil {
+			return false, err
+		}
+		return true, syncData()
 	}
 	if err == nil && string(stamp) == registryVersion {
+		if hasData {
+			if ds, derr := os.ReadFile(filepath.Join(dataDir, registryStamp)); derr != nil || string(ds) != registryVersion {
+				return true, syncData()
+			}
+		}
 		return false, nil
 	}
 	if tree != "" {
-		return true, installRegistry(root, tree)
+		if err := installRegistry(root, tree); err != nil {
+			return false, err
+		}
+		return true, syncData()
 	}
 	if !os.IsNotExist(keptErr) {
 		return false, fmt.Errorf("read retained device tree: %w", keptErr)
 	}
 	switch string(stamp) {
 	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n":
-		return true, migrateRegistry(dir)
+		if err := migrateRegistry(dir); err != nil {
+			return false, err
+		}
+		return true, syncData()
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
 	}

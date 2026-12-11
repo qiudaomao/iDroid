@@ -39,14 +39,35 @@ struct Entry {
 };
 
 constexpr int kEntries = 4096;
+constexpr int kRemoteMaps = 1024;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
 constexpr uint64_t kHostPage = 4096;
+// Dedicated VA band for cross-task mach_vm_map(ANYWHERE): inside both iOS (96 GiB) and
+// macOS (488 GiB) guest reservations, disjoint from normal allocations and xzone_malloc.
+constexpr uint64_t kRemoteMapLo = 0x1400000000ull;
+constexpr uint64_t kRemoteMapHi = 0x1700000000ull;
+
+struct RemoteMap {
+  bool used;
+  bool mapped;
+  bool unmapped;
+  bool use_private;
+  int32_t task;
+  int32_t entry_id;  // 0 for anonymous, > 0 for mem-<entry_id> (retained while !mapped)
+  int32_t prot;
+  uint64_t addr;
+  uint64_t size;
+  uint64_t offset;
+};
 
 struct Table {
   shm::Lock lock;
   int32_t used;        // entries in use
   int32_t collect_at;  // collect when `used` reaches this
   Entry entries[kEntries];
+  uint64_t remote_next[ipc::kMaxTasks];
+  std::atomic<uint32_t> remote_pending[ipc::kMaxTasks];
+  RemoteMap remote[kRemoteMaps];
 };
 
 Table* g;
@@ -68,6 +89,7 @@ constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
 std::atomic_flag g_local_lock = ATOMIC_FLAG_INIT;
+std::atomic_flag g_remote_sync_lock = ATOMIC_FLAG_INIT;
 std::atomic<uint32_t> g_local_count{0};
 std::atomic<uint32_t> g_cow_count{0};
 
@@ -722,6 +744,7 @@ void reset_local() {
   // Called during exec (single-threaded after fork): clear the spinlock directly in case
   // another parent thread held it at the moment of fork(), matching vm::reset().
   g_local_lock.clear(std::memory_order_relaxed);
+  g_remote_sync_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
@@ -730,6 +753,7 @@ void reset_local() {
 
 void reset_lock_after_fork() {
   g_local_lock.clear(std::memory_order_relaxed);
+  g_remote_sync_lock.clear(std::memory_order_relaxed);
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
@@ -1023,6 +1047,226 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   ILOG(kVm, "map memory entry %llu at %#llx+%#llx", (unsigned long long)index, (unsigned long long)addr,
        (unsigned long long)len);
   return 0;
+}
+
+namespace {
+
+int queue_remote_map(int target_task, int entry_id, uint64_t* addr_io, uint64_t size,
+                     uint64_t mask, uint32_t flags, uint64_t offset, bool use_private, int prot) {
+  ensure_table();
+  if (target_task < 0 || target_task >= ipc::kMaxTasks || ipc::pid_of_task(target_task) < 0) return 4;
+  uint64_t len = vm::round_up(size);
+  if (!len) return 4;
+
+  uint64_t align = vm::kPage;
+  if (mask) {
+    while (align - 1 < mask && align < (1ull << 30)) align <<= 1;
+  }
+
+  uint64_t addr = *addr_io;
+  const bool anywhere = (flags & 1u) != 0 || addr == 0;
+  if (!anywhere) {
+    addr = vm::round_down(addr);
+    if (!vm::range_in_guest(addr, len)) return 1;
+  }
+
+  {
+    shm::Hold h(g->lock);
+    int slot = -1;
+    for (int i = 0; i < kRemoteMaps; ++i) {
+      if (!g->remote[i].used) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      for (int i = 0; i < kRemoteMaps; ++i) {
+        if (g->remote[i].used && g->remote[i].mapped && !g->remote[i].unmapped) {
+          slot = i;
+          break;
+        }
+      }
+    }
+    if (slot < 0) return 6;  // KERN_RESOURCE_SHORTAGE
+    if (anywhere) {
+      uint64_t cur = g->remote_next[target_task];
+      if (cur < kRemoteMapLo || cur >= kRemoteMapHi) cur = kRemoteMapLo;
+      addr = (cur + align - 1) & ~(align - 1);
+      if (addr + len > kRemoteMapHi) return 3;  // KERN_NO_SPACE
+      g->remote_next[target_task] = addr + len;
+    }
+    g->remote[slot] = RemoteMap{true, false, false, use_private, target_task, entry_id,
+                                prot ? prot : PROT_READ, addr, len, offset};
+    g->remote_pending[target_task].fetch_add(1, std::memory_order_release);
+  }
+
+  *addr_io = addr;
+  ILOG(kVm, "remote map task %d entry %d at %#llx+%#llx prot %d", target_task, entry_id,
+       (unsigned long long)addr, (unsigned long long)len, prot);
+  return 0;
+}
+
+bool apply_remote_maps(uint64_t* fault_hit_addr) {
+  if (!g) return false;
+  int me = ipc::current_task();
+  if (me < 0 || me >= ipc::kMaxTasks) return false;
+  if (g->remote_pending[me].load(std::memory_order_acquire) == 0) return false;
+
+  while (g_remote_sync_lock.test_and_set(std::memory_order_acquire)) {}
+  struct Unlock {
+    ~Unlock() { g_remote_sync_lock.clear(std::memory_order_release); }
+  } unlock;
+
+  bool hit = false;
+  for (;;) {
+    RemoteMap batch[32];
+    int nbatch = 0;
+    {
+      shm::Hold h(g->lock);
+      for (int i = 0; i < kRemoteMaps && nbatch < 32; ++i) {
+        RemoteMap& rm = g->remote[i];
+        if (!rm.used || rm.task != me) continue;
+        if (!rm.mapped && !rm.unmapped) {
+          batch[nbatch++] = rm;
+          rm.mapped = true;
+          g->remote_pending[me].fetch_sub(1, std::memory_order_acq_rel);
+        } else if (rm.unmapped) {
+          batch[nbatch++] = rm;
+          rm.used = false;
+          g->remote_pending[me].fetch_sub(1, std::memory_order_acq_rel);
+        }
+      }
+    }
+    if (nbatch == 0) break;
+    for (int i = 0; i < nbatch; ++i) {
+      const RemoteMap& rm = batch[i];
+      if (rm.unmapped) {
+        if (rm.mapped) {
+          on_unmap(rm.addr, rm.size);
+          vm::release(rm.addr, rm.size);
+        } else if (rm.entry_id > 0) {
+          port_gone(static_cast<uint64_t>(rm.entry_id));
+        }
+        continue;
+      }
+      bool ok = false;
+      if (rm.entry_id > 0) {
+        int fd = fd_for(rm.entry_id, /*rdonly=*/rm.use_private);
+        if (fd >= 0) {
+          void* r = mmap(reinterpret_cast<void*>(rm.addr), rm.size, rm.prot,
+                         (rm.use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd,
+                         static_cast<off_t>(rm.offset));
+          close(fd);
+          ok = r != MAP_FAILED;
+        }
+        port_gone(static_cast<uint64_t>(rm.entry_id));
+      } else {
+        void* r = mmap(reinterpret_cast<void*>(rm.addr), rm.size, rm.prot,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        ok = r != MAP_FAILED;
+      }
+      if (ok) {
+        vm::mark(rm.addr, rm.size, true);
+        if (rm.entry_id > 0 && !rm.use_private) {
+          LocalGuard lg;
+          remove_overlap_locked(rm.addr, rm.addr + rm.size);
+          insert_slot_locked({rm.addr, rm.addr + rm.size, rm.entry_id, rm.offset, rm.prot, false, true, false});
+        }
+        if (fault_hit_addr && *fault_hit_addr >= rm.addr && *fault_hit_addr < rm.addr + rm.size) hit = true;
+      }
+    }
+  }
+  return hit;
+}
+
+}  // namespace
+
+int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_t size,
+                     uint64_t mask, uint32_t flags, uint64_t offset, bool copy, int cur_prot) {
+  ensure_table();
+  bool imm = false;
+  if (index == 0 || index >= kEntries || !retain(static_cast<int>(index), &imm)) return 4;
+  Entry e{};
+  {
+    shm::Hold h(g->lock);
+    e = g->entries[index];
+  }
+  if (!e.used) {
+    port_gone(index);
+    return 4;
+  }
+  if (!size) size = e.size > offset ? e.size - offset : 0;
+  uint64_t len = vm::round_up(size);
+  if (!len) {
+    port_gone(index);
+    return 4;
+  }
+  if (offset + len > e.size) {
+    int fd = fd_for(static_cast<int>(index), false);
+    if (fd >= 0) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < offset + len)
+        (void)ftruncate(fd, static_cast<off_t>(offset + len));
+      close(fd);
+    }
+  }
+  int kr = queue_remote_map(target_task, static_cast<int>(index), addr_io, len, mask, flags, offset,
+                            copy || imm, cur_prot);
+  if (kr) port_gone(index);
+  return kr;
+}
+
+int map_anon_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mask,
+                    uint32_t flags, int prot) {
+  return queue_remote_map(target_task, 0, addr_io, size, mask, flags, 0, true, prot);
+}
+
+int deallocate_remote(int target_task, uint64_t addr, uint64_t size) {
+  ensure_table();
+  if (target_task < 0 || target_task >= ipc::kMaxTasks) return 4;
+  int release_ids[32];
+  int nrel = 0;
+  {
+    shm::Hold h(g->lock);
+    for (int i = 0; i < kRemoteMaps; ++i) {
+      RemoteMap& rm = g->remote[i];
+      if (!rm.used || rm.task != target_task || rm.unmapped) continue;
+      if (rm.addr >= addr && rm.addr < addr + size) {
+        if (!rm.mapped) {
+          if (rm.entry_id > 0 && nrel < 32) release_ids[nrel++] = rm.entry_id;
+          rm.used = false;
+          g->remote_pending[target_task].fetch_sub(1, std::memory_order_acq_rel);
+        } else {
+          rm.unmapped = true;
+          g->remote_pending[target_task].fetch_add(1, std::memory_order_release);
+        }
+      }
+    }
+  }
+  for (int i = 0; i < nrel; ++i) port_gone(static_cast<uint64_t>(release_ids[i]));
+  return 0;
+}
+
+void sync_remote_maps() { (void)apply_remote_maps(nullptr); }
+
+bool on_remote_map_fault(uint64_t addr) { return apply_remote_maps(&addr); }
+
+void task_gone(int task) {
+  if (!g || task < 0 || task >= ipc::kMaxTasks) return;
+  int release_ids[64];
+  int nrel = 0;
+  {
+    shm::Hold h(g->lock);
+    g->remote_next[task] = kRemoteMapLo;
+    g->remote_pending[task].store(0, std::memory_order_release);
+    for (int i = 0; i < kRemoteMaps; ++i) {
+      RemoteMap& rm = g->remote[i];
+      if (!rm.used || rm.task != task) continue;
+      if (!rm.mapped && rm.entry_id > 0 && nrel < 64) release_ids[nrel++] = rm.entry_id;
+      rm.used = false;
+    }
+  }
+  for (int i = 0; i < nrel; ++i) port_gone(static_cast<uint64_t>(release_ids[i]));
 }
 
 namespace {

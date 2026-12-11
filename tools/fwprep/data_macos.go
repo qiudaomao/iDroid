@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const macOSLaunchdPruneVersion = "macos-g2-v4\n"
+const macOSLaunchdPruneVersion = "macos-g3-v4\n"
 
 // isMacOSRoot reports whether root holds a macOS system layout (firmlinks or macOS dyld cache).
 func isMacOSRoot(root string) bool {
@@ -201,15 +201,13 @@ func prepareMacOSData(root, ikernel string) error {
 		}
 	}
 
-	// Mirror registry.bin into Data's /System/Library/Caches/idroid so firmlinked
-	// /System/Library/Caches resolves to it.
+	// Always mirror registry.bin into Data's /System/Library/Caches/idroid so firmlinked
+	// /System/Library/Caches stays in sync after `fwprep registry` updates.
 	sysReg := filepath.Join(root, "System/Library/Caches/idroid/registry.bin")
 	dataReg := filepath.Join(dataRoot, "System/Library/Caches/idroid/registry.bin")
 	if _, err := os.Stat(sysReg); err == nil {
-		if _, err := os.Stat(dataReg); os.IsNotExist(err) {
-			if err := copyFile(sysReg, dataReg); err != nil {
-				return fmt.Errorf("mirror registry.bin: %w", err)
-			}
+		if err := copyFile(sysReg, dataReg); err != nil {
+			return fmt.Errorf("mirror registry.bin: %w", err)
 		}
 	}
 
@@ -377,38 +375,49 @@ func appendUniqueString(doc *map[string]any, key, val string) bool {
 	return true
 }
 
-// Core headless macOS daemons that keep their original RunAtLoad/KeepAlive attributes.
+// Core macOS daemons and Aqua agents that keep their original RunAtLoad/KeepAlive attributes.
 var macOSLaunchdCoreKeepLabels = map[string]bool{
-	"com.apple.opendirectoryd":      true,
-	"com.apple.notifyd":             true,
-	"com.apple.syslogd":             true,
-	"com.apple.logd":                true,
-	"com.apple.cfprefsd.xpc.daemon": true,
-	"com.apple.distnoted.xpc.daemon": true,
-	"com.apple.bsd.dirhelper":       true,
-	"com.apple.configd":             true,
-	"com.apple.diskarbitrationd":    true,
-	"com.apple.fseventsd":           true,
-	"com.apple.securityd":           true,
-	"com.apple.trustd":              true,
-	"com.apple.UserEventAgent-System": true,
+	"com.apple.opendirectoryd":                true,
+	"com.apple.notifyd":                       true,
+	"com.apple.syslogd":                       true,
+	"com.apple.logd":                          true,
+	"com.apple.cfprefsd.xpc.daemon":           true,
+	"com.apple.cfprefsd.xpc.agent":            true,
+	"com.apple.distnoted.xpc.daemon":          true,
+	"com.apple.distnoted.xpc.agent":           true,
+	"com.apple.bsd.dirhelper":                 true,
+	"com.apple.configd":                       true,
+	"com.apple.diskarbitrationd":              true,
+	"com.apple.fseventsd":                     true,
+	"com.apple.securityd":                     true,
+	"com.apple.trustd":                        true,
+	"com.apple.UserEventAgent-System":         true,
+	"com.apple.WindowServer":                  true,
+	"com.apple.logind":                        true,
+	"com.apple.loginwindow":                   true,
+	"com.apple.coreservices.launchservicesd":  true,
+	"com.apple.coreservicesd":                 true,
+	"com.apple.Dock.agent":                    true,
+	"com.apple.Finder":                        true,
+	"com.apple.SystemUIServer.agent":          true,
+	"com.apple.WindowManager.agent":           true,
+	"com.apple.controlcenter":                 true,
+	"com.apple.wallpaper.agent":               true,
+	"com.apple.pboard":                        true,
+	"com.apple.xtyped":                        true,
+	"com.apple.tccd":                          true,
+	"com.apple.tccd.system":                   true,
 }
 
-// Daemons disabled for headless macOS Gate 2 boot (hardware drivers, GUI/Aqua session,
-// SEP/cryptex/watchdog, telemetry, and companion services absent on Android/Linux).
+// Daemons disabled for macOS boot on Android/Linux (hardware drivers, SEP/cryptex/watchdog,
+// telemetry, and companion services absent on Android/Linux).
 var macOSLaunchdDisabledLabels = []string{
-	// GUI / Aqua desktop (enabled in Gate 3).
-	"com.apple.WindowServer",
-	"com.apple.loginwindow",
-	"com.apple.logind",
-	"com.apple.Dock.agent",
-	"com.apple.Finder",
-	"com.apple.SystemUIServer.agent",
-	"com.apple.WindowManager.agent",
+	// Non-essential GUI helpers kept disabled during Aqua bring-up.
 	"com.apple.Spotlight",
 	"com.apple.MenuBarAgent",
 	"com.apple.PosterBoard",
 	"com.apple.InstallerProgress",
+	"com.apple.storagekitd",
 
 	// Absent hardware / SEP / firmware / watchdog / exclaves daemons.
 	"com.apple.watchdogd",
@@ -488,11 +497,15 @@ var macOSLaunchdDisabledLabels = []string{
 	"com.apple.security.xprotectd",
 	"com.apple.systemstats.analysis",
 	"com.apple.timed",
+	"com.apple.clocksyncd",
 	"com.apple.sntpd",
 	"com.apple.warmd",
 	"com.apple.vsdbutil",
 	"com.apple.postupgraded",
 	"com.apple.mdmclient.daemon.runatboot",
+	"com.apple.dmd",
+	"com.apple.locationd",
+	"com.apple.icloud.findmydevice.findmydevice-user-agent",
 	"com.apple.ManagedClient.startup",
 	"com.apple.UpdateSettings",
 	"com.apple.appleseed.seedusaged.postinstall",
@@ -507,6 +520,7 @@ var macOSLaunchdDisabledLabels = []string{
 	"com.apple.usernoted",
 	"com.apple.security.FDERecoveryAgent",
 	"com.apple.smb.preferences",
+	"com.apple.postfix.master",
 	"com.apple.postfix.newaliases",
 	"com.apple.vix.cron",
 }
@@ -648,17 +662,19 @@ func pruneMacOSLaunchdCache(root string) error {
 	}
 
 	// macOS launchd also scans /System/Library/LaunchDaemons/*.plist directly on disk.
-	// Back up originals once to LaunchDaemons.orig and apply the same pruning so disabled
-	// or unextracted daemons do not register black-hole MachServices ports.
-	if err := pruneMacOSLaunchDaemonsDir(root, disabled, checkBins); err != nil {
+	// Back up originals once to LaunchDaemons.orig and apply the same pruning so disabled or
+	// unextracted daemons do not register black-hole MachServices ports. LaunchAgents are kept
+	// intact because loginwindow/HIServices/SecurityAgent depend on on-demand agent services
+	// while disabled.plist still suppresses unwanted agents cleanly.
+	if err := pruneMacOSLaunchDir(root, "System/Library/LaunchDaemons", disabled, checkBins); err != nil {
 		return err
 	}
 	return os.WriteFile(stampPath, []byte(macOSLaunchdPruneVersion), 0o644)
 }
 
-func pruneMacOSLaunchDaemonsDir(root string, disabled map[string]bool, checkBins bool) error {
-	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
-	origDir := filepath.Join(root, "System/Library/LaunchDaemons.orig")
+func pruneMacOSLaunchDir(root, relDir string, disabled map[string]bool, checkBins bool) error {
+	ldDir := filepath.Join(root, relDir)
+	origDir := ldDir + ".orig"
 	if _, err := os.Stat(ldDir); os.IsNotExist(err) {
 		return nil
 	}
@@ -676,6 +692,11 @@ func pruneMacOSLaunchDaemonsDir(root string, disabled map[string]bool, checkBins
 			}
 			b, err := os.ReadFile(filepath.Join(ldDir, e.Name()))
 			if err != nil {
+				if os.IsNotExist(err) {
+					// Dangling symlink into an unextracted bundle: drop from active dir.
+					_ = os.Remove(filepath.Join(ldDir, e.Name()))
+					continue
+				}
 				return err
 			}
 			if err := os.WriteFile(filepath.Join(origDir, e.Name()), b, 0o644); err != nil {
@@ -732,6 +753,9 @@ func writeMacOSDisabledDaemons(dir string) error {
 		if _, err := plist.Unmarshal(b, &disabled); err != nil || disabled == nil {
 			disabled = map[string]any{}
 		}
+	}
+	for label := range macOSLaunchdCoreKeepLabels {
+		delete(disabled, label)
 	}
 	for _, label := range macOSLaunchdDisabledLabels {
 		disabled[label] = true

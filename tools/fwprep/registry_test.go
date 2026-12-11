@@ -448,7 +448,19 @@ func TestBuildRegistryMacOS(t *testing.T) {
 		},
 	}
 	root := buildRegistry(dt, false)
-	platform := root.children[0]
+	if len(root.children) < 2 || root.children[0].name != "IOResources" {
+		t.Fatalf("root.children[0] = %q, want IOResources", root.children[0].name)
+	}
+	var hidSystem *regNode
+	for _, c := range root.children[0].children {
+		if c.class == "IOHIDSystem" {
+			hidSystem = c
+		}
+	}
+	if hidSystem == nil {
+		t.Fatalf("IOResources missing IOHIDSystem child")
+	}
+	platform := root.children[1]
 	if platform.name != "J413AP" {
 		t.Fatalf("platform name = %q, want J413AP", platform.name)
 	}

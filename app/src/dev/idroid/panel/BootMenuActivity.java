@@ -110,7 +110,8 @@ public final class BootMenuActivity extends Activity {
         Device active = Kernel.runningDevice();
         Device.Panel runningPanel = Kernel.runningPanel();
         Device dl = DownloadService.activeDevice();
-        return Device.PHONE.installed(this) + "/" + Device.IPAD.installed(this) + "/" + Device.WATCH.installed(this)
+        return Device.PHONE.installed(this) + "/" + Device.IPAD.installed(this) + "/"
+                + Device.WATCH.installed(this) + "/" + Device.MAC.installed(this)
                 + "/" + (active == null ? "none" : active.model)
                 + "/" + (runningPanel == null ? "none" : runningPanel.panelSpec())
                 + "/" + SettingsActivity.resolutionStateKey(this)
@@ -124,6 +125,7 @@ public final class BootMenuActivity extends Activity {
         addDeviceCard(Device.PHONE, R.string.boot_ios_desc);
         addDeviceCard(Device.IPAD, R.string.boot_ipados_desc);
         addDeviceCard(Device.WATCH, R.string.boot_watch_desc);
+        addDeviceCard(Device.MAC, R.string.boot_macos_desc);
         addResolutionCard();
     }
 

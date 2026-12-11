@@ -101,12 +101,16 @@ struct Info {
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
-// Per-process BSM auditinfo_addr_t (48 bytes on LP64: auid at +0, asid at +36).
+// Per-process BSM auditinfo_addr_t (48 bytes on LP64: auid at +0, asid at +36, flags at +40).
 void get_audit_addr(uint8_t out[48]);
 void set_audit_addr(const uint8_t in[48]);
 int32_t self_asid();
 void set_self_asid(int32_t asid);
 void audit_of_pid(int32_t pid, int32_t* auid, int32_t* asid);
+bool get_audit_session_info(int32_t asid, uint8_t out[48]);
+bool get_audit_pid_info(int32_t pid, uint8_t out[48]);
+uint64_t get_audit_session_flags();
+void set_audit_session_flags(uint64_t flags);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);

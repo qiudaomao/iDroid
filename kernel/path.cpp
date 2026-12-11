@@ -135,6 +135,15 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
+  // macOS APFS root-resolver prefix (/.resolve/<id>/<rest>) resolves <rest> from /.
+  if (g_nfirmlinks > 0 && strncmp(guest, "/.resolve/", 10) == 0) {
+    const char* p = guest + 10;
+    while (*p >= '0' && *p <= '9') ++p;
+    if (p > guest + 10 && (*p == '/' || *p == 0)) {
+      guest = *p ? p : "/";
+      plen = strlen(guest);
+    }
+  }
   memcpy(pending, guest, plen + 1);
   size_t olen;
   if (guest[0] == '/') {

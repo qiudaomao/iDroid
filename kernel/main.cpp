@@ -206,6 +206,7 @@ int main(int argc, char** argv) {
           }
         }
       }
+      identity::set_macos(true);
       trap::set_macos(true);
       vm::set_macos(true);
       vm::reserve_all();
@@ -227,6 +228,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  hostlink::init();
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())

@@ -48,7 +48,7 @@ public final class SettingsActivity extends Activity {
      * Defaults to enabled; legacy "auto"/"bezel"/"floating" prefs all resolve to enabled, while "off" disables it.
      */
     static boolean floatingPillEnabled(android.content.Context c, Device device) {
-        if (device == Device.WATCH) return false;
+        if (device == Device.WATCH || device == Device.MAC) return false;
         String pref = c.getSharedPreferences(UI_PREFS, MODE_PRIVATE).getString(KEY_NAV_MODE, MODE_FLOATING);
         return !MODE_OFF.equals(pref);
     }
@@ -250,7 +250,8 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_boot_menu),
                 getString(R.string.settings_boot_menu_detail, Device.current(this).system), v -> openBootMenu());
         if (Device.current(this) != Device.WATCH) {
-            navDetail = row(g, getString(R.string.settings_floating_nav), navDetailText(), v -> toggleFloatingNav());
+            if (!Device.current(this).isMacOS())
+                navDetail = row(g, getString(R.string.settings_floating_nav), navDetailText(), v -> toggleFloatingNav());
             resDetail = row(g, getString(R.string.settings_res), resDetailText(), v -> cycleResMode());
         }
         refreshDetail = row(g, getString(R.string.settings_refresh), refreshDetailText(), v -> cycleRefreshMode());

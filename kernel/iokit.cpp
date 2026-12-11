@@ -503,14 +503,40 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
+  auto num = [](uint64_t x, uint32_t bits = 64) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = bits;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  const char* match_cat = vm::is_macos() ? "IOAccelerator" : gpu::kServiceClass;
   Node n;
   n.name = n.cls = "RgfxAccelerator";
-  n.chain = {"RgfxAccelerator", gpu::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
+  n.chain = {"RgfxAccelerator", gpu::kServiceClass, "IOAccelerator", "IOService", "IORegistryEntry", "OSObject"};
   n.props.dict = {{"IOClass", str("RgfxAccelerator")},
                   {"IOProviderClass", str("IOResources")},
-                  {"IOMatchCategory", str(gpu::kServiceClass)},
+                  {"IOMatchCategory", str(match_cat)},
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
+  if (vm::is_macos()) {
+    Value pipe;
+    pipe.t = Value::kDict;
+    pipe.dict = {{"DisplayPipeSupported", flag(true)}, {"TransactionsSupported", flag(true)}};
+    Value accel;
+    accel.t = Value::kDict;
+    accel.dict = {{"IOAccelDisplayPipeCapabilities", std::move(pipe)}, {"IOMatchCategory", str("IOAccelerator")}};
+    n.props.dict.push_back({"IOAccelIndex", num(0, 32)});
+    n.props.dict.push_back({"DisplayPortCount", num(1, 64)});
+    n.props.dict.push_back({"IOGLBundleName", str("AppleMetalOpenGLRenderer")});
+    n.props.dict.push_back({"AcceleratorProperties", std::move(accel)});
+  }
   publish(std::move(n));
 }
 
@@ -1114,7 +1140,7 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(g_front.lock);
       old = g_front.id;
       g_front.id = surface_id;
-      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
+      g_front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f, lay.pixel_format};
     }
     if (old) iosurface::unhold(old);
   }
@@ -1312,7 +1338,9 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // IODataQueueMemory: u32 queueSize, u32 head, u32 tail, entries (u32 size, data). After
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
+constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsagePageKeyboard = 0x07;
 constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
+constexpr uint32_t kUsageMouse = 0x02, kUsageKeyboard = 0x06;
 constexpr uint32_t kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
 // The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
 // of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
@@ -1337,8 +1365,9 @@ std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+struct { bool down; int source; float x, y; } g_pointer;
 
-// The service of a node (made on first use), or of a usage page. Lock held.
+// The service of a node (made on first use), or of a usage page[/usage]. Lock held.
 HidService* hid_service(int node) {
   for (auto& h : g_hid)
     if (h.node == node) return &h;
@@ -1466,6 +1495,14 @@ struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
   uint32_t down, flags, press_count;
 };
 static_assert(sizeof(HidKeyboardEventData) == 32);
+
+struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  double x, y, z;  // 0..1 when absolute
+  uint32_t button_mask, pad;
+};
+static_assert(sizeof(HidPointerEventData) == 48);
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
@@ -1775,31 +1812,92 @@ void motion_properties(int node, const Request& rq) {
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
+// Desktop pointer (macOS): translates host touch/pointer samples into absolute
+// IOHIDPointerEventData events (moving the cursor to (x, y) before pressing on down).
+void pointer_emit(HidService& d, double x, double y, uint32_t buttons, uint64_t time_ns) {
+  struct {
+    HidEventHeader h;
+    HidPointerEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 17;  // kIOHIDEventTypePointer
+  q.e.options = kHidOptAbsolute;
+  q.e.x = x;
+  q.e.y = y;
+  q.e.button_mask = buttons;
+  hid_enqueue(d, &q, sizeof q);
+}
+
+void pointer_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
+  if (phase > 3) return;
+  const float cx = x < 0 ? 0 : x > 1 ? 1 : x;
+  const float cy = y < 0 ? 0 : y > 1 ? 1 : y;
+  g_pointer.x = cx;
+  g_pointer.y = cy;
+  const uint32_t btn = finger == 1 ? 2u : 1u;  // primary = left button, second finger = right click
+  if (phase == 0) {
+    // Move cursor to target location first, then press button so hit-testing lands accurately.
+    pointer_emit(d, cx, cy, 0, time_ns);
+    g_pointer.down = true;
+    pointer_emit(d, cx, cy, btn, time_ns);
+  } else if (phase == 1) {
+    pointer_emit(d, cx, cy, g_pointer.down ? btn : 0u, time_ns);
+  } else {
+    g_pointer.down = false;
+    pointer_emit(d, cx, cy, 0, time_ns);
+  }
+}
+
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
   if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
-    HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen);
-    if (!d) return;
-    if (in.kind == hostlink::Input::kDisconnected) {
-      for (uint32_t i = 0; i < 5; ++i) {
-        auto& f = g_fingers[i];
-        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+    if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
+      if (in.kind == hostlink::Input::kDisconnected) {
+        for (uint32_t i = 0; i < 5; ++i) {
+          auto& f = g_fingers[i];
+          if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
+        }
+        return;
       }
+      if (in.a >= 5) return;
+      auto& f = g_fingers[in.a];
+      if (in.b == 0) {
+        // A new panel may already be taking input while the old connection is closing.
+        if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
+        f.source = in.source;
+      } else if (f.source != in.source) return;
+      touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
       return;
     }
-    if (in.a >= 5) return;
-    auto& f = g_fingers[in.a];
-    if (in.b == 0) {
-      // A new panel may already be taking input while the old connection is closing.
-      if (f.down) touch_from_host(*d, in.a, 3, f.x, f.y, in.time_ns);
-      f.source = in.source;
-    } else if (f.source != in.source) return;
-    touch_from_host(*d, in.a, in.b, in.x, in.y, in.time_ns);
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsageMouse)) {
+      if (in.kind == hostlink::Input::kDisconnected) {
+        if (g_pointer.down && g_pointer.source == in.source)
+          pointer_from_host(*p, 0, 3, g_pointer.x, g_pointer.y, 0);
+        return;
+      }
+      if (in.a > 1) return;
+      if (in.b == 0) g_pointer.source = in.source;
+      else if (g_pointer.source != in.source) return;
+      pointer_from_host(*p, in.a, in.b, in.x, in.y, in.time_ns);
+    }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
     g_ringer_on = in.b != 0;
     if (HidService* d = hid_service_for(kUsagePageTelephony, kUsageTelephonyPhone)) enqueue_key(*d, kUsagePageTelephony, kUsageRinger, g_ringer_on);
   } else if (in.kind == hostlink::Input::kKey) {
-    if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) enqueue_key(*d, in.a >> 16, in.a & 0xffff, in.b != 0);
+    const uint32_t page = in.a >> 16, usage = in.a & 0xffff;
+    const bool down = in.b != 0;
+    HidService* d = nullptr;
+    if (page == kUsagePageKeyboard) {
+      d = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard);
+    } else {
+      d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
+      if (!d) d = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard);
+    }
+    if (d) enqueue_key(*d, page, usage, down);
   } else if (in.kind == hostlink::Input::kWheel) {
     if (HidService* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) wheel_from_host(*d, in.y);
   } else if (in.kind == hostlink::Input::kSensor) {
@@ -1897,7 +1995,8 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
-         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim";
+         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
+         cls == "IOHIDSystem";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -2157,6 +2256,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint32_t cap = rd.u32();
       Value snapshot;
       const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      ILOG(kMissing, "IOKit prop_bytes %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(),
+           v ? "found" : "not found");
       std::string bytes;
       if (!v || !prop_bytes(*v, &bytes)) { out.ret = v ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
       if (bytes.size() > cap) bytes.resize(cap);
@@ -2246,10 +2347,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2863: {  // io_connect_map_memory_into_task(memory_type, task, address, size, flags)
+      uint32_t mem_type = rd.u32();
       if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           g_conns[rq.kobj_data].type == kHidFastPathClientType) {
         Connection& c = g_conns[rq.kobj_data];
-        if (rd.u32() != 0) { out.ret = kIOReturnUnsupported; return true; }
+        if (mem_type != 0) { out.ret = kIOReturnUnsupported; return true; }
         if (!c.fast_path) {
           uint64_t addr = 0;
           if (vm::map_anon(&addr, kFastPathBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
@@ -2262,7 +2364,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kFastPathBytes);
         return true;
       }
-      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() || rd.u32() != 0) {
+      if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() || mem_type != 0) {
+        const char* cls = (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size())
+                              ? g_nodes[g_conns[rq.kobj_data].node].cls.c_str()
+                              : "?";
+        ILOG(kMissing, "IOConnectMapMemory %s type %u: unsupported", cls, mem_type);
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -2281,6 +2387,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       if (!conforms(g_nodes[cn.node], "IOHIDEventService")) {
+        ILOG(kMissing, "IOConnectMapMemory %s type %u: unsupported", g_nodes[cn.node].cls.c_str(), mem_type);
         out.ret = kIOReturnUnsupported;
         return true;
       }
@@ -2357,6 +2464,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
       g_conns.push_back({node, type});
+      if (conforms(g_nodes[node], "IOMobileFramebufferShim")) {
+        hostlink::start();
+      }
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -2372,7 +2482,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
         }
         hostlink::set_input_sink(input_from_host);
-        hostlink::start();
+        if (trap::is_macos()) hostlink::start_input_consumer();
+        else hostlink::start();
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
       out.u32(0);  // result
@@ -2570,16 +2681,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           memcpy(ids, inband.data() + 0x98, sizeof ids);
           Swap swap;
           swap.id = ids[0];
-          int active_layers = 0;
-          for (int l = 1; l <= 4; ++l) {
-            if (!ids[l]) continue;
-            if (!swap.surface) swap.surface = ids[l];
-            ++active_layers;
-          }
-          // If QuartzCore still submits a multi-layer swap (e.g. an un-migrated root with a
-          // detached sub-frame video layer in slot 0 and the compositor surface in slot 1),
-          // prefer the full-panel surface so we do not stretch a sub-frame overlay over the panel.
-          if (active_layers > 1) {
+          if (trap::is_macos()) {
+            // Skip small overlay/cursor planes (e.g. 128x128 hardware cursor) so they
+            // never replace the main panel framebuffer.
             for (int l = 1; l <= 4; ++l) {
               if (!ids[l]) continue;
               iosurface::Props lay;
@@ -2590,6 +2694,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                 if (full) {
                   swap.surface = ids[l];
                   break;
+                }
+              }
+            }
+          } else {
+            int active_layers = 0;
+            for (int l = 1; l <= 4; ++l) {
+              if (!ids[l]) continue;
+              if (!swap.surface) swap.surface = ids[l];
+              ++active_layers;
+            }
+            // If QuartzCore still submits a multi-layer swap (e.g. an un-migrated root with a
+            // detached sub-frame video layer in slot 0 and the compositor surface in slot 1),
+            // prefer the full-panel surface so we do not stretch a sub-frame overlay over the panel.
+            if (active_layers > 1) {
+              for (int l = 1; l <= 4; ++l) {
+                if (!ids[l]) continue;
+                iosurface::Props lay;
+                void* base = nullptr;
+                if (iosurface::hold(ids[l], &lay, &base)) {
+                  const bool full = lay.width == kPanelWidth && lay.height == kPanelHeight;
+                  iosurface::unhold(ids[l]);
+                  if (full) {
+                    swap.surface = ids[l];
+                    break;
+                  }
                 }
               }
             }

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -238,6 +239,11 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
+  if (vm::is_macos() && !strcmp(host_path, "/dev/fsevents")) {
+    int fd = eventfd(0, (lflags & O_CLOEXEC) ? EFD_CLOEXEC : 0);
+    ILOG(kPath, "open %s (fsevents) -> %d", host_path, fd);
+    return host(fd);
+  }
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -1370,6 +1376,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
+        // macOS /dev/fsevents (<sys/fsevents.h>, group 's' = 0x73): accept clone/filter ioctls
+        // and return a blocking eventfd so fseventsd / coreservicesd watch threads stay idle.
+        case 0x80187301u: {  // FSEVENTS_CLONE(fsevent_clone_args: event_list*, num, depth, int32_t* fd)
+          if (!a[2] || !vm::range_in_guest(a[2], 24)) return Sys::fail(d::EFAULT_);
+          uint64_t fd_ptr = 0;
+          memcpy(&fd_ptr, gp<uint8_t>(a[2]) + 16, 8);
+          if (!fd_ptr || !vm::range_in_guest(fd_ptr, 4)) return Sys::fail(d::EFAULT_);
+          int cfd = eventfd(0, EFD_CLOEXEC);
+          if (cfd < 0) return Sys::fail(d::err(errno));
+          int32_t out_fd = cfd;
+          memcpy(gp<void>(fd_ptr), &out_fd, 4);
+          return Sys::ok();
+        }
+        case 0x40087367u: {  // FSEVENTS_GET_CURRENT_ID
+          if (static_cast<int>(a[0]) < 0) return Sys::fail(d::EBADF_);
+          if (!a[2] || !vm::range_in_guest(a[2], 8)) return Sys::fail(d::EFAULT_);
+          uint64_t id = 1;
+          memcpy(gp<void>(a[2]), &id, 8);
+          return Sys::ok();
+        }
+        case 0x80107364u:  // FSEVENTS_DEVICE_FILTER
+        case 0x20007365u:  // FSEVENTS_WANT_COMPACT_EVENTS
+        case 0x20007366u:  // FSEVENTS_WANT_EXTENDED_INFO
+        case 0x20007368u:  // FSEVENTS_WANT_EXTENDED_EVENTS
+        case 0x80047369u:  // FSEVENTS_UNMOUNT_PENDING_ACK
+          return Sys::ok();
       }
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
@@ -1785,7 +1817,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
-      if (policy && strcmp(policy, "Quarantine") == 0 && call == 0x57) return Sys::ok();  // qtn_proc_apply_to_self
+      if (policy && strcmp(policy, "Quarantine") == 0 && (call == 0x54 || call == 0x57 || call == 0xb5)) {
+        // qtn_proc_set_flags (0x54), qtn_proc_apply_to_self (0x57), responsibility setup (0xb5).
+        return Sys::ok();
+      }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
     }
