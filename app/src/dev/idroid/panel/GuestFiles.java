@@ -39,6 +39,7 @@ final class GuestFiles {
             return;
         }
         if (device.isMacOS()) {
+            macOSDataRefresh(c, root);
             registry(c, root);
             return;
         }
@@ -113,6 +114,30 @@ final class GuestFiles {
             android.system.Os.rename(fresh.getPath(), link.getPath());
         } catch (android.system.ErrnoException e) {
             Log.w(TAG, "cannot set iOS's time zone", e);
+        }
+    }
+
+    // Matches macOSLaunchdPruneVersion in tools/fwprep/data_macos.go so existing macOS
+    // roots pick up updated LaunchDaemon/LaunchAgent sets automatically on APK upgrade.
+    private static void macOSDataRefresh(Context c, File root) {
+        File stamp = new File(root, "System/Library/xpc/.idroid-pruned");
+        try {
+            if (stamp.exists() && "macos-g3-v9\n".equals(
+                    new String(readAll(stamp), java.nio.charset.StandardCharsets.UTF_8))) {
+                return;
+            }
+            File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+            if (!fwprep.exists()) return;
+            Process p = new ProcessBuilder(fwprep.getPath(), "data", "-root", root.getPath())
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-data.log"))
+                    .start();
+            if (!p.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep data failed (files/fwprep-data.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot refresh macOS data volume", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

@@ -32,4 +32,9 @@ int chdir(const char* guest);
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
             const char* base_guest = nullptr);
 
+// Converts a host path inside the guest root back to a guest path. When unmap_firmlinks
+// is true, macOS /System/Volumes/Data/<target> paths are mapped back to their firmlinked
+// system path (matching XNU's F_GETPATH vs F_GETPATH_NOFIRMLINK).
+bool from_host(const char* host, char* guest_out, bool unmap_firmlinks = true);
+
 }  // namespace idroid::path

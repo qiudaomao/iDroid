@@ -144,6 +144,7 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         }
         case 20: {  // PROC_PIDCOALITIONINFO: resource and jetsam coalition ids, then reserved
           uint64_t b[5] = {1, 2, 0, 0, 0};
+          proc::coalitions_of_pid(pid, b);
           return copy_out(buf, cap, b, sizeof b);
         }
         default:

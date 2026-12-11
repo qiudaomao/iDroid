@@ -62,6 +62,10 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
 int32_t volume_dev(const char* host_path);
 int32_t volume_dev(int fd);
 
+// Shared (fsid, inode) -> guest path cache for fsgetpath() and openbyid_np() (bsd_fs.cpp).
+void fs_init();
+void fs_remember_path(int32_t fsid, uint64_t ino, const char* guest_path);
+bool fs_lookup_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 void set_macos(bool on);
 bool is_macos();
 const char* bsd_name(int num);

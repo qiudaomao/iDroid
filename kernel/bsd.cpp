@@ -17,6 +17,7 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -71,17 +72,15 @@ const char* gstr(uint64_t addr) { return reinterpret_cast<const char*>(addr); }
 Sys host(long r) { return r < 0 ? Sys::fail(d::err(errno)) : Sys::ok(static_cast<uint64_t>(r)); }
 
 
-// Guest path of an open directory fd (for *at calls): the host path minus the root.
-bool fd_guest_path(int fd, char* out) {
+// Guest path of an open fd: the host path minus the root, optionally reverse-mapping
+// macOS firmlinks (/System/Volumes/Data/<target> -> /<sys>).
+bool fd_guest_path(int fd, char* out, bool unmap_firmlinks = true) {
   char proc[64], host[path::kMax];
   snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  size_t rl = strlen(path::root());
-  if (strncmp(host, path::root(), rl) != 0) return false;
-  strcpy(out, host[rl] ? host + rl : "/");
-  return true;
+  return path::from_host(host, out, unmap_firmlinks);
 }
 
 // devfs disk nodes. A disk IOKit publishes has a block node (/dev/disk0s1) and a raw one
@@ -131,15 +130,15 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_blksize = 4096;
 }
 
-// Resolves (dirfd, path) to a host path.
-int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
+// Resolves (dirfd, path) to a host path (and optionally normalized guest path).
+int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out, char* guest_out = nullptr) {
   const char* gpth = gstr(p);
   if (!gpth) return d::EFAULT_;
   if (gpth[0] == '/' || static_cast<int32_t>(dirfd) == d::AT_FDCWD_)
-    return path::resolve(gpth, follow, host_out);
+    return path::resolve(gpth, follow, host_out, guest_out);
   char base[path::kMax];
   if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
-  return path::resolve(gpth, follow, host_out, nullptr, base);
+  return path::resolve(gpth, follow, host_out, guest_out, base);
 }
 
 Sys open_camera(int flags, uint8_t stream) {
@@ -251,7 +250,7 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   return host(fd);
 }
 
-Sys do_stat(const char* host_path, bool follow, uint64_t out) {
+Sys do_stat(const char* host_path, bool follow, uint64_t out, const char* guest_path = nullptr) {
   struct stat st;
   int r = follow ? stat(host_path, &st) : lstat(host_path, &st);
   bool raw;
@@ -266,7 +265,11 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   d::apply_guest_mode(st, host_path, -1, follow);
   d::stat_from_linux(st, gp<d::stat64_>(out));
   gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
-  if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
+  if (int32_t dev = volume_dev(host_path); dev >= 0) {
+    gp<d::stat64_>(out)->dev = dev;
+    if (vm::is_macos() && guest_path && strcmp(guest_path, "/") == 0) gp<d::stat64_>(out)->ino = 2;
+    else if (guest_path) fs_remember_path(dev, st.st_ino, guest_path);
+  }
   return Sys::ok();
 }
 
@@ -363,8 +366,13 @@ Sys do_fcntl(const uint64_t* a) {
     case 50:    // F_GETPATH
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
-      if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      strncpy(gp<char>(arg), guest, 1024);
+      if (!fd_guest_path(fd, guest, cmd == 50)) return Sys::fail(d::EBADF_);
+      // Match XNU's copyoutstr: copy only up to the NUL terminator, never zero-padding to
+      // MAXPATHLEN past the end of a stack buffer near a guard page.
+      size_t len = strnlen(guest, 1023);
+      char* out = gp<char>(arg);
+      memcpy(out, guest, len);
+      out[len] = '\0';
       return Sys::ok();
     }
     case 48:   // F_NOCACHE
@@ -1075,6 +1083,189 @@ void reset_signals_on_exec() {
   }
 }
 
+// Translates between Linux and Darwin (72-byte 64-bit) struct termios layouts.
+struct DarwinTermios {
+  uint64_t c_iflag, c_oflag, c_cflag, c_lflag;
+  uint8_t c_cc[20];
+  uint8_t pad[4];
+  uint64_t c_ispeed, c_ospeed;
+};
+static_assert(sizeof(DarwinTermios) == 72);
+
+void termios_to_darwin(const struct termios& lt, DarwinTermios* dt) {
+  *dt = {};
+  auto map_if = [&](tcflag_t lb, uint64_t db) { if (lt.c_iflag & lb) dt->c_iflag |= db; };
+  map_if(IGNBRK, 0x1);   map_if(BRKINT, 0x2);   map_if(IGNPAR, 0x4);   map_if(PARMRK, 0x8);
+  map_if(INPCK, 0x10);   map_if(ISTRIP, 0x20);  map_if(INLCR, 0x40);   map_if(IGNCR, 0x80);
+  map_if(ICRNL, 0x100);  map_if(IXON, 0x200);   map_if(IXOFF, 0x400);  map_if(IXANY, 0x800);
+  map_if(IMAXBEL, 0x2000);
+#ifdef IUTF8
+  map_if(IUTF8, 0x4000);
+#endif
+  auto map_of = [&](tcflag_t lb, uint64_t db) { if (lt.c_oflag & lb) dt->c_oflag |= db; };
+  map_of(OPOST, 0x1);    map_of(ONLCR, 0x2);    map_of(OCRNL, 0x10);   map_of(ONOCR, 0x20);
+  map_of(ONLRET, 0x40);
+  switch (lt.c_cflag & CSIZE) {
+    case CS5: dt->c_cflag |= 0x0; break;
+    case CS6: dt->c_cflag |= 0x100; break;
+    case CS7: dt->c_cflag |= 0x200; break;
+    default:  dt->c_cflag |= 0x300; break;
+  }
+  auto map_cf = [&](tcflag_t lb, uint64_t db) { if (lt.c_cflag & lb) dt->c_cflag |= db; };
+  map_cf(CSTOPB, 0x400); map_cf(CREAD, 0x800);  map_cf(PARENB, 0x1000); map_cf(PARODD, 0x2000);
+  map_cf(HUPCL, 0x4000); map_cf(CLOCAL, 0x8000);
+  auto map_lf = [&](tcflag_t lb, uint64_t db) { if (lt.c_lflag & lb) dt->c_lflag |= db; };
+  map_lf(ECHOKE, 0x1);   map_lf(ECHOE, 0x2);    map_lf(ECHOK, 0x4);    map_lf(ECHO, 0x8);
+  map_lf(ECHONL, 0x10);  map_lf(ECHOPRT, 0x20); map_lf(ECHOCTL, 0x40); map_lf(ISIG, 0x80);
+  map_lf(ICANON, 0x100); map_lf(IEXTEN, 0x400); map_lf(TOSTOP, 0x400000); map_lf(NOFLSH, 0x80000000u);
+  memset(dt->c_cc, 0xff, sizeof dt->c_cc);
+  dt->c_cc[0] = lt.c_cc[VEOF];      dt->c_cc[1] = lt.c_cc[VEOL];     dt->c_cc[2] = lt.c_cc[VEOL2];
+  dt->c_cc[3] = lt.c_cc[VERASE];    dt->c_cc[4] = lt.c_cc[VWERASE];  dt->c_cc[5] = lt.c_cc[VKILL];
+  dt->c_cc[6] = lt.c_cc[VREPRINT];  dt->c_cc[8] = lt.c_cc[VINTR];    dt->c_cc[9] = lt.c_cc[VQUIT];
+  dt->c_cc[10] = lt.c_cc[VSUSP];    dt->c_cc[12] = lt.c_cc[VSTART];  dt->c_cc[13] = lt.c_cc[VSTOP];
+  dt->c_cc[14] = lt.c_cc[VLNEXT];   dt->c_cc[15] = lt.c_cc[VDISCARD];
+  dt->c_cc[16] = lt.c_cc[VMIN];     dt->c_cc[17] = lt.c_cc[VTIME];
+  dt->c_ispeed = dt->c_ospeed = 38400;
+}
+
+void termios_from_darwin(const DarwinTermios& dt, struct termios* lt) {
+  lt->c_iflag = lt->c_oflag = lt->c_cflag = lt->c_lflag = 0;
+  auto map_if = [&](uint64_t db, tcflag_t lb) { if (dt.c_iflag & db) lt->c_iflag |= lb; };
+  map_if(0x1, IGNBRK);   map_if(0x2, BRKINT);   map_if(0x4, IGNPAR);   map_if(0x8, PARMRK);
+  map_if(0x10, INPCK);   map_if(0x20, ISTRIP);  map_if(0x40, INLCR);   map_if(0x80, IGNCR);
+  map_if(0x100, ICRNL);  map_if(0x200, IXON);   map_if(0x400, IXOFF);  map_if(0x800, IXANY);
+  map_if(0x2000, IMAXBEL);
+#ifdef IUTF8
+  map_if(0x4000, IUTF8);
+#endif
+  auto map_of = [&](uint64_t db, tcflag_t lb) { if (dt.c_oflag & db) lt->c_oflag |= lb; };
+  map_of(0x1, OPOST);    map_of(0x2, ONLCR);    map_of(0x10, OCRNL);   map_of(0x20, ONOCR);
+  map_of(0x40, ONLRET);
+  switch (dt.c_cflag & 0x300) {
+    case 0x0:   lt->c_cflag |= CS5; break;
+    case 0x100: lt->c_cflag |= CS6; break;
+    case 0x200: lt->c_cflag |= CS7; break;
+    default:    lt->c_cflag |= CS8; break;
+  }
+  auto map_cf = [&](uint64_t db, tcflag_t lb) { if (dt.c_cflag & db) lt->c_cflag |= lb; };
+  map_cf(0x400, CSTOPB); map_cf(0x800, CREAD);  map_cf(0x1000, PARENB); map_cf(0x2000, PARODD);
+  map_cf(0x4000, HUPCL); map_cf(0x8000, CLOCAL);
+  auto map_lf = [&](uint64_t db, tcflag_t lb) { if (dt.c_lflag & db) lt->c_lflag |= lb; };
+  map_lf(0x1, ECHOKE);   map_lf(0x2, ECHOE);    map_lf(0x4, ECHOK);    map_lf(0x8, ECHO);
+  map_lf(0x10, ECHONL);  map_lf(0x20, ECHOPRT); map_lf(0x40, ECHOCTL); map_lf(0x80, ISIG);
+  map_lf(0x100, ICANON); map_lf(0x400, IEXTEN); map_lf(0x400000, TOSTOP); map_lf(0x80000000u, NOFLSH);
+  lt->c_cc[VEOF] = dt.c_cc[0];      lt->c_cc[VEOL] = dt.c_cc[1];     lt->c_cc[VEOL2] = dt.c_cc[2];
+  lt->c_cc[VERASE] = dt.c_cc[3];    lt->c_cc[VWERASE] = dt.c_cc[4];  lt->c_cc[VKILL] = dt.c_cc[5];
+  lt->c_cc[VREPRINT] = dt.c_cc[6];  lt->c_cc[VINTR] = dt.c_cc[8];    lt->c_cc[VQUIT] = dt.c_cc[9];
+  lt->c_cc[VSUSP] = dt.c_cc[10];    lt->c_cc[VSTART] = dt.c_cc[12];  lt->c_cc[VSTOP] = dt.c_cc[13];
+  lt->c_cc[VLNEXT] = dt.c_cc[14];   lt->c_cc[VDISCARD] = dt.c_cc[15];
+  lt->c_cc[VMIN] = dt.c_cc[16];     lt->c_cc[VTIME] = dt.c_cc[17];
+  cfsetispeed(lt, B38400);
+  cfsetospeed(lt, B38400);
+}
+
+Sys do_ioctl_tty(int fd, uint32_t req, uint64_t arg, bool* handled) {
+  *handled = true;
+  switch (req) {
+    case 0x40487413u: {  // TIOCGETA
+      struct termios lt{};
+      if (tcgetattr(fd, &lt) != 0) return Sys::fail(d::err(errno));
+      if (arg && vm::range_in_guest(arg, sizeof(DarwinTermios))) {
+        DarwinTermios dt;
+        termios_to_darwin(lt, &dt);
+        memcpy(gp<void>(arg), &dt, sizeof dt);
+      }
+      return Sys::ok();
+    }
+    case 0x80487414u:    // TIOCSETA
+    case 0x80487415u:    // TIOCSETAW
+    case 0x80487416u: {  // TIOCSETAF
+      if (!arg || !vm::range_in_guest(arg, sizeof(DarwinTermios))) return Sys::fail(d::EFAULT_);
+      struct termios lt{};
+      if (tcgetattr(fd, &lt) != 0) return Sys::fail(d::err(errno));
+      DarwinTermios dt;
+      memcpy(&dt, gp<void>(arg), sizeof dt);
+      termios_from_darwin(dt, &lt);
+      int act = req == 0x80487414u ? TCSANOW : req == 0x80487415u ? TCSADRAIN : TCSAFLUSH;
+      return host(tcsetattr(fd, act, &lt));
+    }
+    case 0x40087468u:  // TIOCGWINSZ
+      return host(ioctl(fd, 0x5413, gp<void>(arg)));
+    case 0x80087467u:  // TIOCSWINSZ
+      return host(ioctl(fd, 0x5414, gp<void>(arg)));
+    case 0x20007454u: {  // TIOCPTYGRANT (Linux devpts grants to opening UID automatically)
+      unsigned int ptn = 0;
+      return (ioctl(fd, 0x80045430u, &ptn) == 0 || isatty(fd)) ? Sys::ok() : Sys::fail(d::ENOTTY_);
+    }
+    case 0x20007452u: {  // TIOCPTYUNLK -> Linux TIOCSPTLCK(0)
+      int zero = 0;
+      return host(ioctl(fd, 0x40045431u, &zero));
+    }
+    case 0x40807453u: {  // TIOCPTYGNAME -> Linux TIOCGPTN -> "/dev/ttysNNN"
+      if (!arg || !vm::range_in_guest(arg, 128)) return Sys::fail(d::EFAULT_);
+      unsigned int ptn = 0;
+      if (ioctl(fd, 0x80045430u, &ptn) != 0) return Sys::fail(d::err(errno));
+      char name[128] = {};
+      snprintf(name, sizeof name, "/dev/ttys%03u", ptn);
+      memcpy(gp<void>(arg), name, sizeof name);
+      return Sys::ok();
+    }
+    case 0x20007461u: {  // TIOCSCTTY -> Linux TIOCSCTTY(0)
+      if (ioctl(fd, 0x540E, 0) == 0) return Sys::ok();
+      return isatty(fd) ? Sys::ok() : Sys::fail(d::err(errno));
+    }
+    case 0x20007471u:  // TIOCNOTTY
+      ioctl(fd, 0x5422);
+      return Sys::ok();
+    case 0x40047477u: {  // TIOCGPGRP
+      if (!isatty(fd)) return Sys::fail(d::ENOTTY_);
+      if (!arg || !vm::range_in_guest(arg, 4)) return Sys::fail(d::EFAULT_);
+      int32_t pg = proc::kProcessGroup;
+      memcpy(gp<void>(arg), &pg, 4);
+      return Sys::ok();
+    }
+    case 0x80047476u: {  // TIOCSPGRP
+      if (!isatty(fd)) return Sys::fail(d::ENOTTY_);
+      pid_t hpg = getpgrp();
+      ioctl(fd, 0x5410, &hpg);
+      return Sys::ok();
+    }
+    case 0x2000740du:  // TIOCEXCL
+      return host(ioctl(fd, 0x540C));
+    case 0x2000740eu:  // TIOCNXCL
+      return host(ioctl(fd, 0x540D));
+    case 0x40047473u:  // TIOCOUTQ
+      return host(ioctl(fd, 0x5411, gp<void>(arg)));
+    case 0x80047470u:  // TIOCPKT
+      return host(ioctl(fd, 0x5420, gp<void>(arg)));
+    case 0x80047410u: {  // TIOCFLUSH
+      int what = 0;
+      if (arg && vm::range_in_guest(arg, 4)) memcpy(&what, gp<void>(arg), 4);
+      int q = (what == 1) ? TCIFLUSH : (what == 2) ? TCOFLUSH : TCIOFLUSH;
+      return host(tcflush(fd, q));
+    }
+    case 0x2000745eu:  // TIOCDRAIN
+      return host(tcdrain(fd));
+    case 0x4004746au:  // TIOCMGET
+      return host(ioctl(fd, 0x5415, gp<void>(arg)));
+    case 0x8004746du:  // TIOCMSET
+      return host(ioctl(fd, 0x5418, gp<void>(arg)));
+    case 0x4004741au: {  // TIOCGETD: line discipline (TTYDISC = 0)
+      if (!isatty(fd)) return Sys::fail(d::ENOTTY_);
+      if (arg && vm::range_in_guest(arg, 4)) {
+        int32_t disc = 0;
+        memcpy(gp<void>(arg), &disc, 4);
+      }
+      return Sys::ok();
+    }
+    case 0x8004741bu:  // TIOCSETD
+      return isatty(fd) ? Sys::ok() : Sys::fail(d::ENOTTY_);
+    default:
+      *handled = false;
+      return Sys::ok();
+  }
+}
+
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
   switch (n) {
     case B_exit: do_exit(static_cast<int>(a[0]));
@@ -1273,16 +1464,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
         int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
         if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
+        if (vm::is_macos() && hp) {
+          size_t rl = path::root_len();
+          if (rl && strncmp(hp, path::root(), rl) == 0 && (!hp[rl] || (hp[rl] == '/' && !hp[rl + 1])))
+            gp<d::stat64_>(a[1])->ino = 2;
+        }
       }
       return Sys::ok();
     }
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
       // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
       // file's ACL. No file here has one: its size comes back 0.
-      char hp[path::kMax];
+      char hp[path::kMax], gpath[path::kMax];
       bool follow = n == B_stat64 || n == B_stat64_extended;
-      if (int e = path::resolve(gstr(a[0]), follow, hp)) return Sys::fail(e);
-      Sys r = do_stat(hp, follow, a[1]);
+      if (int e = path::resolve(gstr(a[0]), follow, hp, gpath)) return Sys::fail(e);
+      Sys r = do_stat(hp, follow, a[1], gpath);
       if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) memset(gp<void>(a[3]), 0, 8);
       return r;
     }
@@ -1293,10 +1489,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return r;
     }
     case B_fstatat64: {
-      char hp[path::kMax];
+      char hp[path::kMax], gpath[path::kMax];
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
-      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp)) return Sys::fail(e);
-      return do_stat(hp, follow, a[2]);
+      if (int e = at_path(static_cast<int64_t>(a[0]), a[1], follow, hp, gpath)) return Sys::fail(e);
+      return do_stat(hp, follow, a[2], gpath);
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
@@ -1348,12 +1544,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getdirentries64: return do_getdirentries64(a);
     case B_fcntl: case B_fcntl_nocancel: return do_fcntl(a);
     case B_ioctl: {
-      // isatty(): TIOCGETA. Answer "not a tty" except for real terminals.
-      if (static_cast<uint32_t>(a[1]) == 0x40487413u)
-        return isatty(static_cast<int>(a[0])) ? Sys::ok() : Sys::fail(d::ENOTTY_);
-      if (static_cast<uint32_t>(a[1]) == 0x40087468u) {  // TIOCGWINSZ
-        return host(ioctl(static_cast<int>(a[0]), 0x5413, gp<void>(a[2])));
-      }
+      bool tty_handled = false;
+      Sys tty_res = do_ioctl_tty(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), a[2], &tty_handled);
+      if (tty_handled) return tty_res;
       switch (static_cast<uint32_t>(a[1])) {
         case 0x800c6502u:  // SIOCSKEVFILT: the kernel event socket's filter
           return Sys::ok();
@@ -1369,6 +1562,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
         case 0x4004667fu:  // FIONREAD
           return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
+        case 0x4004667au: {  // FIODTYPE: Darwin <sys/conf.h>: D_TAPE=1, D_DISK=2, D_TTY=3
+          int fd = static_cast<int>(a[0]);
+          struct stat st;
+          if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
+          int32_t dtype = 0;
+          if (isatty(fd)) dtype = 3;
+          else if (fd_is_disk(fd, &st)) dtype = 2;
+          else if (!S_ISCHR(st.st_mode) && !S_ISBLK(st.st_mode)) return Sys::fail(d::ENOTTY_);
+          if (a[2] && vm::range_in_guest(a[2], 4)) memcpy(gp<void>(a[2]), &dtype, 4);
+          return Sys::ok();
+        }
         case 0x20006601u:  // FIOCLEX
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
@@ -1786,9 +1990,26 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
-        // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
-        // process enters a sandbox. The profile is not evaluated (nothing is denied).
+        // sandbox_apply_bytecode / _libsecinit_appsandbox (call 0: {bytecode, len, container, clen}),
+        // sandbox_apply_builtin (call 1: {name, container, clen}), sandbox_init_from_pid (0x1e):
+        // the process enters a sandbox, and on macOS libsystem_secinit passes the container root path
+        // here rather than via spawnattrs.
         proc::set_sandboxed();
+        if (call == 0 && a[2] && vm::range_in_guest(a[2], 32)) {
+          uint64_t args[4];
+          memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+          if (args[2] && args[3] > 1 && vm::range_in_guest(args[2], 1)) {
+            const char* cp = gstr(args[2]);
+            if (cp && cp[0] == '/') proc::set_container(0, cp);
+          }
+        } else if (call == 1 && a[2] && vm::range_in_guest(a[2], 24)) {
+          uint64_t args[3];
+          memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+          if (args[1] && args[2] > 1 && vm::range_in_guest(args[1], 1)) {
+            const char* cp = gstr(args[1]);
+            if (cp && cp[0] == '/') proc::set_container(0, cp);
+          }
+        }
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0 && call == 2) {
@@ -1814,6 +2035,32 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         const char* sc = gstr(args[1]);
         int r = fsetxattr(fd, "user.com.apple.rootless", sc, strlen(sc), 0);
         if (r < 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return Sys::fail(d::err(errno));
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 5) {
+        // sandbox_extension_issue_*: {class_ptr, type, data_ptr, flags, out_buf, pid, pidver, ...}.
+        uint64_t w[7] = {};
+        if (!a[2] || !vm::range_in_guest(a[2], sizeof w)) return Sys::fail(d::EFAULT_);
+        memcpy(w, gp<uint8_t>(a[2]), sizeof w);
+        if (w[4] && vm::range_in_guest(w[4], 1024)) {
+          const char* cls = (w[0] && vm::range_in_guest(w[0], 1)) ? gstr(w[0]) : "com.apple.app-sandbox.read-write";
+          const char* data = (w[2] && vm::range_in_guest(w[2], 1)) ? gstr(w[2]) : "/";
+          snprintf(gp<char>(w[4]), 1024,
+                   "0000000000000000000000000000000000000000000000000000000000000000;"
+                   "00;00000000;00000000;00000000;0000000000000000;%s;01;01000002;0000000000000001;00;%s",
+                   cls, data);
+        }
+        return Sys::ok();
+      }
+      if (policy && strcmp(policy, "Sandbox") == 0 && call == 6) {
+        // sandbox_extension_consume: {token_ptr, token_len, handle_out_ptr}.
+        static std::atomic<int64_t> next_ext_handle{1};
+        if (a[2] && vm::range_in_guest(a[2], 24)) {
+          uint64_t w[3];
+          memcpy(w, gp<uint8_t>(a[2]), sizeof w);
+          int64_t h = next_ext_handle.fetch_add(1, std::memory_order_relaxed);
+          if (w[2] && vm::range_in_guest(w[2], 8)) memcpy(gp<uint8_t>(w[2]), &h, 8);
+        }
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
@@ -1933,10 +2180,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // fsgetpath(buf, size, fsid_t*, objid)
       uint32_t fsid[2];
       memcpy(fsid, gp<uint8_t>(a[2]), 8);
+      char cached[path::kMax];
       const char* known = loader::known_path(fsid[0], a[3]);
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
-      // this way before replacing it atomically).
-      if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));
+      // this way before replacing it atomically). On macOS APFS volume groups, object 2
+      // on both System (0x1000001) and Data (0x1000002) refers to "/".
+      if (!known && a[3] == 2) {
+        if (vm::is_macos() && (fsid[0] == 0x1000001 || fsid[0] == 0x1000002)) known = "/";
+        else known = mount_point(static_cast<int32_t>(fsid[0]));
+      }
+      if (!known && fs_lookup_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached)) known = cached;
       if (!known) {
         ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
         return Sys::fail(d::ENOENT_);
@@ -1945,6 +2198,29 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (len > a[1]) return Sys::fail(d::ENOSPC_);
       memcpy(gp<char>(a[0]), known, len);
       return Sys::ok(len);
+    }
+    case B_openbyid_np: {
+      // openbyid_np(fsid_t*, fsobj_id_t*, int oflags)
+      uint32_t fsid[2];
+      uint64_t ino = 0;
+      memcpy(fsid, gp<uint8_t>(a[0]), 8);
+      memcpy(&ino, gp<uint8_t>(a[1]), 8);
+      char cached[path::kMax], hp[path::kMax];
+      const char* known = loader::known_path(fsid[0], ino);
+      if (!known && ino == 2) {
+        if (vm::is_macos() && (fsid[0] == 0x1000001 || fsid[0] == 0x1000002)) known = "/";
+        else known = mount_point(static_cast<int32_t>(fsid[0]));
+      }
+      if (!known && fs_lookup_path(static_cast<int32_t>(fsid[0]), ino, cached, sizeof cached)) known = cached;
+      if (!known) {
+        ILOG(kMissing, "openbyid_np dev %#x ino %llu", fsid[0], (unsigned long long)ino);
+        return Sys::fail(d::ENOENT_);
+      }
+      int dflags = static_cast<int>(a[2]);
+      bool follow = !(dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_));
+      if (int e = path::resolve(known, follow, hp)) return Sys::fail(e);
+      int fd = open(hp, d::open_flags_to_linux(dflags), 0);
+      return host(fd);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
     case B_fsctl: case B_ffsctl: {

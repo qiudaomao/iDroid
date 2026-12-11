@@ -92,6 +92,9 @@ void set_dyld_info(int32_t pid, uint64_t addr, uint64_t size);
 bool dyld_info_of_task(int task, uint64_t* addr, uint64_t* size);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// Shared coalition ID allocator (coalition CREATE) and per-process resource/jetsam coalition IDs.
+uint64_t alloc_coalition();
+bool coalitions_of_pid(int32_t pid, uint64_t out[2]);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {

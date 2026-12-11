@@ -176,7 +176,12 @@ int thread_suspend_port(uint32_t port) {
     logf("ikernel: thread_suspend: no thread of port %#x", port);
     return 4;  // KERN_INVALID_ARGUMENT
   }
-  if (th == g_tls_th) return 4;  // suspending oneself: nothing would resume it here
+  if (th == g_tls_th) {
+    // XNU allows thread_suspend(mach_thread_self()) (used e.g. by HIServices'
+    // HIExceptions marker thread); call_leave() parks this thread until resumed.
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+    return 0;
+  }
   if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
   for (int tries = 0; tries < 500; ++tries) {
     if (load(&th->stopped)) return 0;
@@ -388,16 +393,6 @@ ThreadHost* current_thread() {
   return th->magic == ThreadHost::kMagic ? th : nullptr;
 }
 
-void log_guest_frames(uint64_t fp) {
-  // Frame-pointer walk through guest frames.
-  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
-    uint64_t next = reinterpret_cast<uint64_t*>(fp)[0], ret = reinterpret_cast<uint64_t*>(fp)[1];
-    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
-    if (next <= fp) break;
-    fp = next;
-  }
-}
-
 namespace {
 
 // Reads guest memory that may not be mapped: false where any of it is not.
@@ -426,6 +421,18 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
 }
 
 }  // namespace
+
+void log_guest_frames(uint64_t fp) {
+  // Frame-pointer walk through guest frames.
+  for (int i = 0; i < 32 && vm::in_guest(fp) && (fp & 7) == 0; ++i) {
+    uint64_t pair[2];
+    if (!read_guest(fp, pair, sizeof pair)) break;
+    uint64_t next = pair[0], ret = pair[1];
+    logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
+    if (next <= fp) break;
+    fp = next;
+  }
+}
 
 // What the process's libraries left for the crash reporter: each image of the shared cache
 // may have a __crash_info section (crashreporter_annotations_t: a version, then pointers to
@@ -550,6 +557,15 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
   log_guest_frames(m.regs[29]);
+  if (!m.regs[29] || !vm::in_guest(m.pc)) {
+    uint64_t words[24];
+    if (vm::in_guest(m.sp) && read_guest(m.sp, words, sizeof words)) {
+      for (int i = 0; i < 24; i += 4)
+        logf("  sp+%02x %016llx %016llx %016llx %016llx", i * 8,
+             (unsigned long long)words[i], (unsigned long long)words[i + 1],
+             (unsigned long long)words[i + 2], (unsigned long long)words[i + 3]);
+    }
+  }
   log_crash_messages();
 }
 
@@ -667,15 +683,21 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
       memobj::on_remote_map_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
   if (!vm::in_guest(pc)) {
+    if (vm::in_guest(uc->uc_mcontext.sp)) {
+      // Guest jumped outside its address space (e.g., NULL function pointer call).
+      crash_report(sig, si, uc, "fault");
+      trap::guest_crashed(sig);
+      return;
+    }
     // A fault in the kernel itself: report and die with the default action.
-    logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
-         (unsigned long long)uc->uc_mcontext.regs[30],
+    logf("ikernel: host fault signal %d pc %#llx lr %#llx sp %#llx addr %#llx (%s)", sig, (unsigned long long)pc,
+         (unsigned long long)uc->uc_mcontext.regs[30], (unsigned long long)uc->uc_mcontext.sp,
          (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr), g_exe_path);
     // Host frame chain (symbolize with llvm-addr2line -e build/android/ikernel).
     uint64_t fp = uc->uc_mcontext.regs[29];
     for (int i = 0; i < 12 && fp && !(fp & 7); ++i) {
       uint64_t f[2];
-      memcpy(f, reinterpret_cast<void*>(fp), 16);
+      if (!read_guest(fp, f, sizeof f)) break;
       logf("  host frame %d %#llx", i, (unsigned long long)f[1]);
       if (f[0] <= fp) break;
       fp = f[0];

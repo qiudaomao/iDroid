@@ -27,6 +27,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "mig.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -82,6 +83,7 @@ struct Proc {
   uint64_t dyld_info_addr;        // dyld_all_image_infos address (proc_info SET_DYLD_IMAGES)
   uint64_t dyld_info_size;        // dyld_all_image_infos size
   uint8_t audit_info[48];         // BSM auditinfo_addr_t (auid at +0, asid at +36)
+  uint64_t coalitions[2];         // [0] resource coalition id, [1] jetsam coalition id
 };
 
 struct AuditSession {
@@ -97,6 +99,7 @@ struct Table {
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
   std::atomic<int32_t> next_asid;
+  std::atomic<uint64_t> next_coalition;
   AuditSession sessions[kMaxAuditSessions];
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
@@ -233,6 +236,7 @@ void init_first(int32_t pid) {
   g = shm::make<Table>();
   g->next_pid = pid + 1;
   g->next_asid.store(100001, std::memory_order_relaxed);
+  g->next_coalition.store(100, std::memory_order_relaxed);
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
   shared_slot("sysv", 64 * 1024);
@@ -243,6 +247,8 @@ void init_first(int32_t pid) {
   p.host_pid = getpid();
   p.task = 0;
   p.persona = kNoPersona;
+  p.coalitions[0] = 1;
+  p.coalitions[1] = 2;
   int32_t auid = -1, asid = 100000;
   uint64_t aflags = 1;  // AU_SESSION_FLAG_IS_INITIAL
   memcpy(p.audit_info + 0, &auid, 4);
@@ -498,6 +504,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigmask = 0;
   uint32_t persona[4] = {};
   bool have_persona = false;
+  uint64_t spawn_coalitions[2] = {};
   bool spawn_sandbox = false;
   char spawn_container[512] = {};
   if (a[2]) {
@@ -540,6 +547,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         }
       }
     }
+    if (desc[8] >= 48 && desc[9]) {
+      // _posix_spawn_coalition_info: two 24-byte entries (resource at +0, jetsam at +24),
+      // each starting with uint64_t psci_id.
+      const uint8_t* ci = reinterpret_cast<const uint8_t*>(desc[9]);
+      memcpy(&spawn_coalitions[0], ci + 0, 8);
+      memcpy(&spawn_coalitions[1], ci + 24, 8);
+    }
     if (desc[10] >= 16 && desc[11]) {
       // _posix_spawn_persona_info: id, flags, uid, gid, ...
       memcpy(persona, reinterpret_cast<void*>(desc[11]), 16);
@@ -564,7 +578,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     auto is_container_home = [](const char* v) {
       return strncmp(v, "/private/var/mobile/Containers/Data/", 36) == 0 ||
              strncmp(v, "/var/mobile/Containers/Data/", 28) == 0 ||
-             strncmp(v, "/private/var/containers/Data/", 29) == 0;
+             strncmp(v, "/private/var/containers/Data/", 29) == 0 ||
+             strstr(v, "/Library/Containers/") != nullptr;
     };
     const char* found = nullptr;
     for (char** s = envp; *s; ++s) {
@@ -588,6 +603,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       shm::Hold h(g->lock);
       adopt_persona(self(), persona);
     }
+    if (spawn_coalitions[0] || spawn_coalitions[1]) {
+      shm::Hold h(g->lock);
+      if (spawn_coalitions[0]) self().coalitions[0] = spawn_coalitions[0];
+      if (spawn_coalitions[1]) self().coalitions[1] = spawn_coalitions[1];
+    }
     if (spawn_sandbox) self().sandboxed = true;
     if (spawn_container[0]) {
       shm::Hold h(g->lock);
@@ -610,6 +630,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.cred = self().cred;
     p.persona = self().persona;
     memcpy(p.audit_info, self().audit_info, sizeof p.audit_info);
+    p.coalitions[0] = spawn_coalitions[0] ? spawn_coalitions[0] : self().coalitions[0];
+    p.coalitions[1] = spawn_coalitions[1] ? spawn_coalitions[1] : self().coalitions[1];
     p.sandboxed = self().sandboxed || spawn_sandbox;
     if (spawn_container[0]) snprintf(p.container, sizeof p.container, "%s", spawn_container);
     else memcpy(p.container, self().container, sizeof p.container);
@@ -635,7 +657,23 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       memcpy(&which, act + 20, 4);
       ILOG(kLoad, "posix_spawn %s: port action type %d port %#x which %d", gpath, type, port, which);
       if (type == 0) ipc::special_port_set(slot, which, port);          // PSPA_SPECIAL
-      else if (type == 4) ipc::registered_set(slot, which, port);       // PSPA_REGISTERED_PORTS
+      else if (type == 2) {                                             // PSPA_AU_SESSION
+        uint64_t asid = 0;
+        if (ipc::kobject_of(port, &asid) == mig::Kobj::kAuditSession) {
+          shm::Hold h(g->lock);
+          Proc& target = setexec ? self() : g->procs[pslot];
+          int32_t sid = static_cast<int32_t>(asid);
+          bool found = false;
+          for (int k = 0; k < kMaxAuditSessions; ++k) {
+            if (g->sessions[k].asid == sid) {
+              memcpy(target.audit_info, g->sessions[k].info, 48);
+              found = true;
+              break;
+            }
+          }
+          if (!found) memcpy(target.audit_info + 36, &sid, 4);
+        }
+      } else if (type == 4) ipc::registered_set(slot, which, port);     // PSPA_REGISTERED_PORTS
       else ILOG(kMissing, "posix_spawn port action type %d", type);
     }
   }
@@ -669,6 +707,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
+    mig::reset_after_fork();
     trap::reset_sync_after_fork();
   }
   // File actions.
@@ -738,6 +777,8 @@ trap::Sys fork() {
     p.cred = self().cred;
     p.persona = self().persona;
     memcpy(p.audit_info, self().audit_info, sizeof p.audit_info);
+    p.coalitions[0] = self().coalitions[0];
+    p.coalitions[1] = self().coalitions[1];
     p.sandboxed = self().sandboxed;
     memcpy(p.container, self().container, sizeof p.container);
     p.task = slot;
@@ -770,6 +811,7 @@ trap::Sys fork() {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
+  mig::reset_after_fork();
   trap::reset_sync_after_fork();
   if (ThreadHost* th = current_thread()) {
     th->host_tid = static_cast<int32_t>(gettid());
@@ -798,6 +840,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
   iokit::reset_after_fork();
+  mig::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
   exec_image(path_copy, argv, envp);
@@ -866,6 +909,19 @@ bool cred_of_pid(int32_t pid, Cred* out) {
   Proc* p = by_pid(pid);
   if (!p) return false;
   *out = p->cred;
+  return true;
+}
+
+uint64_t alloc_coalition() {
+  return g ? g->next_coalition.fetch_add(1, std::memory_order_relaxed) : 100;
+}
+
+bool coalitions_of_pid(int32_t pid, uint64_t out[2]) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid ? pid : self().pid);
+  if (!p) return false;
+  out[0] = p->coalitions[0] ? p->coalitions[0] : 1;
+  out[1] = p->coalitions[1] ? p->coalitions[1] : 2;
   return true;
 }
 
@@ -1017,6 +1073,12 @@ static AuditSession* find_or_alloc_session(int32_t asid, bool create) {
 
 void get_audit_addr(uint8_t out[48]) {
   shm::Hold h(g->lock);
+  int32_t asid = 0;
+  memcpy(&asid, self().audit_info + 36, 4);
+  if (AuditSession* s = find_or_alloc_session(asid, false)) {
+    memcpy(out, s->info, 48);
+    return;
+  }
   memcpy(out, self().audit_info, 48);
 }
 
@@ -1030,6 +1092,10 @@ void set_audit_addr(const uint8_t in[48]) {
     memcpy(copy + 36, &asid, 4);
   }
   shm::Hold h(g->lock);
+  if (asid == 0) {
+    memcpy(&asid, self().audit_info + 36, 4);
+    memcpy(copy + 36, &asid, 4);
+  }
   uint64_t in_flags = 0;
   memcpy(&in_flags, copy + 40, 8);
   if (AuditSession* s = find_or_alloc_session(asid, true)) {
@@ -1065,8 +1131,12 @@ void audit_of_pid(int32_t pid, int32_t* auid, int32_t* asid) {
   {
     shm::Hold h(g->lock);
     if (Proc* p = by_pid(pid)) {
-      memcpy(&ua, p->audit_info + 0, 4);
       memcpy(&sa, p->audit_info + 36, 4);
+      if (AuditSession* s = find_or_alloc_session(sa, false)) {
+        memcpy(&ua, s->info + 0, 4);
+      } else {
+        memcpy(&ua, p->audit_info + 0, 4);
+      }
     }
   }
   if (auid) *auid = ua;
@@ -1095,24 +1165,38 @@ bool get_audit_pid_info(int32_t pid, uint8_t out[48]) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return false;
+  int32_t sa = 0;
+  memcpy(&sa, p->audit_info + 36, 4);
+  if (AuditSession* s = find_or_alloc_session(sa, false)) {
+    memcpy(out, s->info, 48);
+    return true;
+  }
   memcpy(out, p->audit_info, 48);
   return true;
 }
 
 uint64_t get_audit_session_flags() {
   shm::Hold h(g->lock);
+  int32_t asid = 0;
+  memcpy(&asid, self().audit_info + 36, 4);
   uint64_t flags = 0;
+  if (AuditSession* s = find_or_alloc_session(asid, false)) {
+    memcpy(&flags, s->info + 40, 8);
+    return flags;
+  }
   memcpy(&flags, self().audit_info + 40, 8);
   return flags;
 }
 
 void set_audit_session_flags(uint64_t flags) {
   shm::Hold h(g->lock);
-  memcpy(self().audit_info + 40, &flags, 8);
   int32_t asid = 0;
   memcpy(&asid, self().audit_info + 36, 4);
   if (AuditSession* s = find_or_alloc_session(asid, true)) {
-    memcpy(s->info, self().audit_info, 48);
+    memcpy(s->info + 40, &flags, 8);
+    memcpy(self().audit_info, s->info, 48);
+  } else {
+    memcpy(self().audit_info + 40, &flags, 8);
   }
 }
 

@@ -49,6 +49,9 @@ constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
 constexpr uint32_t kSensorMagic = 0x4e534449;      // 'IDSN'
 constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
+constexpr uint32_t kPointerMagic = 0x54504449;     // 'IDPT'
+constexpr uint32_t kScrollMagic = 0x43534449;      // 'IDSC'
+constexpr uint32_t kGestureMagic = 0x53474449;     // 'IDGS'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -191,6 +194,27 @@ void* touch_main(void* arg) {
     } else if (magic == kWheelMagic) {
       in.kind = Input::kWheel;
       memcpy(&in.y, &w[0], 4);
+    } else if (magic == kPointerMagic) {
+      in.kind = Input::kPointer;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.time_ns = at;
+    } else if (magic == kScrollMagic) {
+      in.kind = Input::kScroll;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.time_ns = at;
+    } else if (magic == kGestureMagic) {
+      in.kind = Input::kGesture;
+      in.a = w[0];
+      in.b = w[1];
+      memcpy(&in.x, &w[2], 4);
+      memcpy(&in.y, &w[3], 4);
+      in.time_ns = at;
     } else if (magic == kNoPicturesMagic) {
       pthread_mutex_lock(&g_lock);
       client->host_shown = w[0] == 0;

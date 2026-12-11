@@ -24,6 +24,7 @@ struct Firmlink {
   char sys[256];
   size_t sys_len;
   char data[256];
+  size_t data_len;
 };
 Firmlink g_firmlinks[32];
 int g_nfirmlinks = 0;
@@ -99,6 +100,8 @@ void load_firmlinks() {
     f.sys_len = strlen(f.sys);
     while (f.sys_len > 1 && f.sys[f.sys_len - 1] == '/') f.sys[--f.sys_len] = 0;
     snprintf(f.data, sizeof f.data, "%s", data);
+    f.data_len = strlen(f.data);
+    while (f.data_len > 1 && f.data[f.data_len - 1] == '/') f.data[--f.data_len] = 0;
   }
   fclose(fp);
   // Longest prefix first so nested firmlinks win over shallower ones.
@@ -109,6 +112,47 @@ void load_firmlinks() {
 
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
+
+bool from_host(const char* host, char* guest_out, bool unmap_firmlinks) {
+  if (!host || !guest_out) return false;
+  if (strncmp(host, "/dev/pts/", 9) == 0 && host[9] >= '0' && host[9] <= '9') {
+    char* end = nullptr;
+    unsigned long n = strtoul(host + 9, &end, 10);
+    if (end && *end == 0) {
+      int r = snprintf(guest_out, kMax, "/dev/ttys%03lu", n);
+      return r > 0 && static_cast<size_t>(r) < kMax;
+    }
+  }
+  if (strncmp(host, "/dev/", 5) == 0) {
+    size_t n = strlen(host);
+    if (n >= kMax) return false;
+    memcpy(guest_out, host, n + 1);
+    return true;
+  }
+  if (strncmp(host, g_root, g_root_len) != 0) return false;
+  if (host[g_root_len] != 0 && host[g_root_len] != '/') return false;
+  const char* rel = host[g_root_len] ? host + g_root_len : "/";
+  constexpr const char* kDataPrefix = "/System/Volumes/Data/";
+  constexpr size_t kDataPrefixLen = 21;
+  if (unmap_firmlinks && g_nfirmlinks > 0 && strncmp(rel, kDataPrefix, kDataPrefixLen) == 0) {
+    const char* after = rel + kDataPrefixLen;
+    const Firmlink* best = nullptr;
+    for (int i = 0; i < g_nfirmlinks; ++i) {
+      const Firmlink& f = g_firmlinks[i];
+      if (strncmp(after, f.data, f.data_len) == 0 && (after[f.data_len] == 0 || after[f.data_len] == '/')) {
+        if (!best || f.data_len > best->data_len) best = &f;
+      }
+    }
+    if (best) {
+      int n = snprintf(guest_out, kMax, "%s%s", best->sys, after + best->data_len);
+      return n > 0 && static_cast<size_t>(n) < kMax;
+    }
+  }
+  size_t n = strlen(rel);
+  if (n >= kMax) return false;
+  memcpy(guest_out, rel, n + 1);
+  return true;
+}
 
 void set_shm_parent(const char* dir) {
   char abs[kMax];
@@ -130,6 +174,7 @@ int chdir(const char* guest) {
 
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out,
             const char* base) {
+  if (!guest) return darwin::EFAULT_;
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);
@@ -196,8 +241,17 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
     else { olen = saved; out[olen] = 0; if (olen == 0) { out[0] = '/'; out[1] = 0; olen = 1; } }
   }
   if (guest_out) memcpy(guest_out, out, olen + 1);
-  // Device nodes are the host's (null, zero, random, urandom, tty, ...).
+  // Device nodes are the host's (null, zero, random, urandom, tty, ptmx, ...).
+  // Map Darwin PTY slave names (/dev/ttysNNN) to Linux devpts (/dev/pts/N).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
+    if (strncmp(out, "/dev/ttys", 9) == 0 && out[9] >= '0' && out[9] <= '9') {
+      char* end = nullptr;
+      unsigned long n = strtoul(out + 9, &end, 10);
+      if (end && *end == 0) {
+        snprintf(host_out, kMax, "/dev/pts/%lu", n);
+        return 0;
+      }
+    }
     memcpy(host_out, out, olen + 1);
     return 0;
   }

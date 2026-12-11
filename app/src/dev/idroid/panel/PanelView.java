@@ -13,13 +13,18 @@ import android.graphics.RectF;
 import android.os.Build;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.InputType;
 import android.view.Choreographer;
 import android.view.Display;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 
 import java.nio.ByteBuffer;
 import java.util.Collections;
@@ -142,6 +147,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean failed;  // the boot ended: the word and its reason are the screen, and the layer is hidden
     private final Object drawLock = new Object();  // one drawing at a time: the link's thread, the main one, a boot's
     private PanelLink link;
+    private MacInput macInput;
 
     private final BootAnimation animation = new BootAnimation();
     private long downSince = SystemClock.uptimeMillis();  // guarded by lock; when iOS was last seen missing
@@ -193,6 +199,101 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void setLink(PanelLink link) {
         synchronized (lock) { this.link = link; }
         onConnection(link, false);
+    }
+
+    void setMacInput(MacInput mac) {
+        this.macInput = mac;
+        boolean enable = mac != null;
+        setFocusable(enable);
+        setFocusableInTouchMode(enable);
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return macInput != null;
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        if (macInput == null) return super.onCreateInputConnection(outAttrs);
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_ACTION_NONE;
+        return new BaseInputConnection(this, false) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                MacInput m = macInput;
+                PanelLink l = link;
+                if (m != null && l != null && text != null && text.length() > 0) {
+                    boostDisplayMode();
+                    m.commitText(l, text);
+                }
+                return true;
+            }
+
+            @Override
+            public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                MacInput m = macInput;
+                PanelLink l = link;
+                if (m != null && l != null) {
+                    boostDisplayMode();
+                    for (int i = 0; i < beforeLength; ++i) m.tapHidKey(l, 0x2A);
+                    for (int i = 0; i < afterLength; ++i) m.tapHidKey(l, 0x4C);
+                }
+                return true;
+            }
+
+            @Override
+            public boolean performEditorAction(int editorAction) {
+                MacInput m = macInput;
+                PanelLink l = link;
+                if (m != null && l != null) {
+                    boostDisplayMode();
+                    m.tapHidKey(l, 0x28);  // Return / Enter
+                }
+                return true;
+            }
+
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                MacInput m = macInput;
+                PanelLink l = link;
+                if (m != null && l != null) {
+                    boostDisplayMode();
+                    int action = event.getAction();
+                    if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
+                        int hid = MacInput.hidForKeyCode(event.getKeyCode());
+                        if (hid != 0) {
+                            boolean down = action == KeyEvent.ACTION_DOWN;
+                            if (down) l.key(0x07, hid, true);
+                            else {
+                                l.key(0x07, hid, false);
+                                if (hid < 0xE0 || hid > 0xE7) m.consumeOneShotModifiers(l);
+                            }
+                            return true;
+                        }
+                        if (action == KeyEvent.ACTION_DOWN) {
+                            int ch = event.getUnicodeChar();
+                            if (ch > 0 && ch < 128) {
+                                m.commitText(l, String.valueOf((char) ch));
+                                return true;
+                            }
+                        }
+                    } else if (action == KeyEvent.ACTION_MULTIPLE) {
+                        @SuppressWarnings("deprecation")
+                        String chars = event.getCharacters();
+                        if (chars != null && !chars.isEmpty()) {
+                            m.commitText(l, chars);
+                            return true;
+                        }
+                    }
+                }
+                return super.sendKeyEvent(event);
+            }
+        };
     }
 
     void setLayoutListener(LayoutListener listener) {
@@ -841,7 +942,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (isConnected) postDelayed(() -> { draw(); keepMoving(); }, readyAtLatest);
         if (!isConnected) {
             java.util.Arrays.fill(pointerOfFinger, -1);
-            post(this::cancelPendingKeys);
+            post(() -> {
+                cancelPendingKeys();
+                if (macInput != null) macInput.onDisconnected();
+            });
         }
         draw();
         post(this::keepMoving);
@@ -1123,6 +1227,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 refreshGestureExclusion();
                 link.key(PanelLink.USAGE_POWER, false);
             }
+            return true;
+        }
+        if (macInput != null) {
+            RectF curScreen;
+            synchronized (lock) { curScreen = new RectF(screen); }
+            macInput.onTouchEvent(e, curScreen, link);
             return true;
         }
         switch (action) {

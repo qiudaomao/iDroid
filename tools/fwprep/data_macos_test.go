@@ -50,6 +50,19 @@ func TestPrepareMacOSData(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	mustMkdir("System/Library/LaunchAgents")
+	if err := writePlist(filepath.Join(root, "System/Library/LaunchAgents/com.apple.liveactivitiesd.plist"), map[string]any{
+		"Label":        "com.apple.liveactivitiesd",
+		"MachServices": map[string]any{"com.apple.sessionservices": true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/LaunchAgents/com.apple.MenuBarAgent.plist"), map[string]any{
+		"Label":     "com.apple.MenuBarAgent",
+		"RunAtLoad": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	mustMkdir("System/Library/xpc")
 	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"), map[string]any{
 		"LaunchDaemons": map[string]any{
@@ -154,5 +167,11 @@ func TestPrepareMacOSData(t *testing.T) {
 	le, _ := uea["LaunchEvents"].(map[string]any)
 	if le["com.apple.notifyd.matching"] == nil {
 		t.Errorf("UserEventAgent-System should preserve com.apple.notifyd.matching subscriber")
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.liveactivitiesd.plist")); !os.IsNotExist(err) {
+		t.Errorf("liveactivitiesd plist should be removed from LaunchAgents")
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.MenuBarAgent.plist")); err != nil {
+		t.Errorf("MenuBarAgent plist should be kept in LaunchAgents: %v", err)
 	}
 }

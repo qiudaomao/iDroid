@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Sat, 12 Dec 2026 06:47:50 +0800
+Subject: [PATCH] Use two-subpass own-inputs form for single-colour passes on
+ Adreno
+
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/render_pass.rs       | 8 ++++----
+ crates/metal2vulkan-runtime/src/tests/render_pass.rs | 7 +++++--
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 41b5a11b526e351b001668dff092a9a9d1244ed7..62bf90aafa55a3282fa8e6785b1274b30b5ba1a8 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -10,8 +10,8 @@
+ //!   input attachment of the same index too, in the general layout, the one Vulkan leaves a colour
+ //!   and input attachment of one subpass (`VUID-VkSubpassDescription2-layout-02528`), and depends
+ //!   on itself, from colour attachment writes to input attachment reads, by region, so a barrier
+-//!   may be recorded inside it. A single-sample pass of this form with two or more colour
+-//!   attachments prepends an empty subpass 0 that references the pass's attachments and feeds the
++//!   may be recorded inside it. A single-sample pass of this form with at least one colour
++//!   attachment prepends an empty subpass 0 that references the pass's attachments and feeds the
+ //!   drawing subpass (subpass 1) through a by-region dependency, so attachment loads complete in
+ //!   subpass 0 and tile-based renderers stay on their on-chip tile path across load and input
+ //!   attachment reads; single-sample passes carry no resolve attachments, so render pass
+@@ -193,7 +193,7 @@ impl Shape {
+     }
+ 
+     /// Whether this render pass object prepends an empty subpass 0 before its drawing subpass:
+-    /// a single-sample pass of the own inputs form with two or more colour attachments.
++    /// a single-sample pass of the own inputs form with at least one colour attachment.
+     ///
+     /// Single-sample passes have no resolve attachments, so a pipeline's compatibility object and
+     /// each pass's object keep identical attachment references across both subpasses (Vulkan 1.4,
+@@ -202,7 +202,7 @@ impl Shape {
+     /// path across load and `subpassLoad`.
+     pub(crate) fn two_subpasses(&self) -> bool {
+         self.inputs.is_some()
+-            && self.colors.iter().flatten().count() >= 2
++            && self.colors.iter().flatten().count() >= 1
+             && self.resolves.is_empty()
+             && self.depth_stencil_resolve.is_none()
+             && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 358c9a4514eb839ebf90c32297a83b2046d4f678..71450a66f63daa0de16a0b49886196aa8fbead3f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -66,7 +66,7 @@ fn the_no_inputs_form_takes_no_input() {
+ }
+ 
+ #[test]
+-fn single_sample_multi_colour_own_inputs_takes_two_subpasses() {
++fn single_sample_colour_own_inputs_takes_two_subpasses() {
+     let one = |colors: &[vk::Format]| Form {
+         colors: colors.to_vec(),
+         planes: 0,
+@@ -74,12 +74,15 @@ fn single_sample_multi_colour_own_inputs_takes_two_subpasses() {
+         stencil: D,
+         samples: vk::SampleCountFlags::TYPE_1,
+     };
++    let single = Shape::of(&one(&[A]), true);
++    assert!(single.two_subpasses());
++    assert!(single.resumed().two_subpasses());
+     let multi = Shape::of(&one(&[A, B]), true);
+     assert!(multi.two_subpasses());
+     assert!(multi.resumed().two_subpasses());
+     assert!(Shape::of(&one(&[A, NONE, B]), true).two_subpasses());
+-    assert!(!Shape::of(&one(&[A]), true).two_subpasses());
+     assert!(!Shape::of(&one(&[]), true).two_subpasses());
++    assert!(!Shape::of(&one(&[A]), false).two_subpasses());
+     assert!(!Shape::of(&one(&[A, B]), false).two_subpasses());
+     assert!(!Shape::of(&form(&[A, B], 0, D, D), true).two_subpasses());
+ }

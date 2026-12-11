@@ -1290,7 +1290,7 @@ void swap_end(Swap swap) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
     if (swap.waits.empty() && swap.signals.empty()) {
       hold.unlock();
-      if (swap.surface) present(swap.id, swap.surface);
+      if (swap.surface) present(swap.id, swap.surface, trap::is_macos() && gpu::present());
       return;
     }
     g_swaps.clear();
@@ -1364,6 +1364,7 @@ struct HidService {
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 bool g_ringer_on = true;         // the switch's position: at ring until the host says otherwise
+uint64_t g_hid_system_shmem = 0;  // IOHIDSystem kIOHIDGlobalMemory (EvOffsets + EvGlobals)
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool down; int source; float x, y; } g_pointer;
 
@@ -1405,7 +1406,7 @@ uint64_t mach_time_of(uint64_t& floor, uint64_t host_ns) {
     // An app that was held up hands on what it has late: a quarter of a second is believed.
     if (host_ns <= now_ns && now_ns - host_ns < 250000000ull) at -= (now_ns - host_ns) * rate / 1000000000ull;
   }
-  if (at < floor) at = floor;
+  if (at <= floor) at = floor + 1;
   floor = at;
   return at;
 }
@@ -1504,7 +1505,34 @@ struct HidPointerEventData {  // IOHIDPointerEventData, 48 bytes
 };
 static_assert(sizeof(HidPointerEventData) == 48);
 
+// Axis-based HID events (Scroll = 6, Scale = 7) use 32-bit 16.16 signed IOFixed coordinates
+// in the IOHIDEventQueue wire format (IOHIDEventCreateWithBytesInternal).
+struct HidAxisEventData {  // IOHIDAxisEventData / IOHIDScrollEventData / IOHIDScaleEventData, 28 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;  // 16.16 fixed point (IOFixed)
+};
+static_assert(sizeof(HidAxisEventData) == 28);
+
+// Swipe-based HID events (NavigationSwipe = 16, DockSwipe = 23) also use 32-bit 16.16 IOFixed.
+struct HidSwipeEventData {  // IOHIDSwipeEventData / IOHIDDockSwipeEventData, 40 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;  // 16.16 fixed point
+  uint32_t swipe_mask;
+  uint16_t gesture_motion;
+  uint16_t flavor;
+  int32_t progress;  // 16.16 fixed point
+};
+static_assert(sizeof(HidSwipeEventData) == 40);
+
 constexpr uint32_t kHidOptAbsolute = 1;
+
+int32_t to_iofixed(double v) {
+  if (v > 32767.0) v = 32767.0;
+  if (v < -32767.0) v = -32767.0;
+  return static_cast<int32_t>(v * 65536.0 + (v >= 0 ? 0.5 : -0.5));
+}
 
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
@@ -1812,20 +1840,20 @@ void motion_properties(int node, const Request& rq) {
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
 }
 
-// Desktop pointer (macOS): translates host touch/pointer samples into absolute
-// IOHIDPointerEventData events (moving the cursor to (x, y) before pressing on down).
-void pointer_emit(HidService& d, double x, double y, uint32_t buttons, uint64_t time_ns) {
+// Desktop pointer (macOS): emits absolute (0..1) or relative IOHIDPointerEventData events.
+void pointer_emit(HidService& d, double x, double y, uint32_t buttons, bool absolute, uint64_t time_ns) {
   struct {
     HidEventHeader h;
     HidPointerEventData e;
   } __attribute__((packed)) q{};
+  const uint32_t opt = absolute ? kHidOptAbsolute : 0u;
   q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
-  q.h.options = kHidOptAbsolute;
+  q.h.options = opt;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 17;  // kIOHIDEventTypePointer
-  q.e.options = kHidOptAbsolute;
+  q.e.options = opt;
   q.e.x = x;
   q.e.y = y;
   q.e.button_mask = buttons;
@@ -1841,28 +1869,151 @@ void pointer_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, 
   const uint32_t btn = finger == 1 ? 2u : 1u;  // primary = left button, second finger = right click
   if (phase == 0) {
     // Move cursor to target location first, then press button so hit-testing lands accurately.
-    pointer_emit(d, cx, cy, 0, time_ns);
+    pointer_emit(d, cx, cy, 0, true, time_ns);
     g_pointer.down = true;
-    pointer_emit(d, cx, cy, btn, time_ns);
+    pointer_emit(d, cx, cy, btn, true, time_ns);
   } else if (phase == 1) {
-    pointer_emit(d, cx, cy, g_pointer.down ? btn : 0u, time_ns);
+    pointer_emit(d, cx, cy, g_pointer.down ? btn : 0u, true, time_ns);
   } else {
     g_pointer.down = false;
-    pointer_emit(d, cx, cy, 0, time_ns);
+    pointer_emit(d, cx, cy, 0, true, time_ns);
+  }
+}
+
+void pointer_event_from_host(HidService& d, uint32_t flags, uint32_t buttons, float x, float y, uint64_t time_ns) {
+  const bool abs = (flags & 1u) != 0;
+  if (abs) {
+    const float cx = x < 0 ? 0 : x > 1 ? 1 : x;
+    const float cy = y < 0 ? 0 : y > 1 ? 1 : y;
+    g_pointer.x = cx;
+    g_pointer.y = cy;
+    g_pointer.down = buttons != 0;
+    pointer_emit(d, cx, cy, buttons, true, time_ns);
+  } else {
+    g_pointer.down = buttons != 0;
+    pointer_emit(d, x, y, buttons, false, time_ns);
+  }
+}
+
+// Helper: builds the parent Digitizer Hand collection event expected by SkyLight's
+// EventHelper::get_dockswipe_child_event / get_STR_child_event / get_digitizer_scroll_child_event.
+HidDigitizerEventData gesture_parent_hand(uint32_t phase, uint32_t* hdr_options) {
+  constexpr uint32_t kOptRange = 1u << 16, kOptTouch = 1u << 17;
+  const bool active = phase != 4 && phase != 8;  // not Ended / Cancelled
+  const uint32_t opt = kHidOptAbsolute | (active ? (kOptRange | kOptTouch) : 0u);
+  if (hdr_options) *hdr_options = opt;
+  HidDigitizerEventData hand{};
+  hand.size = sizeof hand;
+  hand.type = 11;  // kIOHIDEventTypeDigitizer
+  hand.options = opt;
+  hand.x = g_pointer.x;
+  hand.y = g_pointer.y;
+  hand.transducer_type = 3;  // Hand
+  hand.event_mask = active ? 2u : 0u;
+  return hand;
+}
+
+void scroll_from_host(HidService& d, uint32_t phase, uint32_t flags, float dx, float dy, uint64_t time_ns) {
+  constexpr uint32_t kOptIsPixelUnits = 1u << 16;  // kIOHIDEventOptionIsPixelUnits
+  const uint32_t scroll_opt = ((flags & 1u) ? kOptIsPixelUnits : 0u) | ((phase & 0xffu) << 24);
+  // Emit top-level kIOHIDEventTypeScroll so IOHIDNXEventTranslatorSessionFilter translates
+  // it into a continuous NX_SCROLLWHEELEVENT with scroll phase for WindowServer.
+  struct {
+    HidEventHeader h;
+    HidAxisEventData e;
+  } __attribute__((packed)) q{};
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
+  q.h.sender = g_nodes[d.node].id;
+  q.h.options = scroll_opt;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 6;  // kIOHIDEventTypeScroll
+  q.e.options = scroll_opt;
+  q.e.x = to_iofixed(dx);
+  q.e.y = to_iofixed(dy);
+  hid_enqueue(d, &q, sizeof q);
+}
+
+void gesture_from_host(HidService& d, uint32_t kind, uint32_t phase, uint32_t mask, uint32_t motion,
+                       float vx, float vy, uint64_t time_ns) {
+  const uint64_t ts = mach_time_of(d.input_time, time_ns);
+  const uint64_t sender = g_nodes[d.node].id;
+  uint32_t p_opt = 0;
+  HidDigitizerEventData parent = gesture_parent_hand(phase, &p_opt);
+  if (kind == 1) {  // Scale (2-finger pinch magnify)
+    struct {
+      HidEventHeader h0;
+      HidDigitizerEventData parent;
+      HidEventHeader h1;
+      HidAxisEventData child;
+    } __attribute__((packed)) q{};
+    const uint32_t c_opt = (phase & 0xffu) << 24;
+    q.h0.timestamp = ts;
+    q.h0.sender = sender;
+    q.h0.options = p_opt;
+    q.h0.event_count = 2;
+    q.parent = parent;
+    q.h1.timestamp = ts;
+    q.h1.sender = sender;
+    q.h1.options = c_opt;
+    q.h1.event_count = 2;
+    q.child.size = sizeof q.child;
+    q.child.type = 7;  // kIOHIDEventTypeScale
+    q.child.options = c_opt;
+    q.child.depth = 1;
+    // SkyLight's hid_translation_state_append_scale_event reads field 0x70002 (Scale.z).
+    q.child.z = to_iofixed(vx);
+    hid_enqueue(d, &q, sizeof q);
+  } else if (kind == 2 || kind == 3) {  // DockSwipe (23) / NavigationSwipe (16)
+    struct {
+      HidEventHeader h0;
+      HidDigitizerEventData parent;
+      HidEventHeader h1;
+      HidSwipeEventData child;
+    } __attribute__((packed)) q{};
+    const uint32_t base_opt = 0x240u;  // matches IOHIDEventCreateDockSwipeEvent default flags
+    const uint32_t c_opt = base_opt | ((phase & 0xffu) << 24);
+    q.h0.timestamp = ts;
+    q.h0.sender = sender;
+    q.h0.options = p_opt;
+    q.h0.event_count = 2;
+    q.parent = parent;
+    q.h1.timestamp = ts;
+    q.h1.sender = sender;
+    q.h1.options = base_opt;
+    q.h1.event_count = 2;
+    q.child.size = sizeof q.child;
+    q.child.type = kind == 2 ? 23u : 16u;
+    q.child.options = c_opt;
+    q.child.depth = 1;
+    q.child.x = motion == 1 ? to_iofixed(vy) : 0;
+    q.child.y = motion == 2 ? to_iofixed(vy) : 0;
+    q.child.z = to_iofixed(1.0);
+    q.child.swipe_mask = mask;
+    q.child.gesture_motion = static_cast<uint16_t>(motion);
+    q.child.flavor = static_cast<uint16_t>(kind == 2 ? 3 : 5);
+    q.child.progress = to_iofixed(vx);
+    hid_enqueue(d, &q, sizeof q);
   }
 }
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
-  if (in.kind == hostlink::Input::kTouch || in.kind == hostlink::Input::kDisconnected) {
+  if (in.kind == hostlink::Input::kDisconnected) {
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
-      if (in.kind == hostlink::Input::kDisconnected) {
-        for (uint32_t i = 0; i < 5; ++i) {
-          auto& f = g_fingers[i];
-          if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
-        }
-        return;
+      for (uint32_t i = 0; i < 5; ++i) {
+        auto& f = g_fingers[i];
+        if (f.down && f.source == in.source) touch_from_host(*d, i, 3, f.x, f.y, 0);
       }
+    }
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsageMouse)) {
+      if (g_pointer.down && g_pointer.source == in.source)
+        pointer_event_from_host(*p, 1, 0, g_pointer.x, g_pointer.y, 0);
+    }
+    return;
+  }
+  if (in.kind == hostlink::Input::kTouch) {
+    if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       if (in.a >= 5) return;
       auto& f = g_fingers[in.a];
       if (in.b == 0) {
@@ -1874,15 +2025,23 @@ void input_from_host(const hostlink::Input& in) {
       return;
     }
     if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsageMouse)) {
-      if (in.kind == hostlink::Input::kDisconnected) {
-        if (g_pointer.down && g_pointer.source == in.source)
-          pointer_from_host(*p, 0, 3, g_pointer.x, g_pointer.y, 0);
-        return;
-      }
       if (in.a > 1) return;
       if (in.b == 0) g_pointer.source = in.source;
       else if (g_pointer.source != in.source) return;
       pointer_from_host(*p, in.a, in.b, in.x, in.y, in.time_ns);
+    }
+  } else if (in.kind == hostlink::Input::kPointer) {
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsageMouse)) {
+      g_pointer.source = in.source;
+      pointer_event_from_host(*p, in.a, in.b, in.x, in.y, in.time_ns);
+    }
+  } else if (in.kind == hostlink::Input::kScroll) {
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsageMouse)) {
+      scroll_from_host(*p, in.a, in.b, in.x, in.y, in.time_ns);
+    }
+  } else if (in.kind == hostlink::Input::kGesture) {
+    if (HidService* p = hid_service_for(kUsagePageGenericDesktop, kUsageMouse)) {
+      gesture_from_host(*p, in.a & 0xffffu, in.a >> 16, in.b & 0xffffu, in.b >> 16, in.x, in.y, in.time_ns);
     }
   } else if (in.kind == hostlink::Input::kKey && in.a == (kUsagePageTelephony << 16 | kUsageRinger)) {
     g_ringer_on = in.b != 0;
@@ -2364,6 +2523,37 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kFastPathBytes);
         return true;
       }
+      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+          g_nodes[g_conns[rq.kobj_data].node].cls == "IOHIDSystem" && mem_type == 0) {
+        // kIOHIDGlobalMemory: EvOffsets followed by EvGlobals (IOHIDShared.h ABI).
+        // WindowServer maps this on startup to initialize evg_shmem; without it,
+        // _EVGSetMouseLocation skips scaling cursor coordinates to 24.8 fixed point
+        // while still dividing by 256, collapsing all pointer hits into (0, 0).
+        constexpr uint64_t kEvOffsetsSize = 8;
+        constexpr uint64_t kEvGlobalsSize = 23264;
+        constexpr uint64_t kEvShmemBytes = 0x8000;  // 32 KiB (two 16 KiB pages)
+        std::lock_guard<std::mutex> hold(g_hid_lock);
+        if (!g_hid_system_shmem) {
+          uint64_t addr = 0;
+          if (vm::map_anon(&addr, kEvShmemBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          auto* base = reinterpret_cast<uint8_t*>(addr);
+          const int32_t ev_globals_off = static_cast<int32_t>(kEvOffsetsSize);
+          const int32_t ev_shmem_off = static_cast<int32_t>(kEvOffsetsSize + kEvGlobalsSize);
+          const int32_t version = 4;  // kIOHIDCurrentShmemVersion
+          const int32_t struct_size = static_cast<int32_t>(kEvGlobalsSize);
+          memcpy(base + 0, &ev_globals_off, 4);
+          memcpy(base + 4, &ev_shmem_off, 4);
+          memcpy(base + kEvOffsetsSize + 0x2c, &version, 4);
+          memcpy(base + kEvOffsetsSize + 0x30, &struct_size, 4);
+          g_hid_system_shmem = addr;
+        }
+        out.u64(g_hid_system_shmem);
+        out.u64(kEvShmemBytes);
+        return true;
+      }
       if (kind != Kobj::kIoConnect || rq.kobj_data >= g_conns.size() || mem_type != 0) {
         const char* cls = (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size())
                               ? g_nodes[g_conns[rq.kobj_data].node].cls.c_str()
@@ -2559,7 +2749,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       // fifty megabytes of log an hour at 120 frames a second.
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
-                               (cls == "IOSurfaceRoot" && selector == 58));
+                               (cls == "IOSurfaceRoot" && selector == 58) ||
+                               (cls == "IOHIDSystem" && selector == 3));
       if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;

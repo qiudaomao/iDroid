@@ -315,6 +315,48 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
+// On macOS, "/" (0x1000001) and "/System/Volumes/Data" (0x1000002) form an APFS
+// volume group whose synthesized device id is Data's fsid (0x1000002) unless
+// FSOPT_RETURN_REALDEV (0x200) is requested.
+int32_t effective_fsid(const Mount& mnt, bool real_dev = false) {
+  if (is_macos() && !real_dev && mnt.fsid == 0x1000001) return 0x1000002;
+  return mnt.fsid;
+}
+
+uint64_t parent_objid(const Mount& mnt, const char* guest_path, bool vol_root, uint64_t self_ino) {
+  if (vol_root) return is_macos() ? self_ino : 1;
+  size_t len = strlen(guest_path);
+  while (len > 1 && guest_path[len - 1] == '/') --len;
+  if (len <= 1) return is_macos() ? 2 : 1;
+  const char* slash = nullptr;
+  for (size_t i = len; i > 0; --i) {
+    if (guest_path[i - 1] == '/') {
+      slash = guest_path + (i - 1);
+      break;
+    }
+  }
+  char pguest[path::kMax];
+  if (!slash || slash == guest_path) {
+    pguest[0] = '/';
+    pguest[1] = 0;
+  } else {
+    size_t plen = static_cast<size_t>(slash - guest_path);
+    if (plen >= sizeof pguest) return 2;
+    memcpy(pguest, guest_path, plen);
+    pguest[plen] = 0;
+  }
+  if (strcmp(pguest, "/") == 0) return 2;
+  if (!is_macos() && strcmp(pguest, mnt.on) == 0) return 2;
+  char phost[path::kMax];
+  if (path::resolve(pguest, true, phost) != 0) return 2;
+  const Mount& pmnt = mount_of_resolved(phost, pguest);
+  if (!is_macos() && pmnt.fsid != mnt.fsid) return 2;
+  struct stat pst;
+  if (lstat(phost, &pst) != 0) return 2;
+  fs_remember_path(effective_fsid(pmnt), pst.st_ino, pguest);
+  return pst.st_ino;
+}
+
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
@@ -366,28 +408,37 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // its four bytes stay counted in the fixed part (XNU's attr_pack_common).
   const bool error_packed = (rc & 0x20000000u) && (!returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
   if (returned) {
-    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, 0};
+    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv & ~0x80000000u, rd, rf, 0};
     o.put(set, 20);
   }
   if (error_packed) o.put32(0);
+  bool is_root = strcmp(guest_path, "/") == 0 || !guest_path[0];
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
+  if (is_macos() && is_root) name = "Macintosh HD";
   const Mount& mnt = mount_of_resolved(host_path, guest_path);
-  // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
-  // through parent ids until they meet it.
-  bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
-  if (vol_root) st.st_ino = 2;
+  // A volume's root directory is object 2 (its parent 1 on iOS, or itself on macOS), as on
+  // APFS: callers walk up through parent ids or check DIR_MNTSTATUS_MNTPOINT until they meet
+  // it. On macOS APFS volume groups, "/" owns object 2 while "/System/Volumes/Data" keeps
+  // its distinct inode so fsgetpath(Data_fsid, 2) resolves to "/" just as on XNU.
+  bool vol_root = strcmp(guest_path, mnt.on) == 0 || is_root;
+  bool is_mac_data_root = is_macos() && strcmp(guest_path, "/System/Volumes/Data") == 0;
+  int32_t out_fsid = effective_fsid(mnt, (options & 0x200 /*FSOPT_RETURN_REALDEV*/) != 0);
+  if (vol_root && !is_mac_data_root) st.st_ino = 2;
+  else fs_remember_path(effective_fsid(mnt), st.st_ino, guest_path);
+  uint64_t par_ino = (rc & (0x80u | 0x4000000u)) ? parent_objid(mnt, guest_path, vol_root, st.st_ino)
+                                                 : (vol_root ? (is_macos() ? st.st_ino : 1) : 2);
   auto ts = [&](const struct timespec& t) { int64_t v[2] = {t.tv_sec, t.tv_nsec}; o.put(v, 16); };
   for (int b = 0; b < 31; ++b) {
     if (!(rc & (1u << b))) continue;
     switch (1u << b) {
       case 0x1: o.ref(name, static_cast<uint32_t>(strlen(name) + 1)); break;
-      case 0x2: o.put32(static_cast<uint32_t>(mnt.fsid)); break;  // DEVID: the fsid's first word
-      case 0x4: { int32_t f[2] = {mnt.fsid, 0x1a}; o.put(f, 8); break; }
+      case 0x2: o.put32(static_cast<uint32_t>(out_fsid)); break;  // DEVID: the fsid's first word
+      case 0x4: { int32_t f[2] = {out_fsid, 0x1a}; o.put(f, 8); break; }
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
-      case 0x80: o.put64(vol_root ? 1 : 2); break;
+      case 0x80: o.put64(par_ino); break;
       case 0x100: o.put32(0); break;
       case 0x200: ts(st.st_ctim); break;
       case 0x400: ts(st.st_mtim); break;
@@ -399,12 +450,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
       case 0x40000: o.put32(d::get_guest_flags(host_path, fd, !(options & 1))); break;
-      case 0x80000: case 0x100000: o.put32(0); break;
+      case 0x80000: o.put32(1); break;          // ATTR_CMN_GEN_COUNT (nonzero on APFS)
+      case 0x100000: o.put32(0); break;         // ATTR_CMN_DOCUMENT_ID
       case 0x200000: o.put32(7); break;  // user access: R|W|X
       case 0x400000: o.ref("", 0); break;
       case 0x800000: case 0x1000000: { uint8_t z[16] = {}; o.put(z, 16); break; }
       case 0x2000000: o.put64(st.st_ino); break;
-      case 0x4000000: o.put64(vol_root ? 1 : 2); break;
+      case 0x4000000: o.put64(par_ino); break;
       case 0x8000000: o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1)); break;
       case 0x10000000: ts(st.st_ctim); break;
       case 0x20000000: break;  // placed first, above
@@ -432,11 +484,21 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x4: o.put64(total); break;
         case 0x8: o.put64(freeb); break;
         case 0x10: o.put64(avail); break;
+        case 0x800000: o.put64(total - freeb); break;  // SPACEUSED
         case 0x20: case 0x40: o.put64(4096); break;
         case 0x80: o.put32(1 << 20); break;
         case 0x100: case 0x200: case 0x400: case 0x800: o.put32(0); break;
         case 0x1000: o.ref(mnt.on, static_cast<uint32_t>(strlen(mnt.on) + 1)); break;
-        case 0x2000: o.ref("Data", 5); break;
+        case 0x2000: {
+          const char* vn = "Data";
+          if (is_macos()) {
+            if (strcmp(mnt.on, "/") == 0) vn = "Macintosh HD";
+            else if (strcmp(mnt.on, "/System/Volumes/Data") == 0) vn = "Macintosh HD - Data";
+            else if (const char* sl = strrchr(mnt.on, '/'); sl && sl[1]) vn = sl + 1;
+          }
+          o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
+          break;
+        }
         case 0x4000: o.put32(mnt.flags); break;
         case 0x8000: o.ref(mnt.from, static_cast<uint32_t>(strlen(mnt.from) + 1)); break;
         case 0x10000: o.put64(0); break;
@@ -460,18 +522,17 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         }
         case 0x40000: { uint8_t u[16] = {static_cast<uint8_t>(mnt.fsid)}; o.put(u, 16); break; }
         case 0x80000: o.put32((is_macos() && strcmp(mnt.on, "/System/Volumes/Data") == 0) ? 1u : 0u); break;  // MOUNTEXTFLAGS
-        case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
-        case 0x200000: o.put32(0); break;                // FSSUBTYPE
-        case 0x400000: o.put32(0); break;                // OWNER: root
-        case 0x800000: o.put64(total - freeb); break;    // SPACEUSED
         case 0x10000000: case 0x20000000: o.put64(0); break;  // QUOTA_SIZE, RESERVED_SIZE
         case 0x40000000: {
           // ATTRIBUTES: valid then native attribute sets (common, vol, dir, file, fork)
-          uint32_t sets[10] = {kCmnKnown, vol_known, kDirKnown, kFileKnown, 0,
-                               kCmnKnown, vol_known, kDirKnown, kFileKnown, 0};
+          uint32_t sets[10] = {kCmnKnown, vol_known & ~0x80000000u, kDirKnown, kFileKnown, 0,
+                               kCmnKnown, vol_known & ~0x80000000u, kDirKnown, kFileKnown, 0};
           o.put(sets, 40);
           break;
         }
+        case 0x100000: o.ref("apfs", 5); break;          // FSTYPENAME
+        case 0x200000: o.put32(0); break;                // FSSUBTYPE
+        case 0x400000: o.put32(0); break;                // OWNER: root
       }
     }
   }
@@ -490,7 +551,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           o.put32(n);
           break;
         }
-        case 0x4: o.put32(0); break;
+        case 0x4: o.put32(vol_root ? 1u : 0u); break;  // DIR_MNTSTATUS_MNTPOINT
         case 0x8: o.put64(static_cast<uint64_t>(st.st_blocks) * 512); break;
         case 0x10: o.put32(4096); break;
         case 0x20: o.put64(static_cast<uint64_t>(st.st_size)); break;
@@ -516,7 +577,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     }
   }
   uint32_t total = o.var;
-  if (o.overflow && !(options & 0x8 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
+  if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
   if (size >= 4) memcpy(gp<uint8_t>(buf), &total, 4);
   return Sys::ok();
 }
@@ -726,7 +787,103 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   return Sys::ok();
 }
 
+// ---- shared (fsid, ino) -> guest path cache (for fsgetpath / openbyid_np) ---------------
+
+struct InoEntry {
+  int32_t fsid;
+  uint32_t gen;
+  uint64_t ino;
+  char path[384];
+};
+
+constexpr uint32_t kInoSets = 1024;
+constexpr uint32_t kInoWays = 4;
+
+struct InoCache {
+  shm::Lock lock;
+  uint32_t clock;
+  InoEntry entries[kInoSets * kInoWays];
+};
+
+InoCache* g_ino_cache = nullptr;
+
+int32_t ino_cache_fsid(int32_t fsid) {
+  // All APFS volumes in the guest share one underlying host filesystem (globally unique
+  // st_ino), and macOS APFS volume groups query System volume inodes through Data's fsid.
+  if ((fsid & ~0xf) == 0x1000000) return 0x1000000;
+  return fsid;
+}
+
+uint32_t ino_set(int32_t fsid, uint64_t ino) {
+  uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(fsid)) * 11400714819323198485ULL) ^
+               (ino * 14029467366897019727ULL);
+  return static_cast<uint32_t>((h ^ (h >> 32)) & (kInoSets - 1));
+}
+
+bool is_data_vol_prefix(const char* p) {
+  return strncmp(p, "/System/Volumes/Data/", 21) == 0;
+}
+
 }  // namespace
+
+void fs_init() {
+  g_ino_cache = shm::make<InoCache>();
+}
+
+void fs_remember_path(int32_t fsid, uint64_t ino, const char* guest_path) {
+  if (!g_ino_cache || fsid <= 0 || fsid == 0x2000002 || ino == 0 || ino == 2 || !guest_path ||
+      guest_path[0] != '/')
+    return;
+  fsid = ino_cache_fsid(fsid);
+  size_t len = strlen(guest_path);
+  while (len > 1 && guest_path[len - 1] == '/') --len;
+  if (len == 0 || len >= sizeof(InoEntry::path)) return;
+  InoEntry* set = g_ino_cache->entries + ino_set(fsid, ino) * kInoWays;
+  shm::Hold h(g_ino_cache->lock);
+  uint32_t now = ++g_ino_cache->clock;
+  int victim = 0;
+  uint32_t oldest = UINT32_MAX;
+  for (uint32_t w = 0; w < kInoWays; ++w) {
+    if (set[w].fsid == fsid && set[w].ino == ino) {
+      set[w].gen = now;
+      // Preserve canonical firmlink guest paths (e.g. /Users/idroid) over /System/Volumes/Data/...
+      if (!is_data_vol_prefix(guest_path) || is_data_vol_prefix(set[w].path)) {
+        memcpy(set[w].path, guest_path, len);
+        set[w].path[len] = 0;
+      }
+      return;
+    }
+    if (set[w].ino == 0) {
+      victim = static_cast<int>(w);
+      oldest = 0;
+    } else if (oldest != 0 && set[w].gen < oldest) {
+      oldest = set[w].gen;
+      victim = static_cast<int>(w);
+    }
+  }
+  set[victim].fsid = fsid;
+  set[victim].ino = ino;
+  set[victim].gen = now;
+  memcpy(set[victim].path, guest_path, len);
+  set[victim].path[len] = 0;
+}
+
+bool fs_lookup_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (!g_ino_cache || fsid <= 0 || ino == 0 || !out || cap == 0) return false;
+  fsid = ino_cache_fsid(fsid);
+  InoEntry* set = g_ino_cache->entries + ino_set(fsid, ino) * kInoWays;
+  shm::Hold h(g_ino_cache->lock);
+  for (uint32_t w = 0; w < kInoWays; ++w) {
+    if (set[w].fsid == fsid && set[w].ino == ino && set[w].path[0]) {
+      size_t n = strlen(set[w].path) + 1;
+      if (n > cap) return false;
+      memcpy(out, set[w].path, n);
+      set[w].gen = ++g_ino_cache->clock;
+      return true;
+    }
+  }
+  return false;
+}
 
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).
@@ -742,7 +899,7 @@ int32_t volume_dev(const char* host_path) {
   size_t rl = strlen(path::root());
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl]))
-    return mount_of(host_path[rl] ? host_path + rl : "/").fsid;
+    return effective_fsid(mount_of(host_path[rl] ? host_path + rl : "/"));
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
   return -1;
 }

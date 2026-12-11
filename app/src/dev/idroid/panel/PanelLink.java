@@ -29,8 +29,18 @@ final class PanelLink {
     private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int SENSOR = 0x4E534449;       // 'IDSN'
     private static final int DEVICE_MOTION = 0x4D444449;  // 'IDDM'
+    private static final int POINTER = 0x54504449;      // 'IDPT'
+    private static final int SCROLL = 0x43534449;       // 'IDSC'
+    private static final int GESTURE = 0x53474449;      // 'IDGS'
 
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3;
+    static final int PTR_ABSOLUTE = 1;
+    static final int BTN_NONE = 0, BTN_LEFT = 1, BTN_RIGHT = 2, BTN_MIDDLE = 4;
+    static final int PHASE_NONE = 0, PHASE_BEGAN = 1, PHASE_CHANGED = 2, PHASE_ENDED = 4, PHASE_CANCELLED = 8;
+    static final int SCROLL_PIXEL = 1;
+    static final int GESTURE_SCALE = 1, GESTURE_DOCK_SWIPE = 2, GESTURE_NAV_SWIPE = 3;
+    static final int SWIPE_UP = 1, SWIPE_DOWN = 2, SWIPE_LEFT = 4, SWIPE_RIGHT = 8;
+    static final int MOTION_HORIZONTAL = 1, MOTION_VERTICAL = 2;
     /** HID consumer page usages of the phone's buttons. */
     static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
@@ -152,6 +162,25 @@ final class PanelLink {
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units: positive scrolls down. */
     void wheel(float turn) {
         send(packet(WHEEL).putFloat(turn).putInt(0).putInt(0).putInt(0));
+    }
+
+    synchronized void pointer(long nanos, int flags, int buttons, float x, float y) {
+        time(nanos);
+        send(packet(POINTER).putInt(flags).putInt(buttons).putFloat(x).putFloat(y));
+    }
+
+    synchronized void scroll(long nanos, int phase, int flags, float dx, float dy) {
+        time(nanos);
+        send(packet(SCROLL).putInt(phase).putInt(flags).putFloat(dx).putFloat(dy));
+    }
+
+    synchronized void gesture(long nanos, int kind, int phase, int mask, int motion, float vx, float vy) {
+        time(nanos);
+        send(packet(GESTURE)
+                .putInt((kind & 0xFFFF) | ((phase & 0xFFFF) << 16))
+                .putInt((mask & 0xFFFF) | ((motion & 0xFFFF) << 16))
+                .putFloat(vx)
+                .putFloat(vy));
     }
 
     private static ByteBuffer packet(int magic) {

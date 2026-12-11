@@ -97,11 +97,11 @@ const Entry kEntries[] = {
     {"kern.iossupportversion", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    // bluetoothd checks kern.hv_vmm_present to skip BlueTool hardware init and select its
-    // built-in APPLE_VIRTUAL (BTVCHciManager) controller (paired with transport-encoding 0x0a
-    // in kernel/iokit.cpp). Keep 0 for all other processes so physical-device behavior holds.
+    // Report a virtualized environment on macOS (so SkyLight / QuartzCore select 8-bit BGRA /
+    // RGBA16Float rather than 2-plane RGB10A8_2P_XR10) and for bluetoothd (so it selects its
+    // built-in APPLE_VIRTUAL controller paired with transport-encoding 0x0a in kernel/iokit.cpp).
     {"kern.hv_vmm_present", {0}, [] {
-       return i32(strcmp(idroid::g_exe_path, "/usr/sbin/bluetoothd") == 0 ? 1 : 0);
+       return i32(g_macos || strcmp(idroid::g_exe_path, "/usr/sbin/bluetoothd") == 0 ? 1 : 0);
      }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},

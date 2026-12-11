@@ -20,7 +20,9 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -48,6 +50,9 @@ public final class MainActivity extends Activity {
     private volatile long guestAt;   // when iOS's last came
     private PanelView panel;
     private FloatingNav floatingNav;
+    private MacInput macInput;
+    private MacControlsOverlay macOverlay;
+    private boolean imeVisible;
     private HomeReady homeReady;
     private OrientationLink orientationLink;
     private DisplayManager displayManager;
@@ -146,12 +151,55 @@ public final class MainActivity extends Activity {
                 displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
             }
             floatingNav = new FloatingNav(this, panel::pressHome, panel::pressAppSwitcher);
-            panel.setLayoutListener(floatingNav::setScreenBounds);
+            if (mac) {
+                macInput = new MacInput(this);
+                panel.setMacInput(macInput);
+                macOverlay = new MacControlsOverlay(this, new MacControlsOverlay.Callback() {
+                    @Override
+                    public void onToggleInputMode() {
+                        macInput.toggleMode(link);
+                        macOverlay.updateState(macInput);
+                        int msg = macInput.mode() == MacInput.Mode.TRACKPAD
+                                ? R.string.mac_mode_trackpad : R.string.mac_mode_direct_touch;
+                        Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+                    }
+
+                    @Override
+                    public void onToggleKeyboard() {
+                        toggleSoftKeyboard();
+                    }
+
+                    @Override
+                    public void onHideKeyboard() {
+                        hideSoftKeyboard();
+                    }
+
+                    @Override
+                    public void onTapKey(int hidUsage) {
+                        macInput.tapHidKey(link, hidUsage);
+                    }
+
+                    @Override
+                    public void onToggleModifier(int hidUsage) {
+                        macInput.cycleModifier(hidUsage, link);
+                    }
+                });
+                macInput.setModifierListener(() -> macOverlay.updateState(macInput));
+                macOverlay.updateState(macInput);
+            }
+            panel.setLayoutListener(s -> {
+                floatingNav.setScreenBounds(s);
+                if (macOverlay != null) macOverlay.setBounds(s);
+            });
             FrameLayout root = new FrameLayout(this);
             root.addView(panel, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             root.addView(floatingNav, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            if (macOverlay != null) {
+                root.addView(macOverlay, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            }
             root.setOnApplyWindowInsetsListener((v, insets) -> {
                 applyInsets(insets);
                 return insets;
@@ -184,11 +232,37 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A completed back with no left-edge gesture takes iOS Home, or leaves an empty panel. */
+    private void toggleSoftKeyboard() {
+        if (imeVisible) hideSoftKeyboard();
+        else showSoftKeyboard();
+    }
+
+    private void showSoftKeyboard() {
+        if (panel == null) return;
+        panel.requestFocus();
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.showSoftInput(panel, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    private void hideSoftKeyboard() {
+        if (panel == null) return;
+        if (macInput != null) macInput.releaseAllModifiers(link);
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(panel.getWindowToken(), 0);
+        applyImmersiveMode();
+    }
+
+    /** A completed back with no left-edge gesture hides the soft keyboard, takes iOS Home, or leaves an empty panel. */
     private void backWithoutGesture() {
+        if (imeVisible) {
+            hideSoftKeyboard();
+            return;
+        }
         if (panel.showsIos()) {
-            link.key(PanelLink.USAGE_HOME, true);
-            link.key(PanelLink.USAGE_HOME, false);
+            if (!mac) {
+                link.key(PanelLink.USAGE_HOME, true);
+                link.key(PanelLink.USAGE_HOME, false);
+            }
         } else {
             moveTaskToBack(true);
         }
@@ -204,6 +278,10 @@ public final class MainActivity extends Activity {
      * not known, so nothing is done rather than a Home that a swipe from the left did not ask for.
      */
     private void backUnseen() {
+        if (imeVisible) {
+            hideSoftKeyboard();
+            return;
+        }
         if (!panel.showsIos()) {
             moveTaskToBack(true);
             return;
@@ -290,12 +368,24 @@ public final class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_UP: usage = PanelLink.USAGE_VOLUME_UP; break;
             case KeyEvent.KEYCODE_VOLUME_DOWN: usage = PanelLink.USAGE_VOLUME_DOWN; break;
             default:
-                if (mac && link != null
-                        && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP)) {
-                    int hid = hidUsageForKeyCode(e.getKeyCode());
-                    if (hid != 0) {
-                        link.key(0x07, hid, e.getAction() == KeyEvent.ACTION_DOWN);
-                        return true;
+                if (mac && link != null) {
+                    if (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP) {
+                        int hid = MacInput.hidForKeyCode(e.getKeyCode());
+                        if (hid != 0) {
+                            boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+                            link.key(0x07, hid, down);
+                            if (!down && macInput != null && (hid < 0xE0 || hid > 0xE7)) {
+                                macInput.consumeOneShotModifiers(link);
+                            }
+                            return true;
+                        }
+                    } else if (e.getAction() == KeyEvent.ACTION_MULTIPLE && macInput != null) {
+                        @SuppressWarnings("deprecation")
+                        String chars = e.getCharacters();
+                        if (chars != null && !chars.isEmpty()) {
+                            macInput.commitText(link, chars);
+                            return true;
+                        }
                     }
                 }
                 return super.dispatchKeyEvent(e);
@@ -322,48 +412,6 @@ public final class MainActivity extends Activity {
                 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(attrs);
-    }
-
-    /** Maps common Android KeyEvent keycodes to USB HID Keyboard/Keypad (page 0x07) usages. */
-    private static int hidUsageForKeyCode(int keyCode) {
-        if (keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z)
-            return 0x04 + (keyCode - KeyEvent.KEYCODE_A);
-        if (keyCode >= KeyEvent.KEYCODE_1 && keyCode <= KeyEvent.KEYCODE_9)
-            return 0x1E + (keyCode - KeyEvent.KEYCODE_1);
-        switch (keyCode) {
-            case KeyEvent.KEYCODE_0: return 0x27;
-            case KeyEvent.KEYCODE_ENTER: return 0x28;
-            case KeyEvent.KEYCODE_ESCAPE: return 0x29;
-            case KeyEvent.KEYCODE_DEL: return 0x2A;
-            case KeyEvent.KEYCODE_TAB: return 0x2B;
-            case KeyEvent.KEYCODE_SPACE: return 0x2C;
-            case KeyEvent.KEYCODE_MINUS: return 0x2D;
-            case KeyEvent.KEYCODE_EQUALS: return 0x2E;
-            case KeyEvent.KEYCODE_LEFT_BRACKET: return 0x2F;
-            case KeyEvent.KEYCODE_RIGHT_BRACKET: return 0x30;
-            case KeyEvent.KEYCODE_BACKSLASH: return 0x31;
-            case KeyEvent.KEYCODE_SEMICOLON: return 0x33;
-            case KeyEvent.KEYCODE_APOSTROPHE: return 0x34;
-            case KeyEvent.KEYCODE_GRAVE: return 0x35;
-            case KeyEvent.KEYCODE_COMMA: return 0x36;
-            case KeyEvent.KEYCODE_PERIOD: return 0x37;
-            case KeyEvent.KEYCODE_SLASH: return 0x38;
-            case KeyEvent.KEYCODE_CAPS_LOCK: return 0x39;
-            case KeyEvent.KEYCODE_FORWARD_DEL: return 0x4C;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: return 0x4F;
-            case KeyEvent.KEYCODE_DPAD_LEFT: return 0x50;
-            case KeyEvent.KEYCODE_DPAD_DOWN: return 0x51;
-            case KeyEvent.KEYCODE_DPAD_UP: return 0x52;
-            case KeyEvent.KEYCODE_CTRL_LEFT: return 0xE0;
-            case KeyEvent.KEYCODE_SHIFT_LEFT: return 0xE1;
-            case KeyEvent.KEYCODE_ALT_LEFT: return 0xE2;
-            case KeyEvent.KEYCODE_META_LEFT: return 0xE3;
-            case KeyEvent.KEYCODE_CTRL_RIGHT: return 0xE4;
-            case KeyEvent.KEYCODE_SHIFT_RIGHT: return 0xE5;
-            case KeyEvent.KEYCODE_ALT_RIGHT: return 0xE6;
-            case KeyEvent.KEYCODE_META_RIGHT: return 0xE7;
-            default: return 0;
-        }
     }
 
     /** Re-hides system bars if they stay visible unexpectedly, without fighting transient peeks or IME. */
@@ -480,12 +528,24 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30) {
             Insets cutout = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout());
             floatingNav.setCutoutInsets(cutout.top, cutout.left, cutout.right);
+            Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            boolean wasIme = imeVisible;
+            imeVisible = ime.bottom > 0;
+            if (macOverlay != null) {
+                macOverlay.setCutoutInsets(cutout.top, cutout.left, cutout.right);
+                macOverlay.setImeBottom(ime.bottom);
+            }
+            if (wasIme && !imeVisible) {
+                if (macInput != null) macInput.releaseAllModifiers(link);
+                applyImmersiveMode();
+            }
         } else if (Build.VERSION.SDK_INT >= 28) {
             DisplayCutout dc = insets.getDisplayCutout();
             int cTop = dc != null ? dc.getSafeInsetTop() : 0;
             int cLeft = dc != null ? dc.getSafeInsetLeft() : 0;
             int cRight = dc != null ? dc.getSafeInsetRight() : 0;
             floatingNav.setCutoutInsets(cTop, cLeft, cRight);
+            if (macOverlay != null) macOverlay.setCutoutInsets(cTop, cLeft, cRight);
         }
     }
 
@@ -661,6 +721,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         orientHandler.removeCallbacks(delayedOrientSync);
+        if (macInput != null) macInput.releaseAllModifiers(link);
         if (displayManager != null) displayManager.unregisterDisplayListener(displayListener);
         if (orientationLink != null) orientationLink.stop();
         if (camera != null) { camera.close(); camera = null; }

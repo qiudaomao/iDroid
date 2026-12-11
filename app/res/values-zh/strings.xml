@@ -131,6 +131,7 @@
     <string name="boot_ios_desc">iPhone 界面，配可拖拽半透明悬浮主屏幕与多任务按钮</string>
     <string name="boot_ipados_desc">全屏平板界面，配可拖拽半透明悬浮主屏幕与多任务按钮</string>
     <string name="boot_watch_desc">Apple Watch 界面，配表壳数码表冠与侧边按钮</string>
+    <string name="boot_macos_desc">全屏 Aqua 桌面（1440×900 视网膜），支持指针与键盘输入</string>
     <string name="boot_status_running">运行中</string>
     <string name="boot_status_installed">已安装</string>
     <string name="boot_status_installing">安装中…</string>
@@ -158,14 +159,14 @@
     <string name="nav_switcher">多任务切换</string>
     <string name="settings_title">设置</string>
     <string name="settings_boot_menu">切换系统 / 启动菜单</string>
-    <string name="settings_boot_menu_detail">当前：%1$s — 选择或安装 iOS / iPadOS / watchOS</string>
+    <string name="settings_boot_menu_detail">当前：%1$s — 选择或安装 iOS / iPadOS / watchOS / macOS</string>
     <string name="settings_floating_nav">悬浮导航按钮</string>
     <string name="settings_floating_nav_on">开 — iOS 与 iPadOS 统一使用可拖拽主屏幕与多任务悬浮按钮</string>
     <string name="settings_floating_nav_off">关 — 使用边缘手势与系统返回键</string>
     <string name="settings_res">显示分辨率</string>
     <string name="settings_res_auto">自动 — iPadOS 使用 Android 原生分辨率（%1$s），iOS 使用默认分辨率</string>
     <string name="settings_res_native">原生 Android — %1$s（1:1 像素，重启系统生效）</string>
-    <string name="settings_res_device">设备默认 — iPhone 1170×2532 / iPad 1488×2266</string>
+    <string name="settings_res_device">设备默认 — iPhone 1170×2532 / iPad 1488×2266 / Mac 1440×900</string>
     <string name="settings_res_custom">自定义 — %1$s（重启系统生效）</string>
     <string name="settings_refresh">刷新率与省电</string>
     <string name="settings_refresh_auto">自动 — 最高 %1$d Hz，静止自动降频（省电模式下 60 Hz）</string>
@@ -213,5 +214,12 @@
     <string name="update_latest">%1$s 已是最新版本</string>
     <string name="update_available">有新版本 %1$s</string>
     <string name="update_failed">检查失败：%1$s</string>
+
+    <!-- macOS 触控/触控板与软键盘控件 -->
+    <string name="mac_input_mode_toggle">切换直接触控 / 触控板光标</string>
+    <string name="mac_mode_direct_touch">直接触控模式</string>
+    <string name="mac_mode_trackpad">触控板光标模式</string>
+    <string name="mac_keyboard_toggle">显示 / 隐藏软键盘</string>
+    <string name="mac_keyboard_hide">收起键盘</string>
 
 </resources>

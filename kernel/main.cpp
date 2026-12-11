@@ -228,6 +228,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  trap::fs_init();
   hostlink::init();
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();

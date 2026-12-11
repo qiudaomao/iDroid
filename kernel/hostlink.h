@@ -36,6 +36,12 @@
 //     a reference frame with z vertical to the device's axes), f32 rotation rate x, y, z
 //     (radians a second, without the gyro's bias), f32 user acceleration x, y, z (g, without
 //     gravity, as the accelerometer's), u32 0;
+//   a desktop pointer change: u32 'IDPT', u32 flags (bit 0: 1=absolute 0..1, 0=relative),
+//     u32 button mask (bit 0=left, 1=right, 2=middle), f32 x, f32 y;
+//   a scroll change: u32 'IDSC', u32 phase (0=wheel, 1=began, 2=changed, 4=ended, 8=cancelled),
+//     u32 flags (bit 0: pixel units), f32 dx, f32 dy;
+//   a multi-finger gesture: u32 'IDGS', u32 kind | (phase << 16) (kind: 1=scale, 2=dock swipe,
+//     3=navigation swipe), u32 mask | (motion << 16), f32 value_x, f32 value_y;
 //   which pictures it takes: u32 'IDNP', u32 1, then zeros: none that the GPU's host shows
 //     itself (the display link, kernel/display_link.h), which the app that shows those has
 //     no use for. With u32 0, every picture again.
@@ -72,12 +78,12 @@ enum Sensor : int { kAccelerometer = 1, kGyro = 2, kMagnetometer = 3, kDeviceMot
 inline constexpr int kSensors = 5;
 
 struct Input {
-  enum Kind : uint32_t { kTouch, kKey, kDisconnected, kWheel, kSensor, kDeviceMotion } kind;
+  enum Kind : uint32_t { kTouch, kKey, kPointer, kScroll, kGesture, kDisconnected, kWheel, kSensor, kDeviceMotion } kind;
   int source;  // panel connection that owns the contact until lift or disconnect
-  uint32_t a, b;  // touch: finger, phase; key: usage page << 16 | usage, down; sensor: Sensor
-  float x, y, z;  // touch: x, y; wheel: y, how far; sensor: x, y, z
+  uint32_t a, b;  // touch: finger, phase; key: page<<16|usage, down; pointer: flags, buttons; scroll: phase, flags; gesture: kind|phase<<16, mask|motion<<16; sensor: Sensor
+  float x, y, z;  // touch / pointer / scroll / gesture; wheel: y; sensor: x, y, z
   float motion[10];  // device motion: attitude x, y, z, w, rotation rate, user acceleration
-  uint64_t time_ns;  // touch, sensor, device motion: when, on the host's monotonic clock (0: now)
+  uint64_t time_ns;  // when, on the host's monotonic clock (0: now)
 };
 using InputSink = void (*)(const Input&);
 

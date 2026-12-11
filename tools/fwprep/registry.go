@@ -569,6 +569,18 @@ func buildRegistry(dt *dtNode, camera bool) *regNode {
 		}))
 		services = append(services, hidService(id, "pointer", "Apple Internal Trackpad", 0x01, 0x02, vDict{
 			{"PointerResolution", vNum(26214400)},
+			// > 0x120000 (18.0 in 16.16 fixed) enables continuous pixel scrolling in
+			// IOHIDPointerEventTranslatorRegisterService.
+			{"HIDScrollResolution", vNum(26214400)},
+			{"HIDPointerButtonCount", vNum(3)},
+		}))
+		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{
+			{"DisplayIntegrated", vBool(true)},
+			{"Authenticated", vBool(true)},
+			// Matches WindowServer's built-in disp0 UUID so WSDisplayRenderSpace hit-tests
+			// direct touch events onto display 0 instead of dropping them on a nil NSUUID.
+			{"displayUUID", vStr("37D8832A-2D66-02CA-B9F7-8F30A301B230")},
+			{"DisplayUUID", vStr("37D8832A-2D66-02CA-B9F7-8F30A301B230")},
 		}))
 		services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	} else {
@@ -866,7 +878,7 @@ const registryVersion = "9\n"
 // there makes their registries again and leaves the phones' (which keep no tree to make one
 // from where an older fwprep installed them).
 const watchRegistryVersion = "3.1\n"
-const macRegistryVersion = "11\n"
+const macRegistryVersion = "14\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {

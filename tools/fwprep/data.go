@@ -251,6 +251,11 @@ func makeDisk(root, ikernel string) error {
 	if err != nil {
 		return err
 	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	root = absRoot
 	// A scratch directory of its own: a system booted on this root keeps its state in the
 	// root's directory, and this run must not touch it.
 	scratch := filepath.Join(filepath.Dir(root), "fwprep-scratch")

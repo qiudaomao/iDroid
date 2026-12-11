@@ -87,10 +87,11 @@ int deallocate(uint64_t addr, uint64_t size);
 bool write_code(uint64_t addr, const void* bytes, size_t n);
 
 // Makes the private anonymous memory [addr, addr + len) memory that can be mapped a second
-// time (share_at): its bytes go into a memory file, which takes their place at the same
+// time (share_at): its bytes go into a memory file (either `backing_fd`, already sized to
+// at least `len`, or a new memfd when `backing_fd < 0`), which takes their place at the same
 // addresses with protection `prot`. Threads that write there meanwhile wait (their write
 // faults are held: write_held), so no write is lost. False if the host refuses.
-bool make_shareable(uint64_t addr, uint64_t len, int prot);
+bool make_shareable(uint64_t addr, uint64_t len, int prot, int backing_fd = -1);
 // Maps the shared memory at [src, src + len) (one host mapping) again at dst, over what is
 // there: the same pages at both. False if src is not shared memory.
 bool share_at(uint64_t src, uint64_t len, uint64_t dst);

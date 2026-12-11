@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const macOSLaunchdPruneVersion = "macos-g3-v4\n"
+const macOSLaunchdPruneVersion = "macos-g3-v9\n"
 
 // isMacOSRoot reports whether root holds a macOS system layout (firmlinks or macOS dyld cache).
 func isMacOSRoot(root string) bool {
@@ -172,6 +172,8 @@ func prepareMacOSData(root, ikernel string) error {
 		"Library/LaunchDaemons",
 		"Library/LaunchAgents",
 		"Library/Caches",
+		"Library/Caches/ColorSync",
+		"Library/ColorSync/Profiles/Displays",
 		"Library/Logs",
 		"System/Library/Caches/idroid",
 		"Users/Shared",
@@ -257,9 +259,48 @@ func prepareMacOSData(root, ikernel string) error {
 		return err
 	}
 	if err := writePlist(filepath.Join(dataRoot, "Library/Preferences/com.apple.loginwindow.plist"), map[string]any{
-		"autoLoginUser": "idroid",
+		"autoLoginUser":                 "idroid",
+		"DisableScreenLock":             true,
+		"DisableScreenLockImmediate":    true,
+		"TALLogoutSavesState":           false,
+		"LoginwindowLaunchesRelaunchApps": false,
 	}); err != nil {
 		return err
+	}
+	screenSaverPrefs := map[string]any{
+		"askForPassword":      0,
+		"askForPasswordDelay": 0,
+		"idleTime":            0,
+	}
+	if err := writePlist(filepath.Join(dataRoot, "Library/Preferences/com.apple.screensaver.plist"), screenSaverPrefs); err != nil {
+		return err
+	}
+	userSS := filepath.Join(userHome, "Library/Preferences/com.apple.screensaver.plist")
+	if err := writePlist(userSS, screenSaverPrefs); err != nil {
+		return err
+	}
+	setOwnerXattr(userSS, 501, 20)
+	// Composite the pointer cursor into the main framebuffer layer instead of a separate
+	// IOMFB hardware cursor overlay plane (which IOMobileFramebufferShim does not scan out).
+	// QuartzCore reads CAUseSWCursor via CFPreferencesGetAppBooleanValue(CurrentApplication)
+	// in WindowServer (bundle id com.apple.WindowServer) with fallback to .GlobalPreferences.
+	for _, prefRel := range []string{
+		"Library/Preferences/com.apple.WindowServer.plist",
+		"Library/Preferences/.GlobalPreferences.plist",
+	} {
+		prefPath := filepath.Join(dataRoot, prefRel)
+		doc := map[string]any{}
+		if raw, err := os.ReadFile(prefPath); err == nil {
+			_, _ = plist.Unmarshal(raw, &doc)
+			if doc == nil {
+				doc = map[string]any{}
+			}
+		}
+		doc["CAUseSWCursor"] = true
+		if err := writePlist(prefPath, doc); err != nil {
+			return err
+		}
+		_ = os.Chmod(prefPath, 0o644)
 	}
 	kcPath := filepath.Join(dataRoot, "private/etc/kcpassword")
 	if err := os.WriteFile(kcPath, encodeKCPassword("idroid"), 0o600); err != nil {
@@ -402,11 +443,23 @@ var macOSLaunchdCoreKeepLabels = map[string]bool{
 	"com.apple.SystemUIServer.agent":          true,
 	"com.apple.WindowManager.agent":           true,
 	"com.apple.controlcenter":                 true,
+	"com.apple.MenuBarAgent":                  true,
 	"com.apple.wallpaper.agent":               true,
 	"com.apple.pboard":                        true,
+	"com.apple.pbs":                           true,
 	"com.apple.xtyped":                        true,
 	"com.apple.tccd":                          true,
 	"com.apple.tccd.system":                   true,
+	"com.apple.UserEventAgent-Aqua":           true,
+	"com.apple.talagent":                      true,
+	"com.apple.notificationcenterui.agent":    true,
+	"com.apple.iconservices.iconservicesagent": true,
+	"com.apple.coreservices.sharedfilelistd":  true,
+	"com.apple.colorsync.useragent":           true,
+	"com.apple.systemsettingsagent":           true,
+	"com.apple.ContextStoreAgent":             true,
+	"com.apple.backgroundtaskmanagement.agent": true,
+	"com.apple.pluginkit.pkd":                 true,
 }
 
 // Daemons disabled for macOS boot on Android/Linux (hardware drivers, SEP/cryptex/watchdog,
@@ -414,10 +467,11 @@ var macOSLaunchdCoreKeepLabels = map[string]bool{
 var macOSLaunchdDisabledLabels = []string{
 	// Non-essential GUI helpers kept disabled during Aqua bring-up.
 	"com.apple.Spotlight",
-	"com.apple.MenuBarAgent",
-	"com.apple.PosterBoard",
 	"com.apple.InstallerProgress",
 	"com.apple.storagekitd",
+	"com.apple.Siri.agent",
+	"com.apple.liveactivitiesd",
+	"com.apple.chronod",
 
 	// Absent hardware / SEP / firmware / watchdog / exclaves daemons.
 	"com.apple.watchdogd",
@@ -514,7 +568,6 @@ var macOSLaunchdDisabledLabels = []string{
 	"com.apple.askpermissiond",
 	"com.apple.parentalcontrols.check",
 	"com.apple.routined",
-	"com.apple.remindd",
 	"com.apple.sharingd",
 	"com.apple.universalaccessd",
 	"com.apple.usernoted",
@@ -523,6 +576,81 @@ var macOSLaunchdDisabledLabels = []string{
 	"com.apple.postfix.master",
 	"com.apple.postfix.newaliases",
 	"com.apple.vix.cron",
+
+	// Heavy Apple Intelligence / Siri / iCloud / ScreenTime / Analytics / Telemetry / Backup
+	// agents that burn multiple GB of RAM and CPU without Apple cloud/hardware backing.
+	"com.apple.sysextd",
+	"com.apple.analyticsd",
+	"com.apple.analyticsagent",
+	"com.apple.audioanalyticsd",
+	"com.apple.audiomxd",
+	"com.apple.ecosystemanalyticsd",
+	"com.apple.geoanalyticsd",
+	"com.apple.inputanalyticsd",
+	"com.apple.wifianalyticsd",
+	"com.apple.osanalytics.osanalyticshelper",
+	"com.apple.SubmitDiagInfo",
+	"com.apple.spindump",
+	"com.apple.spindump_agent",
+	"com.apple.metadata.mds.spindump",
+	"com.apple.Siri.agent",
+	"com.apple.SiriTTSTrainingAgent",
+	"com.apple.assistantd",
+	"com.apple.assistant_cdmd",
+	"com.apple.assistant_service",
+	"com.apple.siriactionsd",
+	"com.apple.siriappintentsd",
+	"com.apple.siriinferenced",
+	"com.apple.siriknowledged",
+	"com.apple.sirittsd",
+	"com.apple.intelligencecontextd",
+	"com.apple.intelligenceflowd",
+	"com.apple.intelligenceplatformd",
+	"com.apple.intelligencetasksd",
+	"com.apple.intelligentroutingd",
+	"com.apple.generativeexperiencesd",
+	"com.apple.GenerativeFunctions.agentstored",
+	"com.apple.modelcatalogd",
+	"com.apple.ModelCatalogAgent",
+	"com.apple.textunderstandingd",
+	"com.apple.visualintelligenced",
+	"com.apple.callintelligenced",
+	"com.apple.ScreenTimeAgent",
+	"com.apple.ScreenTimeSettingsAgent",
+	"com.apple.UsageTrackingAgent",
+	"com.apple.knowledge-agent",
+	"com.apple.knowledgeconstructiond",
+	"com.apple.spotlightknowledged",
+	"com.apple.spotlightknowledged.importer",
+	"com.apple.spotlightknowledged.updater",
+	"com.apple.suggestd",
+	"com.apple.parsecd",
+	"com.apple.parsec-fbf",
+	"com.apple.triald",
+	"com.apple.triald.system",
+	"com.apple.softwareupdated",
+	"com.apple.SoftwareUpdateNotificationManager",
+	"com.apple.cloudd",
+	"com.apple.bird",
+	"com.apple.photolibraryd",
+	"com.apple.itunescloudd",
+	"com.apple.amsengagementd",
+	"com.apple.findmy.findmybeaconingd",
+	"com.apple.findmy.findmylocateagent",
+	"com.apple.findmymac",
+	"com.apple.findmymacmessenger",
+	"com.apple.icloud.findmydeviced",
+	"com.apple.icloud.findmydeviced.findmydevice-user-agent",
+	"com.apple.icloud.searchpartyd",
+	"com.apple.icloud.searchpartyuseragent",
+	"com.apple.rapportd",
+	"com.apple.rapportd-user",
+	"com.apple.RapportUIAgent",
+	"com.apple.replayd",
+	"com.apple.imagent",
+	"com.apple.backupd",
+	"com.apple.backupd-helper",
+	"com.apple.SecureBackupDaemon",
 }
 
 func macOSJobProgram(job map[string]any) string {
@@ -661,18 +789,21 @@ func pruneMacOSLaunchdCache(root string) error {
 		return err
 	}
 
-	// macOS launchd also scans /System/Library/LaunchDaemons/*.plist directly on disk.
-	// Back up originals once to LaunchDaemons.orig and apply the same pruning so disabled or
-	// unextracted daemons do not register black-hole MachServices ports. LaunchAgents are kept
-	// intact because loginwindow/HIServices/SecurityAgent depend on on-demand agent services
-	// while disabled.plist still suppresses unwanted agents cleanly.
-	if err := pruneMacOSLaunchDir(root, "System/Library/LaunchDaemons", disabled, checkBins); err != nil {
+	// macOS launchd also scans /System/Library/LaunchDaemons/*.plist and
+	// /System/Library/LaunchAgents/*.plist directly on disk. Back up originals once and prune
+	// disabled or absent-binary jobs so launchd does not publish black-hole MachServices ports.
+	// Non-core LaunchAgents also have RunAtLoad/KeepAlive stripped so all ~450 system agents
+	// remain registered on demand via MachServices without causing a login boot storm.
+	if err := pruneMacOSLaunchDir(root, "System/Library/LaunchDaemons", disabled, checkBins, false); err != nil {
+		return err
+	}
+	if err := pruneMacOSLaunchDir(root, "System/Library/LaunchAgents", disabled, checkBins, false); err != nil {
 		return err
 	}
 	return os.WriteFile(stampPath, []byte(macOSLaunchdPruneVersion), 0o644)
 }
 
-func pruneMacOSLaunchDir(root, relDir string, disabled map[string]bool, checkBins bool) error {
+func pruneMacOSLaunchDir(root, relDir string, disabled map[string]bool, checkBins, keepTriggers bool) error {
 	ldDir := filepath.Join(root, relDir)
 	origDir := ldDir + ".orig"
 	if _, err := os.Stat(ldDir); os.IsNotExist(err) {
@@ -726,6 +857,17 @@ func pruneMacOSLaunchDir(root, relDir string, disabled map[string]bool, checkBin
 		}
 		var job map[string]any
 		if _, err := plist.Unmarshal(raw, &job); err != nil || job == nil {
+			continue
+		}
+		if keepTriggers {
+			label, _ := job["Label"].(string)
+			if disabled[label] || (checkBins && !macOSProgramExists(root, macOSJobProgram(job))) {
+				_ = os.Remove(dst)
+				continue
+			}
+			if err := os.WriteFile(dst, raw, 0o644); err != nil {
+				return err
+			}
 			continue
 		}
 		if !pruneMacOSJob(job, disabled, root, checkBins) {

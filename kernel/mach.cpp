@@ -336,6 +336,10 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
     case M_macx_backing_store_recovery:
       return KERN_SUCCESS;
     case M_iokit_user_client_trap: return iokit::user_client_trap(a);
+    case 63:  // mach_vm_reclaim_update_kernel_accounting_trap(task, bytes_reclaimed*, next_sample*)
+      if (a[1]) put<uint64_t>(a[1], 0);
+      if (a[2]) put<uint64_t>(a[2], 0);
+      return KERN_SUCCESS;
     default:
       ILOG(kMissing, "mach %s (%d)", mach_name(n), n);
       return KERN_NOT_SUPPORTED;

@@ -4,12 +4,14 @@
 
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "log.h"
@@ -20,6 +22,7 @@
 #include "memobj.h"
 #include "iokit.h"
 #include "signals.h"
+#include "trap.h"
 #include "gen/mig_names.inc"
 
 namespace idroid::mig {
@@ -36,6 +39,63 @@ constexpr uint32_t MACH_MSG_TYPE_MOVE_SEND = 17;
 constexpr uint32_t MACH_MSG_TYPE_MOVE_SEND_ONCE = 18;
 constexpr uint32_t MACH_MSG_TYPE_COPY_SEND = 19;
 constexpr uint32_t MACH_MSG_PORT_DESCRIPTOR = 0;
+
+// Per-process Mach VM deferred reclamation ring (libsystem_malloc xzm, MIG 4822/4823/4826/4828).
+std::mutex g_reclaim_lock;
+uint64_t g_reclaim_addr = 0;
+uint64_t g_reclaim_size = 0;
+uint32_t g_reclaim_max_len = 0;
+
+// Reclaims up to `limit` entries from the process's deferred reclamation ring (0 = drain all).
+// Uses the same Dekker handoff on `busy`/`tail` as libsystem_kernel's mach_vm_reclaim_try_cancel.
+uint64_t reclaim_ring_flush(uint32_t limit) {
+  std::lock_guard<std::mutex> hold(g_reclaim_lock);
+  if (!g_reclaim_addr || !g_reclaim_max_len) return 0;
+  uint8_t* base = reinterpret_cast<uint8_t*>(g_reclaim_addr);
+  uint32_t len = 0;
+  memcpy(&len, base + 0x10, 4);
+  if (len == 0 || len > g_reclaim_max_len) return 0;
+
+  auto* head_p = reinterpret_cast<uint64_t*>(base + 0x58);
+  auto* busy_p = reinterpret_cast<uint64_t*>(base + 0x60);
+  auto* tail_p = reinterpret_cast<uint64_t*>(base + 0x68);
+  uint8_t* entries = base + 0x80;
+
+  uint64_t reclaimed = 0;
+  uint32_t count = 0;
+  for (;;) {
+    if (limit && count >= limit) break;
+    uint64_t head = __atomic_load_n(head_p, __ATOMIC_ACQUIRE);
+    uint64_t tail = __atomic_load_n(tail_p, __ATOMIC_ACQUIRE);
+    if (head >= tail) break;
+    __atomic_store_n(busy_p, head + 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    tail = __atomic_load_n(tail_p, __ATOMIC_ACQUIRE);
+    if (head >= tail) {
+      __atomic_store_n(busy_p, head, __ATOMIC_RELEASE);
+      break;
+    }
+    uint64_t idx = head % len;
+    uint8_t* ent = entries + idx * 16;
+    uint64_t addr = 0;
+    uint32_t sz = 0, behavior = 0;
+    memcpy(&addr, ent, 8);
+    memcpy(&sz, ent + 8, 4);
+    memcpy(&behavior, ent + 12, 4);
+    memset(ent, 0, 16);
+    if (addr && sz) {
+      if (behavior == 1) {  // VM_RECLAIM_DEALLOCATE
+        vm::deallocate(addr, sz);
+      } else if (behavior == 2 && vm::range_in_guest(addr, sz)) {  // VM_RECLAIM_FREE
+        madvise(reinterpret_cast<void*>(addr), sz, MADV_DONTNEED);
+      }
+      reclaimed += sz;
+    }
+    __atomic_store_n(head_p, head + 1, __ATOMIC_RELEASE);
+    ++count;
+  }
+  return reclaimed;
+}
 
 const char* routine_name(uint32_t id) {
   for (const auto& m : gen::kMigNames)
@@ -185,8 +245,9 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
     }
     case 3: {  // HOST_SCHED_INFO: min_timeout, min_quantum (ms)
       int32_t v[2] = {1, 1};
-      memcpy(out, v, 8);
-      return 2;
+      uint32_t n = cap < 2 ? cap : 2;
+      memcpy(out, v, n * 4);
+      return n;
     }
     case 5: {  // HOST_PRIORITY_INFO
       int32_t v[8] = {31, 47, 31, 0, 4, 63, 80, 127};
@@ -195,13 +256,15 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       return n;
     }
     case 11: {  // HOST_CAN_HAS_DEBUGGER
+      if (!cap) return 0;
       out[0] = 0;
       return 1;
     }
     case 12: {  // HOST_PREFERRED_USER_ARCH
-      out[0] = 0x0100000C;
-      out[1] = 2;
-      return 2;
+      int32_t v[2] = {0x0100000C, 2};
+      uint32_t n = cap < 2 ? cap : 2;
+      memcpy(out, v, n * 4);
+      return n;
     }
     default: {
       // Statistics flavors: zeroes of the requested size.
@@ -215,20 +278,48 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
 
 uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
   memset(out, 0, cap * 4);
+  auto fixed = [cap](uint32_t words) { return cap < words ? cap : words; };
   switch (flavor) {
+    case 1:   // TASK_ABSOLUTETIME_INFO (32 bytes)
+    case 2:   // TASK_EVENTS_INFO (32 bytes)
+    case 4:   // TASK_BASIC_INFO_32 (32 bytes)
+    case 6:   // TASK_BASIC2_INFO_32 (32 bytes)
+    case 7:   // TASK_KERNELMEMORY_INFO (32 bytes)
+    case 25:  // TASK_WAIT_STATE_INFO (32 bytes)
+      return fixed(8);
+    case 3:   // TASK_THREAD_TIMES_INFO (16 bytes)
+    case 16:  // TASK_AFFINITY_TAG_INFO (16 bytes)
+      return fixed(4);
+    case 5:   // TASK_BASIC_INFO_64 (40 bytes, packed 4-byte alignment)
+    case 18: {  // TASK_BASIC_INFO_64_2 (40 bytes)
+      uint8_t v[40] = {};
+      uint64_t vs = memsize(), rs = 64ull << 20;
+      int32_t policy = 1;
+      memcpy(v + 4, &vs, 8);
+      memcpy(v + 12, &rs, 8);
+      memcpy(v + 36, &policy, 4);
+      uint32_t n = fixed(10);
+      memcpy(out, v, n * 4);
+      return n;
+    }
+    case 13:  // TASK_SECURITY_TOKEN (8 bytes)
+      return fixed(2);
     case 15: {  // TASK_AUDIT_TOKEN: auid euid egid ruid rgid pid asid pidversion
       int32_t pid = ipc::pid_of_task(task);
       proc::Cred cr{};
       if (pid < 0 || !proc::cred_of_pid(pid, &cr)) return 0;
-      int32_t v[8] = {-1, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
-                      static_cast<int32_t>(cr.rgid), pid, pid, 1};
-      memcpy(out, v, 32);
-      return 8;
+      int32_t auid = -1, asid = pid;
+      if (trap::is_macos()) proc::audit_of_pid(pid, &auid, &asid);
+      int32_t v[8] = {auid, static_cast<int32_t>(cr.euid), static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
+                      static_cast<int32_t>(cr.rgid), pid, asid, 1};
+      uint32_t n = fixed(8);
+      memcpy(out, v, n * 4);
+      return n;
     }
     case 17: {  // TASK_DYLD_INFO: all_image_info_addr, all_image_info_size, all_image_info_format
       uint64_t addr = 0, size = 0;
       if (!proc::dyld_info_of_task(task, &addr, &size)) return 0;
-      uint32_t n = cap < 5 ? cap : 5;
+      uint32_t n = fixed(5);
       uint8_t v[20] = {};
       int32_t fmt = 1;  // TASK_DYLD_ALL_IMAGE_INFO_64
       memcpy(v, &addr, 8);
@@ -237,12 +328,34 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, n * 4);
       return n;
     }
-    case 20: {  // MACH_TASK_BASIC_INFO
-      uint64_t v[5] = {memsize(), 64ull << 20, 64ull << 20, 0, 0};
-      memcpy(out, v, 40);
-      out[10] = 1;  // policy
-      return cap < 12 ? cap : 12;
+    case 19:  // TASK_EXTMOD_INFO (64 bytes)
+      return fixed(16);
+    case 20: {  // MACH_TASK_BASIC_INFO (48 bytes)
+      uint8_t v[48] = {};
+      uint64_t sz[3] = {memsize(), 64ull << 20, 64ull << 20};
+      int32_t policy = 1;
+      memcpy(v, sz, sizeof sz);
+      memcpy(v + 40, &policy, 4);
+      uint32_t n = fixed(12);
+      memcpy(out, v, n * 4);
+      return n;
     }
+    case 21:  // TASK_POWER_INFO (48 bytes)
+      return fixed(12);
+    case 22:  // TASK_VM_INFO (versioned up to REV7 = 93 words)
+    case 23:  // TASK_VM_INFO_PURGEABLE (up to 93 words)
+      return fixed(93);
+    case 24:  // TASK_TRACE_MEMORY_INFO (24 bytes)
+      return fixed(6);
+    case 26:  // TASK_POWER_INFO_V2 (versioned up to 26 words)
+      return fixed(26);
+    case 28:  // TASK_FLAGS_INFO (4 bytes)
+    case 32:  // TASK_SECURITY_CONFIG_INFO (4 bytes)
+    case 33:  // TASK_IPC_SPACE_POLICY_INFO (4 bytes)
+    case 34:  // TASK_VM_SHARED_CACHE_INFO (4 bytes)
+      return fixed(1);
+    case 35:  // TASK_SHARED_REGION_INFO (60 bytes)
+      return fixed(15);
     default:
       ILOG(kMissing, "task_info flavor %d: zeroes", flavor);
       return cap > 128 ? 128 : cap;
@@ -487,10 +600,15 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_protect: {
       // address, size, set_maximum, new_protection
       int target = static_cast<int>(rq.kobj_data);
-      n = r.simple(arg<int32_t>(rq, 16) || target != ipc::current_task()
-                       ? KERN_SUCCESS
-                       : vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8),
-                                     arg<int32_t>(rq, 20) & 7));
+      if (arg<int32_t>(rq, 16)) {
+        n = r.simple(KERN_SUCCESS);
+        return 0;
+      }
+      int prot = arg<int32_t>(rq, 20) & 7;
+      int kr = target == ipc::current_task()
+                   ? vm::protect(arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8), prot)
+                   : memobj::protect_remote(target, arg<uint64_t>(rq, 0), arg<uint64_t>(rq, 8), prot);
+      n = r.simple(kr);
       return 0;
     }
     case gen::MIG_mach_ports_lookup: {
@@ -581,6 +699,71 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       // fixed mappings into them succeed as long as they are free.
       n = r.simple(KERN_SUCCESS);
       return 0;
+    case 4822: {  // mach_vm_deferred_reclamation_buffer_allocate(len, max_len) -> addr, sampling_period
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task() || rq.data_size < 8) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t len = arg<uint32_t>(rq, 0), max_len = arg<uint32_t>(rq, 4);
+      if (len == 0 || len > max_len || max_len > 0x7ffff8u) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      std::lock_guard<std::mutex> hold(g_reclaim_lock);
+      if (g_reclaim_addr) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint64_t bytes = ((static_cast<uint64_t>(max_len) * 16ull + 0x80ull) + 0x3fffull) & ~0x3fffull;
+      uint64_t addr = 0;
+      int kr = vm::map_anon(&addr, bytes, 0, 1 /*VM_FLAGS_ANYWHERE*/, 3 /*RW*/);
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      g_reclaim_addr = addr;
+      g_reclaim_size = bytes;
+      g_reclaim_max_len = max_len;
+      uint64_t out64[2] = {addr, 0};
+      n = r.simple(KERN_SUCCESS, out64, sizeof out64);
+      return 0;
+    }
+    case 4823: {  // mach_vm_deferred_reclamation_buffer_flush(num_entries) -> bytes_reclaimed, next_sample
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task() || rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t num_entries = arg<uint32_t>(rq, 0);
+      uint64_t out64[2] = {reclaim_ring_flush(num_entries), 0};
+      n = r.simple(KERN_SUCCESS, out64, sizeof out64);
+      return 0;
+    }
+    case 4826: {  // mach_vm_deferred_reclamation_buffer_resize(new_len) -> bytes_reclaimed, next_sample
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task() || rq.data_size < 4) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t new_len = arg<uint32_t>(rq, 0);
+      if (!g_reclaim_addr || new_len == 0 || new_len > g_reclaim_max_len) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      // Drain the ring before userspace changes its modulo capacity `len`.
+      uint64_t out64[2] = {reclaim_ring_flush(0), 0};
+      n = r.simple(KERN_SUCCESS, out64, sizeof out64);
+      return 0;
+    }
+    case 4828: {  // mach_vm_deferred_reclamation_buffer_query() -> addr, size
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      std::lock_guard<std::mutex> hold(g_reclaim_lock);
+      uint64_t out64[2] = {g_reclaim_addr, g_reclaim_size};
+      n = r.simple(KERN_SUCCESS, out64, sizeof out64);
+      return 0;
+    }
+    case gen::MIG_vm_inherit:
     case gen::MIG_mach_vm_inherit:
     case gen::MIG_mach_vm_behavior_set:
       n = r.simple(KERN_SUCCESS);
@@ -862,6 +1045,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   (void)c;
   (void)KERN_NOT_SUPPORTED;
   return 0;
+}
+
+void reset_after_fork() {
+  new (&g_reclaim_lock) std::mutex();
+  g_reclaim_addr = 0;
+  g_reclaim_size = 0;
+  g_reclaim_max_len = 0;
 }
 
 }  // namespace idroid::mig

@@ -36,7 +36,7 @@ namespace d = idroid::darwin;
 template <typename T>
 T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
 
-std::atomic<uint64_t> g_next_coalition{100};
+// Coalition IDs are allocated from shared memory in proc::alloc_coalition().
 
 // Personas (usermanagerd registers them; others look them up). Kept in the shared arena so
 // every process sees the same set; no process is ever in a persona (PIDINFO/GET: ESRCH).
@@ -668,7 +668,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_coalition: {
       // (operation, uint64_t* cid, flags): CREATE 1 returns a new id
       if (a[0] == 1 && a[1]) {
-        uint64_t id = g_next_coalition.fetch_add(1);
+        uint64_t id = proc::alloc_coalition();
         memcpy(gp<uint8_t>(a[1]), &id, 8);
       }
       *out = Sys::ok(0);

@@ -60,4 +60,6 @@ struct ReplySpec {
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier);
 
+void reset_after_fork();
+
 }  // namespace idroid::mig

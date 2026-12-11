@@ -5,6 +5,7 @@
 // on using pointers into the old region, so a write at either address has to be read at
 // the other, through every growth, and no write made while the table grows may be lost.
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_map.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -106,6 +107,44 @@ int main(void) {
       }
     }
   }
+
+  // launchservicesd pattern: remap a writable private page to a read-only alias, create
+  // a shared memory entry from the read-only alias (xpc_shmem_create), and verify writes
+  // to the original writable page remain live in a mapping of the memory entry.
+  uint8_t* ls_rw = mmap(0, 64 * 1024, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+  if (ls_rw == MAP_FAILED) { printf("FAILED\n"); return 0; }
+  ls_rw[0] = 0x11;
+  mach_vm_address_t ls_ro = 0;
+  vm_prot_t lcur = 0, lmax = 0;
+  if (mach_vm_remap(mach_task_self(), &ls_ro, 64 * 1024, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                    (mach_vm_address_t)ls_rw, FALSE, &lcur, &lmax, VM_INHERIT_NONE) != KERN_SUCCESS ||
+      mprotect((void*)ls_ro, 64 * 1024, PROT_READ) != 0) {
+    printf("FAILED\n");
+    return 0;
+  }
+  memory_object_size_t esz = 64 * 1024;
+  mach_port_t entry = MACH_PORT_NULL;
+  if (mach_make_memory_entry_64(mach_task_self(), &esz, ls_ro,
+                                MAP_MEM_VM_SHARE | VM_PROT_READ | VM_PROT_IS_MASK, &entry,
+                                MACH_PORT_NULL) != KERN_SUCCESS) {
+    printf("FAILED\n");
+    return 0;
+  }
+  mach_vm_address_t client = 0;
+  if (mach_vm_map(mach_task_self(), &client, 64 * 1024, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
+                  VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE) != KERN_SUCCESS) {
+    printf("FAILED\n");
+    return 0;
+  }
+  bad |= ((volatile uint8_t*)client)[0] != 0x11;
+  ls_rw[0] = 0x42;
+  ls_rw[4096] = 0x99;
+  bad |= ((volatile uint8_t*)client)[0] != 0x42 || ((volatile uint8_t*)client)[4096] != 0x99;
+  if (bad) printf("remapped memory entry did not observe live writes\n");
+  mach_vm_deallocate(mach_task_self(), client, 64 * 1024);
+  mach_port_deallocate(mach_task_self(), entry);
+  mach_vm_deallocate(mach_task_self(), ls_ro, 64 * 1024);
+  munmap(ls_rw, 64 * 1024);
 
   printf(bad ? "FAILED\n" : "done\n");
   return 0;

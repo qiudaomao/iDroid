@@ -218,4 +218,11 @@
     <string name="update_available">Version %1$s is available</string>
     <string name="update_failed">Could not check: %1$s</string>
 
+    <!-- macOS touch / trackpad & software keyboard controls. -->
+    <string name="mac_input_mode_toggle">Toggle Direct Touch / Trackpad</string>
+    <string name="mac_mode_direct_touch">Direct Touch mode</string>
+    <string name="mac_mode_trackpad">Trackpad Cursor mode</string>
+    <string name="mac_keyboard_toggle">Show / hide keyboard</string>
+    <string name="mac_keyboard_hide">Hide keyboard</string>
+
 </resources>
