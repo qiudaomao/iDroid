@@ -27,8 +27,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
-import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 
 /**
  * The firmware, from Apple's servers: of the IPSW (a zip archive, the phone's 11.4 GB) only
@@ -416,14 +416,23 @@ final class FirmwareDownload {
         }
         status.phase = Phase.VERIFYING;
         if (m.method == 8) {
-            byte[] data = inflate(readAll(part), m.size);
-            if (crc(data) != m.crc) {
+            File inflated = new File(part.getPath() + ".inflated");
+            try {
+                long gotCrc = inflateToFile(part, inflated, m.size);
+                if (gotCrc != m.crc) {
+                    part.delete();
+                    inflated.delete();
+                    list.delete();
+                    throw new Failed(m.name + ": wrong checksum", false);
+                }
                 part.delete();
+                if (!inflated.renameTo(whole)) throw new Failed("cannot rename " + inflated, false);
                 list.delete();
-                throw new Failed(m.name + ": wrong checksum", false);
-            }
-            try (OutputStream out = new FileOutputStream(part)) {
-                out.write(data);
+                Log.i(TAG, "firmware: " + m.name + " downloaded");
+                return;
+            } catch (IOException e) {
+                inflated.delete();
+                throw e;
             }
         } else if (crc(part) != m.crc) {
             addDone(-part.length());
@@ -577,31 +586,28 @@ final class FirmwareDownload {
         return crc.getValue();
     }
 
-    private static long crc(byte[] data) {
-        CRC32 crc = new CRC32();
-        crc.update(data);
-        return crc.getValue();
-    }
-
-    private static byte[] inflate(byte[] raw, long size) throws IOException {
-        if (size > (64 << 20)) throw new Failed("deflated member of " + size + " bytes", false);
+    private long inflateToFile(File src, File dst, long expectedSize) throws IOException {
+        if (expectedSize > (256L << 20)) throw new Failed("deflated member of " + expectedSize + " bytes", false);
         Inflater inf = new Inflater(true);
-        try {
-            inf.setInput(raw);
-            byte[] out = new byte[(int) size];
-            int n = 0;
-            while (n < out.length && !inf.finished()) {
-                int k = inf.inflate(out, n, out.length - n);
-                if (k == 0 && (inf.needsInput() || inf.needsDictionary())) break;
-                n += k;
+        CRC32 crc = new CRC32();
+        long total = 0;
+        byte[] buf = new byte[65536];
+        try (InputStream in = new InflaterInputStream(new FileInputStream(src), inf, 65536);
+             OutputStream out = new FileOutputStream(dst)) {
+            for (int n; (n = in.read(buf)) > 0; ) {
+                if (stopped) throw new Stopped();
+                out.write(buf, 0, n);
+                crc.update(buf, 0, n);
+                total += n;
+                if (total > expectedSize) throw new Failed("oversized deflated member", false);
             }
-            if (n != out.length) throw new Failed("short deflated member", false);
-            return out;
-        } catch (DataFormatException e) {
+        } catch (java.util.zip.ZipException e) {
             throw new Failed("bad deflated member", false);
         } finally {
             inf.end();
         }
+        if (total != expectedSize) throw new Failed("short deflated member", false);
+        return crc.getValue();
     }
 
     private static byte[] readAll(File f) throws IOException {

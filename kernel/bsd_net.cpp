@@ -26,6 +26,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
+#include "proc.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -149,10 +150,15 @@ struct Address {
     char name[kDarwinUnixPath + 1];
     memcpy(name, guest, n);
     name[n] = 0;
-    char ignored[path::kMax], resolved[path::kMax];
-    if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
-    std::string host(path::root(), path::root_len());
-    host += resolved;
+    char host_buf[path::kMax], resolved[path::kMax];
+    if (int e = path::resolve(name, !for_bind, host_buf, resolved)) return e;
+    std::string host;
+    if (strncmp(resolved, "/dev/", 5) == 0) {
+      host.assign(path::root(), path::root_len());
+      host += resolved;
+    } else {
+      host.assign(host_buf);
+    }
     if (host.size() < sizeof un.sun_path) {
       memcpy(un.sun_path, host.c_str(), host.size() + 1);
       len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
@@ -190,15 +196,13 @@ struct Address {
     uint8_t out[kDarwinUnixSize] = {};
     uint32_t n = 2;
     size_t have = len > offsetof(sockaddr_un, sun_path) ? len - offsetof(sockaddr_un, sun_path) : 0;
-    std::string_view host(un.sun_path, strnlen(un.sun_path, have));
-    std::string_view root(path::root(), path::root_len());
-    if (!host.empty() && host.starts_with(root) &&
-        (host.size() == root.size() || host[root.size()] == '/')) {
-      std::string_view guest = host.substr(root.size());
-      if (guest.empty()) guest = "/";
-      if (guest.size() < kDarwinUnixPath) {
-        memcpy(out + 2, guest.data(), guest.size());
-        n = static_cast<uint32_t>(2 + guest.size() + 1);
+    std::string host(un.sun_path, strnlen(un.sun_path, have));
+    char guest_buf[path::kMax];
+    if (!host.empty() && path::from_host(host.c_str(), guest_buf, true)) {
+      size_t glen = strlen(guest_buf);
+      if (glen < kDarwinUnixPath) {
+        memcpy(out + 2, guest_buf, glen);
+        n = static_cast<uint32_t>(2 + glen + 1);
       }
     }
     out[0] = static_cast<uint8_t>(n);
@@ -471,6 +475,69 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     return Sys::ok();
   }
   if (domain != AF_INET && domain != AF_INET6) {
+    // Local (AF_UNIX) peer credential options used by ssh-agent, launchd, and daemons.
+    if (domain == AF_UNIX && get && a[3] && a[4]) {
+      if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
+      auto* len = gp<uint32_t>(a[4]);
+      if (level == 0 /* SOL_LOCAL */ && (opt == 1 || opt == 2 || opt == 3 || opt == 6)) {
+        struct HostUcred { int32_t pid; uint32_t uid; uint32_t gid; } uc{};
+        socklen_t ulen = sizeof uc;
+        proc::Cred cr = proc::cred();
+        int32_t gpid = proc::self_pid();
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &uc, &ulen) == 0 && uc.pid > 0)
+          proc::cred_of_host_pid(uc.pid, &cr, &gpid);
+        if (opt == 1 /* LOCAL_PEERCRED */) {
+          struct DarwinXucred {
+            uint32_t cr_version;
+            uint32_t cr_uid;
+            int16_t cr_ngroups;
+            uint16_t pad;
+            uint32_t cr_groups[16];
+          } xu{};
+          static_assert(sizeof(DarwinXucred) == 76);
+          xu.cr_uid = cr.euid;
+          if (cr.ngroups) {
+            xu.cr_ngroups = static_cast<int16_t>(cr.ngroups > 16 ? 16 : cr.ngroups);
+            memcpy(xu.cr_groups, cr.groups, static_cast<size_t>(xu.cr_ngroups) * 4);
+          } else {
+            xu.cr_ngroups = 1;
+            xu.cr_groups[0] = cr.egid;
+          }
+          uint32_t n = std::min(*len, static_cast<uint32_t>(sizeof xu));
+          if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+          memcpy(gp<void>(a[3]), &xu, n);
+          *len = n;
+          return Sys::ok();
+        }
+        if (opt == 2 /* LOCAL_PEERPID */ || opt == 3 /* LOCAL_PEEREPID */) {
+          if (*len < 4) return Sys::fail(d::EINVAL_);
+          if (!vm::range_in_guest(a[3], 4)) return Sys::fail(d::EFAULT_);
+          memcpy(gp<void>(a[3]), &gpid, 4);
+          *len = 4;
+          return Sys::ok();
+        }
+        if (opt == 6 /* LOCAL_PEERTOKEN */) {
+          uint32_t tok[8] = {0xffffffffu, cr.euid, cr.egid, cr.ruid, cr.rgid,
+                             static_cast<uint32_t>(gpid), 100000u, 1u};
+          uint32_t n = std::min(*len, static_cast<uint32_t>(sizeof tok));
+          if (n && !vm::range_in_guest(a[3], n)) return Sys::fail(d::EFAULT_);
+          memcpy(gp<void>(a[3]), tok, n);
+          *len = n;
+          return Sys::ok();
+        }
+      }
+      if (level == 0xffff && opt == 0x1007 /* SO_ERROR */) {
+        if (*len < 4) return Sys::fail(d::EINVAL_);
+        if (!vm::range_in_guest(a[3], 4)) return Sys::fail(d::EFAULT_);
+        int errv = 0;
+        socklen_t elen = sizeof errv;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &errv, &elen) < 0) return Sys::fail(d::err(errno));
+        if (errv) errv = d::err(errv);
+        *gp<int>(a[3]) = errv;
+        *len = 4;
+        return Sys::ok();
+      }
+    }
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);

@@ -31,6 +31,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -70,6 +71,7 @@ const Mount kMacMounts[] = {
     {"/System/Volumes/Data", "apfs", "/dev/disk0s1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x800000, 0x1000002},
     {"/System/Volumes/Preboot", "apfs", "/dev/disk0s1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
     {"/System/Volumes/Preboot/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+    {"/System/Volumes/Preboot/Cryptexes/App", "apfs", "/dev/disk3s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x100000a},
     {"/System/Volumes/VM", "apfs", "/dev/disk0s1s4", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
     {"/System/Volumes/Update", "apfs", "/dev/disk0s1s5", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000006},
     {"/System/Volumes/iSCPreboot", "apfs", "/dev/disk1s1", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000007},
@@ -1132,7 +1134,37 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       struct pollfd* gfds = gp<struct pollfd>(a[0]);
       std::vector<struct pollfd> fds(gfds, gfds + nfds);
       for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
-      int r = poll(fds.data(), nfds, static_cast<int>(a[2]));
+      int timeout = static_cast<int>(a[2]);
+      int r = 0;
+      if (sigchld_caught()) {
+        // Check ready descriptors first so a self-pipe wake isn't masked by a pending zombie.
+        r = poll(fds.data(), nfds, 0);
+        if (r == 0) {
+          if (try_deliver_sigchld_eintr(c, out)) return true;
+          if (timeout != 0) {
+            timespec t0{};
+            if (timeout > 0) clock_gettime(CLOCK_MONOTONIC, &t0);
+            while (true) {
+              int slice = 20;
+              if (timeout > 0) {
+                timespec now{};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                int64_t elapsed = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+                int64_t rem = timeout - elapsed;
+                if (rem <= 0) { r = 0; break; }
+                if (rem < slice) slice = static_cast<int>(rem);
+              }
+              r = poll(fds.data(), nfds, slice);
+              if (r > 0) break;
+              if (r < 0 && errno != EINTR) break;
+              if (try_deliver_sigchld_eintr(c, out)) return true;
+              if (r < 0 && errno == EINTR) break;
+            }
+          }
+        }
+      } else {
+        r = poll(fds.data(), nfds, timeout);
+      }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
         short ev = fds[i].revents & 0x3f;
@@ -1143,11 +1175,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_select: case B_select_nocancel: case B_pselect: case B_pselect_nocancel: {
-      // (nd, fd_set* in, ou, ex, timeout): timeval for select, timespec (and a signal
-      // mask, not applied) for pselect. The sets are bit arrays in both systems.
+      // (nd, fd_set* in, ou, ex, timeout[, sigmask]): timeval for select, timespec and
+      // optional signal mask for pselect. The sets are bit arrays in both systems.
       int nd = static_cast<int>(a[0]);
       if (nd < 0 || nd > 4096) { *out = Sys::fail(d::EINVAL_); return true; }
       bool ps = n == B_pselect || n == B_pselect_nocancel;
+      bool use_mask = false;
+      uint32_t temp_mask = 0;
+      if (ps && a[5]) {
+        if (!vm::range_in_guest(a[5], 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+        memcpy(&temp_mask, gp<uint8_t>(a[5]), 4);
+        use_mask = true;
+      }
       uint8_t* sets[3] = {a[1] ? gp<uint8_t>(a[1]) : nullptr, a[2] ? gp<uint8_t>(a[2]) : nullptr,
                           a[3] ? gp<uint8_t>(a[3]) : nullptr};
       static const short kEv[3] = {POLLIN, POLLOUT, POLLPRI};
@@ -1168,7 +1207,35 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
         timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
       }
-      int r = poll(fds.data(), fds.size(), timeout);
+      int r = 0;
+      if (sigchld_caught(use_mask, temp_mask)) {
+        r = poll(fds.data(), fds.size(), 0);
+        if (r == 0) {
+          if (try_deliver_sigchld_eintr(c, out, use_mask, temp_mask)) return true;
+          if (timeout != 0) {
+            timespec t0{};
+            if (timeout > 0) clock_gettime(CLOCK_MONOTONIC, &t0);
+            while (true) {
+              int slice = 20;
+              if (timeout > 0) {
+                timespec now{};
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                int64_t elapsed = (now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+                int64_t rem = timeout - elapsed;
+                if (rem <= 0) { r = 0; break; }
+                if (rem < slice) slice = static_cast<int>(rem);
+              }
+              r = poll(fds.data(), fds.size(), slice);
+              if (r > 0) break;
+              if (r < 0 && errno != EINTR) break;
+              if (try_deliver_sigchld_eintr(c, out, use_mask, temp_mask)) return true;
+              if (r < 0 && errno == EINTR) break;
+            }
+          }
+        }
+      } else {
+        r = poll(fds.data(), fds.size(), timeout);
+      }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (int k = 0; k < 3; ++k)
         if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
@@ -1452,6 +1519,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool root = cr.euid == 0;
       auto allowed = [&](uint32_t v) { return root || v == r || v == sv; };
       uint32_t v = static_cast<uint32_t>(a[0]);
+      uint32_t old_r = r, old_e = e, old_sv = sv;
       if (n == B_setreuid || n == B_setregid) {
         uint32_t nr = static_cast<uint32_t>(a[0]), ne = static_cast<uint32_t>(a[1]);
         if ((nr != 0xffffffffu && !allowed(nr)) || (ne != 0xffffffffu && !allowed(ne))) {
@@ -1471,6 +1539,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       } else {
         e = v;
       }
+      if (r != old_r || e != old_e || sv != old_sv) proc::set_sugid(true);
       ILOG(kTrap, "  cred uid %u/%u/%u gid %u/%u/%u", cr.ruid, cr.euid, cr.svuid, cr.rgid, cr.egid, cr.svgid);
       *out = Sys::ok();
       return true;
@@ -1490,17 +1559,44 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
-    case B_setgroups: case B_initgroups: case B_setlogin:
+    case B_setgroups: case B_initgroups: {
+      proc::Cred& cr = proc::cred();
+      if (cr.euid != 0) { *out = Sys::fail(d::EPERM_); return true; }
+      uint32_t cnt = static_cast<uint32_t>(a[0]);
+      if (cnt > 16) cnt = 16;
+      if (cnt && (!a[1] || !vm::range_in_guest(a[1], cnt * 4ull))) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (cnt) memcpy(cr.groups, gp<uint8_t>(a[1]), cnt * 4ull);
+      cr.ngroups = cnt;
       *out = Sys::ok();
       return true;
-    case B_getgroups:
-      if (a[0] && a[1]) { uint32_t g0 = proc::cred().egid; memcpy(gp<uint8_t>(a[1]), &g0, 4); }
-      *out = Sys::ok(1);
-      return true;
-    case B_getlogin:
-      if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
+    }
+    case B_setlogin: {
+      if (a[0] && vm::range_in_guest(a[0], 1)) proc::set_login(gstr(a[0]));
       *out = Sys::ok();
       return true;
+    }
+    case B_getgroups: {
+      const proc::Cred& cr = proc::cred();
+      uint32_t have = cr.ngroups ? cr.ngroups : 1;
+      uint32_t cap = static_cast<uint32_t>(a[0]);
+      if (cap == 0) { *out = Sys::ok(have); return true; }
+      if (cap < have) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (!a[1] || !vm::range_in_guest(a[1], have * 4ull)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (cr.ngroups) {
+        memcpy(gp<uint8_t>(a[1]), cr.groups, have * 4ull);
+      } else {
+        uint32_t g0 = cr.egid;
+        memcpy(gp<uint8_t>(a[1]), &g0, 4);
+      }
+      *out = Sys::ok(have);
+      return true;
+    }
+    case B_getlogin: {
+      size_t cap = static_cast<size_t>(a[1]);
+      if (a[0] && cap && vm::range_in_guest(a[0], cap)) proc::get_login(gp<char>(a[0]), cap);
+      *out = Sys::ok();
+      return true;
+    }
     case B_getpriority: *out = Sys::ok(0); return true;
     case B_setpriority: *out = Sys::ok(); return true;
     case B_mount: case B_unmount: case B_fmount:

@@ -58,6 +58,40 @@ func parseLocalIPSW(source io.ReaderAt, size int64, members []ipswMember) (*loca
 	}
 	return a, nil
 }
+func (a *localIPSW) isStored(name string) bool {
+	f := a.members[name]
+	return f != nil && f.Method == zip.Store
+}
+func (a *localIPSW) extractFile(name, dest string) error {
+	f := a.members[name]
+	if f == nil {
+		return fmt.Errorf("missing member: %s", name)
+	}
+	r, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(r, int64(f.UncompressedSize64)+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		os.Remove(dest)
+		return copyErr
+	}
+	if closeErr != nil {
+		os.Remove(dest)
+		return closeErr
+	}
+	if uint64(n) != f.UncompressedSize64 {
+		os.Remove(dest)
+		return fmt.Errorf("%s: size mismatch (%d != %d)", name, n, f.UncompressedSize64)
+	}
+	return nil
+}
 func (a *localIPSW) section(name string) (io.ReaderAt, int64, error) {
 	f := a.members[name]
 	if f == nil || f.Method != zip.Store {

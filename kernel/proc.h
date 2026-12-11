@@ -51,17 +51,27 @@ int32_t host_pid_of(int32_t pid);  // -1: no such process
 // whether it has children that run.
 bool poll_children();
 // True if a child process is zombie/waitable on Linux right now (checked with WNOWAIT).
-bool waitable_child(int32_t* pid_out, uint32_t* uid_out, int32_t* status_out, int32_t* code_out);
+// When once_per_exit is true, each exited child is reported at most once (for SIGCHLD).
+bool waitable_child(int32_t* pid_out, uint32_t* uid_out, int32_t* status_out, int32_t* code_out,
+                    bool once_per_exit = false);
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 
 // This process's credentials (XNU keeps them per process, across fork and exec).
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
+  uint32_t ngroups;
+  uint32_t groups[16];
 };
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+// P_SUGID: true after a setuid/setgid exec or credential change (issetugid()).
+bool is_sugid();
+void set_sugid(bool v);
+// Session login name (setlogin/getlogin).
+void set_login(const char* name);
+void get_login(char* out, size_t cap);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
 // settid: the calling thread takes uid/gid as its identity, or goes back to the
 // process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
@@ -92,6 +102,8 @@ void set_dyld_info(int32_t pid, uint64_t addr, uint64_t size);
 bool dyld_info_of_task(int task, uint64_t* addr, uint64_t* size);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// Look up a live process by host pid (false: none).
+bool cred_of_host_pid(int32_t hpid, Cred* out, int32_t* gpid_out = nullptr);
 // Shared coalition ID allocator (coalition CREATE) and per-process resource/jetsam coalition IDs.
 uint64_t alloc_coalition();
 bool coalitions_of_pid(int32_t pid, uint64_t out[2]);

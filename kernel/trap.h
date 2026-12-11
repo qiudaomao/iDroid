@@ -50,6 +50,11 @@ uint64_t mach(Ctx& c, int num, const uint64_t* a);
 void reset_sync_after_fork();
 // On exec: reset caught guest signal handlers to SIG_DFL (preserving SIG_IGN).
 void reset_signals_on_exec();
+// Record a self-directed Darwin signal (1..31) to wake any thread blocked in sigwait.
+void post_self_signal(int dsig);
+// Guest SIGCHLD delivery helpers for blocking syscalls (poll/select/pselect).
+bool sigchld_caught(bool use_mask = false, uint32_t temp_mask = 0);
+bool try_deliver_sigchld_eintr(Ctx& c, Sys* out, bool use_mask = false, uint32_t temp_mask = 0);
 
 // The value of an entitlement in a program's code signature (codesign.cpp): false when it
 // is absent or false; otherwise out gets its first string, or "true".

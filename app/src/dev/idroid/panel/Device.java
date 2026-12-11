@@ -51,8 +51,9 @@ enum Device {
             "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
                     + "UniversalMac_27.2.1_26B131_Restore.ipsw",
             25595954706L,
-            new String[] {"Firmware/all_flash/DeviceTree.j413ap.im4p", "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
-            new long[] {45081L, 2415919104L, 11274289152L},
+            new String[] {"Firmware/all_flash/DeviceTree.j413ap.im4p", "141-12233-179.dmg",
+                    "141-12293-176.dmg.aea", "141-12228-174.dmg.aea"},
+            new long[] {45081L, 32865328L, 2415919104L, 11274289152L},
             new long[] {16_000_000_000L, 7_641_786_443L, 1_500_000_000L, 10_000_000L, 300_000_000L},
             60_000_000_000L, 1440, 900, 224);
 

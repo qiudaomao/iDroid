@@ -22,8 +22,19 @@ func TestPrepareMacOSData(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "usr/share/firmlinks"), []byte("/private\tprivate\n/Users\tUsers\n/System/Library/Caches\tSystem/Library/Caches\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	mustMkdir("usr/bin")
+	if err := os.WriteFile(filepath.Join(root, "usr/bin/sudo"), []byte("ELF"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustMkdir("usr/libexec")
+	if err := os.WriteFile(filepath.Join(root, "usr/libexec/idroid-dns"), []byte("DNS"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	mustMkdir("System/Library/Templates/Data/private/etc")
 	if err := os.WriteFile(filepath.Join(root, "System/Library/Templates/Data/private/etc/hosts"), []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/Templates/Data/private/etc/sudoers"), []byte("%admin ALL=(ALL) ALL\n"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	mustMkdir("System/Library/Templates/Data/private/var/db/dslocal/nodes/Default/groups")
@@ -47,6 +58,13 @@ func TestPrepareMacOSData(t *testing.T) {
 	if err := writePlist(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.UserEventAgent-System.plist"), map[string]any{
 		"Label":     "com.apple.UserEventAgent-System",
 		"KeepAlive": true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"), map[string]any{
+		"Label":        "com.apple.mDNSResponder.reloaded",
+		"MachServices": map[string]any{"com.apple.dnssd.service": true, "com.apple.mDNSResponder.control": true},
+		"Sockets":      map[string]any{"Listeners": map[string]any{"SockPathName": "/var/run/mDNSResponder"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +96,11 @@ func TestPrepareMacOSData(t *testing.T) {
 				"Label":        "com.apple.other",
 				"RunAtLoad":    true,
 				"MachServices": map[string]any{"com.apple.other": true},
+			},
+			"/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist": map[string]any{
+				"Label":        "com.apple.mDNSResponder.reloaded",
+				"MachServices": map[string]any{"com.apple.dnssd.service": true, "com.apple.mDNSResponder.control": true},
+				"Sockets":      map[string]any{"Listeners": map[string]any{"SockPathName": "/var/run/mDNSResponder"}},
 			},
 		},
 	}); err != nil {
@@ -173,5 +196,28 @@ func TestPrepareMacOSData(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.MenuBarAgent.plist")); err != nil {
 		t.Errorf("MenuBarAgent plist should be kept in LaunchAgents: %v", err)
+	}
+
+	// Verify setuid bit restored on /usr/bin/sudo and DNS bridge wired in place of mDNSResponder.
+	sudoInfo, err := os.Stat(filepath.Join(root, "usr/bin/sudo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sudoInfo.Mode()&os.ModeSetuid == 0 {
+		t.Errorf("expected setuid bit on /usr/bin/sudo, got %v", sudoInfo.Mode())
+	}
+	dnsJob, ok := lds[dnsJobKey].(map[string]any)
+	if !ok || dnsJob["Label"] != "dev.idroid.dns" {
+		t.Fatalf("expected dev.idroid.dns in launchd.plist, got %#v", lds[dnsJobKey])
+	}
+	mdns := lds[mdnsJobKey].(map[string]any)
+	if _, hasSock := mdns["Sockets"]; hasSock {
+		t.Errorf("mDNSResponder should drop Sockets when idroid-dns is installed")
+	}
+	if ms, _ := mdns["MachServices"].(map[string]any); ms["com.apple.dnssd.service"] != nil {
+		t.Errorf("mDNSResponder should yield com.apple.dnssd.service when idroid-dns is installed")
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")); err != nil {
+		t.Errorf("expected on-disk dev.idroid.dns.plist: %v", err)
 	}
 }

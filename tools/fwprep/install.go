@@ -29,13 +29,15 @@ const (
 // A device's firmware: its IPSW and the members of it install reads. A watch has no OS
 // cryptex: its shared cache is on the System volume.
 type firmwareSet struct {
-	ipswSize       int64
-	systemImage    string
-	systemSize     uint64
-	cryptexImage   string // "" when the firmware has none
-	cryptexSize    uint64
-	deviceTree     string
-	deviceTreeSize uint64
+	ipswSize        int64
+	systemImage     string
+	systemSize      uint64
+	cryptexImage    string // "" when the firmware has none
+	cryptexSize     uint64
+	appCryptexImage string // "" when the firmware has none (macOS Safari App Cryptex)
+	appCryptexSize  uint64
+	deviceTree      string
+	deviceTreeSize  uint64
 }
 
 const phoneDevice = "iPhone14,7"
@@ -44,16 +46,19 @@ const phoneDevice = "iPhone14,7"
 // is iPadOS 27.2.1 (24B156, iPad mini 6th gen); the Mac's is macOS 27.2.1 (26B131, Mac14,2);
 // the app's FirmwareDownload.java has the same members.
 var firmwares = map[string]firmwareSet{
-	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, deviceTree, deviceTreeSize},
-	"iPad14,1":  {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "DeviceTree.j310ap.im4p", 40079},
-	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "DeviceTree.n207sap.im4p", 39613},
-	"Mac14,2":   {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "DeviceTree.j413ap.im4p", 45081},
+	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, "", 0, deviceTree, deviceTreeSize},
+	"iPad14,1":  {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, "", 0, "DeviceTree.j310ap.im4p", 40079},
+	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	"Mac14,2":   {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j413ap.im4p", 45081},
 }
 
 // members are what install reads of the firmware's IPSW, the device tree first; the
-// images are read in place, so they must be stored, not compressed.
+// large AEA images are read in place, so they must be stored, not compressed.
 func (f firmwareSet) members() []ipswMember {
 	m := []ipswMember{{deviceTreeDir + f.deviceTree, f.deviceTreeSize, false}}
+	if f.appCryptexImage != "" {
+		m = append(m, ipswMember{f.appCryptexImage, f.appCryptexSize, false})
+	}
 	if f.cryptexImage != "" {
 		m = append(m, ipswMember{f.cryptexImage, f.cryptexSize, true})
 	}
@@ -121,11 +126,20 @@ func install(args []string) error {
 		}
 		defer os.Remove(img(fw.deviceTree) + ".local")
 		open = func(name string) (*image, error) {
-			r, size, err := archive.section(name)
-			if err != nil {
+			if archive.isStored(name) {
+				r, size, err := archive.section(name)
+				if err != nil {
+					return nil, err
+				}
+				return openImageSource(img(name), r, size)
+			}
+			tmpPath := img(name) + ".local"
+			if err := archive.extractFile(name, tmpPath); err != nil {
 				return nil, err
 			}
-			return openImageSource(img(name), r, size)
+			im, err := openImage(tmpPath)
+			os.Remove(tmpPath)
+			return im, err
 		}
 	}
 	if err := os.RemoveAll(*root); err != nil {
@@ -167,6 +181,17 @@ func install(args []string) error {
 		}
 		cacheDir = filepath.Join(*root, cacheRel)
 	}
+	if fw.appCryptexImage != "" {
+		im, err = open(fw.appCryptexImage)
+		if err != nil {
+			return fmt.Errorf("App cryptex: %w", err)
+		}
+		err = extract(im, "", filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/App"), nil, nil)
+		im.Close()
+		if err != nil {
+			return fmt.Errorf("App cryptex: %w", err)
+		}
+	}
 
 	step("cache")
 	opts := HostOptions()
@@ -201,7 +226,7 @@ func install(args []string) error {
 		}
 	}
 	if !*keep && !*local {
-		for _, name := range []string{fw.systemImage, fw.cryptexImage} {
+		for _, name := range []string{fw.systemImage, fw.cryptexImage, fw.appCryptexImage} {
 			if name == "" {
 				continue
 			}

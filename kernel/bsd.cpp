@@ -855,10 +855,18 @@ constexpr int kUlockSlots = 512;
 UlockWaiters g_ulock_waiters[kUlockSlots];
 std::atomic<int> g_ulock_waiters_lock{0};
 
+std::atomic<uint32_t> g_sigwait_pending{0};
 }  // namespace
+
+void post_self_signal(int dsig) {
+  if (dsig < 1 || dsig >= 32) return;
+  g_sigwait_pending.fetch_or(1u << (dsig - 1), std::memory_order_release);
+  syscall(SYS_futex, &g_sigwait_pending, FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+}
 
 void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
+  g_sigwait_pending.store(0, std::memory_order_relaxed);
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
   for (auto& g : g_mutex_grants) {
@@ -1073,6 +1081,7 @@ Sys deliver_guest_signal(Ctx& c, int sig, const GuestSigAction& act, uint32_t re
 }  // namespace
 
 void reset_signals_on_exec() {
+  g_sigwait_pending.store(0, std::memory_order_relaxed);
   for (int s = 1; s < 32; ++s) {
     if (g_sigact[s].handler > 1) {
       g_sigact[s].handler = 0;
@@ -1081,6 +1090,28 @@ void reset_signals_on_exec() {
       g_sigact[s].flags = 0;
     }
   }
+}
+
+bool sigchld_caught(bool use_mask, uint32_t temp_mask) {
+  const uint32_t kSigChldBit = 1u << (20 - 1);
+  uint32_t eff = (use_mask ? temp_mask : t_sigmask) & ~kSigUnblockable;
+  return !(eff & kSigChldBit) && g_sigact[20].handler > 1 && g_sigact[20].tramp;
+}
+
+bool try_deliver_sigchld_eintr(Ctx& c, Sys* out, bool use_mask, uint32_t temp_mask) {
+  if (!sigchld_caught(use_mask, temp_mask)) return false;
+  int32_t cpid = 0, cstatus = 0, ccode = 1;
+  uint32_t cuid = 0;
+  if (!proc::waitable_child(&cpid, &cuid, &cstatus, &ccode, true)) return false;
+  const uint32_t kSigChldBit = 1u << (20 - 1);
+  uint32_t saved_mask = t_sigmask;
+  uint32_t eff = (use_mask ? temp_mask : t_sigmask) & ~kSigUnblockable;
+  GuestSigAction act = g_sigact[20];
+  uint32_t hmask = eff | act.mask | ((act.flags & 0x0010 /* SA_NODEFER */) ? 0 : kSigChldBit);
+  c.x()[0] = static_cast<uint64_t>(d::EINTR_);
+  c.uc->uc_mcontext.pstate |= (1ull << 29);
+  *out = deliver_guest_signal(c, 20, act, saved_mask, hmask, ccode, cpid, cuid, cstatus);
+  return true;
 }
 
 // Translates between Linux and Darwin (72-byte 64-bit) struct termios layouts.
@@ -1780,7 +1811,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_geteuid: return Sys::ok(proc::cred().euid);
     case B_getgid: return Sys::ok(proc::cred().rgid);
     case B_getegid: return Sys::ok(proc::cred().egid);
-    case B_issetugid: return Sys::ok(0);
+    case B_issetugid: return Sys::ok(proc::is_sugid() ? 1 : 0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
     case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
     case B_gettimeofday: {
@@ -1929,11 +1960,33 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ctx_switched();
     }
     case B_sigaltstack:
-    case B___sigwait:
       return Sys::ok();
+    case B___sigwait: case B___sigwait_nocancel: {
+      if (!vm::range_in_guest(a[0], 4)) return Sys::fail(d::EFAULT_);
+      if (a[1] && !vm::range_in_guest(a[1], 4)) return Sys::fail(d::EFAULT_);
+      uint32_t want = 0;
+      memcpy(&want, gp<uint8_t>(a[0]), 4);
+      want &= ~kSigUnblockable;
+      while (true) {
+        uint32_t cur = g_sigwait_pending.load(std::memory_order_acquire);
+        uint32_t hit = cur & want;
+        if (hit) {
+          int bit = __builtin_ctz(hit);
+          uint32_t mask = 1u << bit;
+          if ((g_sigwait_pending.fetch_and(~mask, std::memory_order_acq_rel) & mask) != 0) {
+            int32_t sig = bit + 1;
+            if (a[1]) memcpy(gp<uint8_t>(a[1]), &sig, 4);
+            return Sys::ok();
+          }
+          continue;
+        }
+        long r = syscall(SYS_futex, &g_sigwait_pending, FUTEX_WAIT_PRIVATE, cur, nullptr, nullptr, 0);
+        if (r < 0 && errno == EINTR) continue;
+      }
+    }
     case B_kill: return proc::kill(c, a);
     case B___pthread_kill:
-      ILOG(kMissing, "%s(%llu, %llu)", bsd_name(n), (unsigned long long)a[0], (unsigned long long)a[1]);
+      if (a[1] >= 1 && a[1] < 32) post_self_signal(static_cast<int>(a[1]));
       return Sys::ok();
 
     case B_shared_region_check_np:

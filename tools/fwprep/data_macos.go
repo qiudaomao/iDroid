@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const macOSLaunchdPruneVersion = "macos-g3-v9\n"
+const macOSLaunchdPruneVersion = "macos-g3-v10\n"
 
 // isMacOSRoot reports whether root holds a macOS system layout (firmlinks or macOS dyld cache).
 func isMacOSRoot(root string) bool {
@@ -223,6 +223,45 @@ func prepareMacOSData(root, ikernel string) error {
 	setModeXattr(filepath.Join(dataRoot, "private/var/audit"), 0o700)
 	setModeXattr(filepath.Join(dataRoot, "private/var/root"), 0o750)
 	setOwnerXattr(filepath.Join(dataRoot, "private/var/run"), 0, 1)
+
+	// Restore set-user-ID bits on standard macOS setuid tools (e.g. sudo/su/login) and
+	// enforce strict permissions on sudoers so uid 501 admins can elevate with sudo.
+	for _, rel := range []string{
+		"usr/bin/sudo",
+		"usr/bin/su",
+		"usr/bin/login",
+		"usr/bin/passwd",
+		"usr/bin/crontab",
+		"usr/bin/newgrp",
+		"usr/bin/top",
+		"sbin/ping",
+		"sbin/ping6",
+		"usr/sbin/traceroute",
+		"usr/sbin/traceroute6",
+	} {
+		p := filepath.Join(root, rel)
+		if _, err := os.Stat(p); err == nil {
+			_ = os.Chmod(p, 0o755|os.ModeSetuid)
+		}
+	}
+	sudoers := filepath.Join(dataRoot, "private/etc/sudoers")
+	if _, err := os.Stat(sudoers); err == nil {
+		_ = os.Chmod(sudoers, 0o640)
+		setModeXattr(sudoers, 0o440)
+		setOwnerXattr(sudoers, 0, 0)
+	}
+	sudoersD := filepath.Join(dataRoot, "private/etc/sudoers.d")
+	if _, err := os.Stat(sudoersD); err == nil {
+		setModeXattr(sudoersD, 0o750)
+		setOwnerXattr(sudoersD, 0, 0)
+	}
+	sudoTS := filepath.Join(dataRoot, "private/var/db/sudo/ts")
+	if err := os.MkdirAll(sudoTS, 0o700); err == nil {
+		setModeXattr(filepath.Join(dataRoot, "private/var/db/sudo"), 0o711)
+		setOwnerXattr(filepath.Join(dataRoot, "private/var/db/sudo"), 0, 0)
+		setModeXattr(sudoTS, 0o700)
+		setOwnerXattr(sudoTS, 0, 0)
+	}
 
 	// 4. Local user home ownership (501:20) and Setup Assistant skip markers.
 	userHome := filepath.Join(dataRoot, "Users/idroid")
@@ -679,6 +718,29 @@ func macOSProgramExists(root, prog string) bool {
 	return false
 }
 
+func macOSHasDNSBridge(root string) bool {
+	_, err := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	return err == nil
+}
+
+func macOSDNSJob() map[string]any {
+	return map[string]any{
+		"Label":            "dev.idroid.dns",
+		"ProgramArguments": []any{"/usr/libexec/idroid-dns", "--uds", "/var/run/mDNSResponder"},
+		"UserName":         "root",
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"MachServices":     map[string]any{"com.apple.dnssd.service": true},
+	}
+}
+
+func stripMDNSForBridge(job map[string]any) {
+	if ms, ok := job["MachServices"].(map[string]any); ok {
+		delete(ms, "com.apple.dnssd.service")
+	}
+	delete(job, "Sockets")
+}
+
 // pruneMacOSJob decides whether to keep a macOS LaunchDaemon job and strips boot-storm
 // triggers from non-core jobs. Returning false drops the job completely so launchd does
 // not publish black-hole MachServices ports for disabled or absent daemons.
@@ -692,6 +754,9 @@ func pruneMacOSJob(job map[string]any, disabled map[string]bool, root string, ch
 	}
 	if checkBins && !macOSProgramExists(root, macOSJobProgram(job)) {
 		return false
+	}
+	if label == "com.apple.mDNSResponder.reloaded" && macOSHasDNSBridge(root) {
+		stripMDNSForBridge(job)
 	}
 	if macOSLaunchdCoreKeepLabels[label] {
 		if label == "com.apple.UserEventAgent-System" {
@@ -774,6 +839,11 @@ func pruneMacOSLaunchdCache(root string) error {
 				delete(lds, key)
 			}
 		}
+		if macOSHasDNSBridge(root) {
+			lds[dnsJobKey] = macOSDNSJob()
+		} else {
+			delete(lds, dnsJobKey)
+		}
 	}
 
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
@@ -796,6 +866,14 @@ func pruneMacOSLaunchdCache(root string) error {
 	// remain registered on demand via MachServices without causing a login boot storm.
 	if err := pruneMacOSLaunchDir(root, "System/Library/LaunchDaemons", disabled, checkBins, false); err != nil {
 		return err
+	}
+	dnsPlist := filepath.Join(root, "System/Library/LaunchDaemons/dev.idroid.dns.plist")
+	if macOSHasDNSBridge(root) {
+		if err := writePlist(dnsPlist, macOSDNSJob()); err != nil {
+			return err
+		}
+	} else {
+		_ = os.Remove(dnsPlist)
 	}
 	if err := pruneMacOSLaunchDir(root, "System/Library/LaunchAgents", disabled, checkBins, false); err != nil {
 		return err

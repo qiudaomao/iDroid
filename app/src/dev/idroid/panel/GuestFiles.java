@@ -39,6 +39,8 @@ final class GuestFiles {
             return;
         }
         if (device.isMacOS()) {
+            copy(c, "assets/daemons-macos/", new File(root, "usr/libexec"));
+            macOSResolvConf(c, root);
             macOSDataRefresh(c, root);
             registry(c, root);
             return;
@@ -117,12 +119,48 @@ final class GuestFiles {
         }
     }
 
+    /**
+     * Populates /var/run/resolv.conf (target of /etc/resolv.conf) from Android's active
+     * network DNS servers so direct-UDP tools like nslookup and dig work alongside idroid-dns.
+     */
+    private static void macOSResolvConf(Context c, File root) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
+            android.net.LinkProperties lp = cm != null ? cm.getLinkProperties(cm.getActiveNetwork()) : null;
+            if (lp != null) {
+                for (java.net.InetAddress addr : lp.getDnsServers()) {
+                    if (addr instanceof java.net.Inet4Address) {
+                        sb.append("nameserver ").append(addr.getHostAddress()).append('\n');
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot query Android DNS servers", e);
+        }
+        if (sb.length() == 0) {
+            sb.append("nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
+        }
+        File out = new File(root, "System/Volumes/Data/private/var/run/resolv.conf");
+        try {
+            out.getParentFile().mkdirs();
+            File tmp = new File(out.getPath() + ".new");
+            try (OutputStream os = new FileOutputStream(tmp)) {
+                os.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            tmp.setReadable(true, false);
+            tmp.renameTo(out);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write macOS resolv.conf", e);
+        }
+    }
+
     // Matches macOSLaunchdPruneVersion in tools/fwprep/data_macos.go so existing macOS
     // roots pick up updated LaunchDaemon/LaunchAgent sets automatically on APK upgrade.
     private static void macOSDataRefresh(Context c, File root) {
         File stamp = new File(root, "System/Library/xpc/.idroid-pruned");
         try {
-            if (stamp.exists() && "macos-g3-v9\n".equals(
+            if (stamp.exists() && "macos-g3-v10\n".equals(
                     new String(readAll(stamp), java.nio.charset.StandardCharsets.UTF_8))) {
                 return;
             }

@@ -11,8 +11,9 @@
 
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/wait.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -64,6 +65,7 @@ pid_t fork_guest() {
 struct Proc {
   bool used;
   bool exited;
+  bool sigchld_sent;
   int32_t pid;
   int32_t ppid;
   int32_t host_pid;
@@ -76,6 +78,8 @@ struct Proc {
   char path[256];
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
+  bool sugid;                     // P_SUGID: set by setuid/setgid exec or cred change
+  char login[32];                 // session login name (setlogin/getlogin)
   uint32_t persona;               // kNoPersona, or the persona it was spawned into (inherited)
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
@@ -246,6 +250,7 @@ void init_first(int32_t pid) {
   p.ppid = 0;
   p.host_pid = getpid();
   p.task = 0;
+  snprintf(p.login, sizeof p.login, "%s", "root");
   p.persona = kNoPersona;
   p.coalitions[0] = 1;
   p.coalitions[1] = 2;
@@ -313,6 +318,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
+  bool is_script = false;
   int load_err = loader::map_executable(path_buf, &exe);
   if (load_err == 8 /* ENOEXEC */) {
     // Support #! script interpreters (e.g. shell scripts invoked directly).
@@ -357,6 +363,7 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
             snprintf(g_exe_path, 1024, "%s", path_buf);
             snprintf(self().path, sizeof self().path, "%s", path_buf);
             set_comm(self(), path_buf);
+            is_script = true;
             load_err = loader::map_executable(path_buf, &exe);
           }
         }
@@ -367,6 +374,35 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     logf("ikernel: cannot load %s: errno %d", path_buf, load_err);
     on_exit(127 << 8);
     _exit(127);
+  }
+  // Honor S_ISUID / S_ISGID on Mach-O executables (never on #! scripts) and update saved ids
+  // and P_SUGID, matching XNU's exec credential transition.
+  {
+    char hexec[path::kMax];
+    struct stat est{};
+    bool have_stat = !is_script && path::resolve(path_buf, true, hexec) == 0 &&
+                     stat(hexec, &est) == 0 && S_ISREG(est.st_mode);
+    if (have_stat) d::apply_guest_mode(est, hexec, -1, true);
+    shm::Hold h(g->lock);
+    Cred& cr = self().cred;
+    bool changed = false;
+    if (have_stat) {
+      if ((est.st_mode & S_ISUID) && est.st_uid != cr.euid) {
+        cr.euid = est.st_uid;
+        changed = true;
+      }
+      if ((est.st_mode & S_ISGID) && est.st_gid != cr.egid) {
+        cr.egid = est.st_gid;
+        changed = true;
+      }
+    }
+    cr.svuid = cr.euid;
+    cr.svgid = cr.egid;
+    self().sugid = changed || (cr.ruid != cr.euid) || (cr.rgid != cr.egid);
+    if (changed) {
+      ILOG(kLoad, "exec %s: sugid cred uid %u/%u/%u gid %u/%u/%u", path_buf,
+           cr.ruid, cr.euid, cr.svuid, cr.rgid, cr.egid, cr.svgid);
+    }
   }
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
@@ -470,8 +506,41 @@ bool poll_children() {
   return running;
 }
 
-bool waitable_child(int32_t* pid_out, uint32_t* uid_out, int32_t* status_out, int32_t* code_out) {
+bool waitable_child(int32_t* pid_out, uint32_t* uid_out, int32_t* status_out, int32_t* code_out,
+                    bool once_per_exit) {
   siginfo_t si{};
+  if (once_per_exit) {
+    struct Child { int slot; pid_t host; int32_t pid; uint32_t uid; };
+    Child kids[64];
+    int n = 0;
+    {
+      shm::Hold h(g->lock);
+      for (int k = 0; k < kMaxProcs && n < 64; ++k) {
+        Proc& p = g->procs[k];
+        if (!p.used || p.ppid != self().pid || p.host_pid <= 0 || p.sigchld_sent) continue;
+        kids[n++] = {k, p.host_pid, p.pid, p.cred.ruid};
+      }
+    }
+    for (int i = 0; i < n; ++i) {
+      si = {};
+      if (waitid(P_PID, static_cast<id_t>(kids[i].host), &si, WEXITED | WNOHANG | WNOWAIT) == 0 &&
+          si.si_pid == kids[i].host) {
+        {
+          shm::Hold h(g->lock);
+          Proc& p = g->procs[kids[i].slot];
+          if (!p.used || p.host_pid != kids[i].host || p.sigchld_sent) continue;
+          p.sigchld_sent = true;
+        }
+        if (pid_out) *pid_out = kids[i].pid;
+        if (uid_out) *uid_out = kids[i].uid;
+        if (status_out)
+          *status_out = si.si_code == CLD_EXITED ? (si.si_status & 0xff) : linux_signal_to_darwin(si.si_status);
+        if (code_out) *code_out = si.si_code == CLD_EXITED ? 1 /*CLD_EXITED*/ : 2 /*CLD_KILLED*/;
+        return true;
+      }
+    }
+    return false;
+  }
   if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) != 0 || si.si_pid == 0) return false;
   int32_t gpid = si.si_pid;
   uint32_t uid = 0;
@@ -628,6 +697,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.pid = pid;
     p.ppid = self().pid;
     p.cred = self().cred;
+    p.sugid = self().sugid;
+    memcpy(p.login, self().login, sizeof p.login);
     p.persona = self().persona;
     memcpy(p.audit_info, self().audit_info, sizeof p.audit_info);
     p.coalitions[0] = spawn_coalitions[0] ? spawn_coalitions[0] : self().coalitions[0];
@@ -775,6 +846,8 @@ trap::Sys fork() {
     p.pid = pid;
     p.ppid = self().pid;
     p.cred = self().cred;
+    p.sugid = self().sugid;
+    memcpy(p.login, self().login, sizeof p.login);
     p.persona = self().persona;
     memcpy(p.audit_info, self().audit_info, sizeof p.audit_info);
     p.coalitions[0] = self().coalitions[0];
@@ -856,6 +929,22 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+bool is_sugid() { return self().sugid; }
+
+void set_sugid(bool v) { self().sugid = v; }
+
+void set_login(const char* name) {
+  shm::Hold h(g->lock);
+  snprintf(self().login, sizeof self().login, "%s", name && name[0] ? name : "root");
+}
+
+void get_login(char* out, size_t cap) {
+  if (!out || !cap) return;
+  shm::Hold h(g->lock);
+  const char* src = self().login[0] ? self().login : "root";
+  snprintf(out, cap, "%s", src);
+}
+
 int assume_identity(uint32_t uid, uint32_t gid) {
   if (self().cred.euid != 0) return d::EPERM_;
   if (uid == kAuthIdNone) {
@@ -864,7 +953,7 @@ int assume_identity(uint32_t uid, uint32_t gid) {
     return 0;
   }
   if (assumed()) return d::EPERM_;
-  t_cred = {uid, uid, uid, gid, gid, gid};
+  t_cred = {uid, uid, uid, gid, gid, gid, 0, {}};
   t_assumed_by = self().pid;
   return 0;
 }
@@ -909,6 +998,15 @@ bool cred_of_pid(int32_t pid, Cred* out) {
   Proc* p = by_pid(pid);
   if (!p) return false;
   *out = p->cred;
+  return true;
+}
+
+bool cred_of_host_pid(int32_t hpid, Cred* out, int32_t* gpid_out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_host_pid(hpid);
+  if (!p) return false;
+  if (out) *out = p->cred;
+  if (gpid_out) *gpid_out = p->pid;
   return true;
 }
 
@@ -1008,7 +1106,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT) {
-    ILOG(kMissing, "kill(self, %d): guest signal delivery not implemented", static_cast<int>(a[1]));
+    trap::post_self_signal(static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
   if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));

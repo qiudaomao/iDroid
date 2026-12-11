@@ -132,6 +132,11 @@ for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; 
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -f build/guest-dns-macos/idroid-dns ]; then
+  mkdir -p "$O/assets/daemons-macos"
+  cp build/guest-dns-macos/idroid-dns "$O/assets/daemons-macos/"
+  (cd "$O" && zip -q -r base.apk assets/daemons-macos)
+fi
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)

@@ -340,8 +340,14 @@ func (e *extractor) file(r *apfs.Reader, buf []byte, job fileJob) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(job.path, unixMode(f.Mode)|0o600); err != nil {
-		return err
+	mode := unixMode(f.Mode) | 0o600
+	if err := os.Chmod(job.path, mode); err != nil {
+		if mode&(fs.ModeSetuid|fs.ModeSetgid) == 0 {
+			return err
+		}
+		if err2 := os.Chmod(job.path, mode&^(fs.ModeSetuid|fs.ModeSetgid)); err2 != nil {
+			return err2
+		}
 	}
 	e.files.Add(1)
 	return nil
@@ -367,9 +373,10 @@ func (e *extractor) finish() error {
 	return nil
 }
 
-// unixMode keeps the permission bits; set-id bits mean nothing to the host's file system.
+// unixMode keeps permission bits including sticky and set-id bits (ikernel honors
+// S_ISUID/S_ISGID on exec).
 func unixMode(m fs.FileMode) fs.FileMode {
-	return m.Perm() | (m & fs.ModeSticky)
+	return m.Perm() | (m & (fs.ModeSticky | fs.ModeSetuid | fs.ModeSetgid))
 }
 
 func extractCmd(args []string) error {
