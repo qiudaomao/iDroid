@@ -1,0 +1,602 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Sat, 12 Dec 2026 11:54:15 +0800
+Subject: [PATCH] bundle: sample unturned surface for rotated IOSurface
+ textures and flush at pass end
+
+On Apple GPUs, a rotated IOSurface texture (MTLTextureDescriptor.rotation != 0) turns pixels when written as a render target, while sampling it from a shader reads the underlying unturned physical surface layout. Core Animation relies on this in landscape mode: backdrop and Liquid Glass capture passes allocate portrait scratch textures and sample the framebuffer texture directly, then rotate the blurred result back when compositing.
+
+Previously RgfxRotatedSurface kept shader reads bound to the landscape Private 'drawn' texture and only turned 'drawn' into the portrait IOSurface texture at command buffer commit (even after encodeSignalEvent:). In landscape iPadOS, this caused every CABackdropLayer capture (Notification Center pull-down, Dock Liquid Glass, Safari toolbar glass) to sample the landscape texture as portrait, producing 90-degree rotated, aspect-stretched backdrop content.
+
+Fix this by:
+- Enabling ShaderRead (framebufferOnly=NO) on the underlying surfaceTexture.
+- Flushing rotated render-target writes into surfaceTexture at each render / parallel render pass endEncoding (before later shader reads in the same command buffer, before signal events, and before commit), including MSAA resolve targets.
+- Redirecting shader texture bindings (render vertex/fragment/tile/object/mesh, compute, argument encoders, and useResource:) on rotated textures to surfaceTexture, while keeping rgfx_turn_fragment reading the drawn texture.
+- Propagating rotated surface info onto texture views of rotated textures.
+- Avoiding a static std::mutex destructor in turnPipeline so bundle_exit_check passes.
+
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ guest/bundle/src/RgfxArgumentEncoder.mm |   2 +
+ guest/bundle/src/RgfxCommandObjects.mm  | 154 ++++++++++++++----------
+ guest/bundle/src/RgfxRotatedSurface.h   |  37 ++++--
+ guest/bundle/src/RgfxRotatedSurface.mm  |  74 ++++++++++--
+ guest/bundle/src/RgfxTexture.mm         |   2 +
+ 5 files changed, 191 insertions(+), 78 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxArgumentEncoder.mm b/guest/bundle/src/RgfxArgumentEncoder.mm
+index a17e104657d6290bc94607a3b4b09183770be1fc..87ebad68fc30f3cfd9a198b2cf59606b0d0b7307 100644
+--- a/guest/bundle/src/RgfxArgumentEncoder.mm
++++ b/guest/bundle/src/RgfxArgumentEncoder.mm
+@@ -7,6 +7,7 @@
+ 
+ #import "RgfxFunction.h"
+ #import "RgfxMetalError.h"
++#import "RgfxRotatedSurface.h"
+ #import "RgfxTexture.h" // rgfxAppleGPU
+ #import "RgfxUnsupported.h"
+ 
+@@ -400,6 +401,7 @@ - (void)setBuffers:(const id<MTLBuffer> __nullable[__nonnull])buffers
+ 
+ - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+ {
++	texture = rgfxRotatedSampledTexture(texture);
+ 	if (RgfxIsResource(texture))
+ 		RgfxEscapes((RgfxResource *)texture, RGFX_BUFFER_ESCAPED_ARGUMENT_ENCODER);
+ 	[self rgfxWord:texture != nil ? resourceId(texture.gpuResourceID) : 0 atIndex:index cmd:_cmd];
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index e485c0c77937b7360d7e4e4c0a7124406451a80f..9a6138d5e3d39464e95f2add8957df08611c09a7 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -1745,6 +1745,7 @@ - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)r
+ - (void)rgfxFailUnposted:(NSInteger)code;
+ - (void)rgfxLetRegionWorkGo;
+ - (void)rgfxTakeStopped;
++- (void)rgfxFlushRotatedWrites;
+ @end
+ 
+ // The encoders' inline bytes go to their command buffer's upload arena, handed over as the
+@@ -2342,6 +2343,15 @@ - (void)commitAndHold
+ 	[self commit];
+ }
+ 
++- (void)rgfxFlushRotatedWrites
++{
++	if (_rotatedWrites != nil && !_committed && !_encoder->encoderOpen()) {
++		NSArray *rotated = _rotatedWrites;
++		_rotatedWrites = nil;
++		rgfxRotatedEncode(self, rotated);
++	}
++}
++
+ - (void)commit
+ {
+ 	// A no-copy buffer's escape note that an act on this thread found gone (RgfxEscapes, a
+@@ -2350,14 +2360,9 @@ - (void)commit
+ 	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
+ 	// held first (RgfxSerializer::postHeldCreates, publishVia).
+ 	std::atomic_thread_fence(std::memory_order_acquire);
+-	// The turned surface textures it drew into go into their surfaces as its last passes, before
+-	// anything of the commit (RgfxRotatedSurface.h); with an encoder open or a second commit the
+-	// checks below end the process first.
+-	if (_rotatedWrites != nil && !_committed && !_encoder->encoderOpen()) {
+-		NSArray *rotated = _rotatedWrites;
+-		_rotatedWrites = nil;
+-		rgfxRotatedEncode(self, rotated);
+-	}
++	// Flush any turned surface textures still pending (normally already turned at each pass's
++	// endEncoding, before subsequent shader reads and signal events).
++	[self rgfxFlushRotatedWrites];
+ 	// Its commit's time, where its stream carries the guest's times: on entry.
+ 	if (_encoder->stampsGuestTimes())
+ 		_encoder->noteCommitted(rgfxGuestClockNs());
+@@ -4269,8 +4274,13 @@ - (void)endEncoding
+ 	// What is left of its run of the inline bytes' chunk, for the buffer's next encoder.
+ 	if (_uploads != nullptr)
+ 		_uploads->release(_uploadCursor);
+-	// Last: the buffer may go with it, and its RgfxEncoder with it.
++	// Last: the buffer may go with it, and its RgfxEncoder with it. Turn any rotated surface
++	// attachments into their underlying IOSurfaces now, while no encoder is open, so later
++	// shader reads and signal events in this command buffer see the updated surface.
++	id<MTLCommandBuffer> cb = _commandBufferHold;
+ 	_commandBufferHold = nil;
++	if (_emitEnd && [(id)cb isKindOfClass:[RgfxCmdBuffer class]])
++		[(RgfxCmdBuffer *)cb rgfxFlushRotatedWrites];
+ }
+ 
+ // --- state -------------------------------------------------------------------
+@@ -4467,19 +4477,21 @@ - (void)setVertexBufferOffset:(NSUInteger)offset
+ }
+ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+ {
++	id<MTLTexture> tex = rgfxRotatedSampledTexture(texture);
+ 	bool overSurface = false;
+ 	RgfxTextureBinding e = {};
+-	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
+-	_vertexSurfaces.bind(index, texture, overSurface);
++	e.texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++	_vertexSurfaces.bind(index, tex, overSurface);
+ 	_enc->renderSetVertexTextures(index, &e, 1);
+ }
+ - (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
+ {
+ 	std::vector<RgfxTextureBinding> t(range.length);
+ 	for (NSUInteger i = 0; i < range.length; i++) {
++		id<MTLTexture> tex = rgfxRotatedSampledTexture(textures[i]);
+ 		bool overSurface = false;
+-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
+-		_vertexSurfaces.bind(range.location + i, textures[i], overSurface);
++		t[i].texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++		_vertexSurfaces.bind(range.location + i, tex, overSurface);
+ 	}
+ 	_enc->renderSetVertexTextures(range.location, t.empty() ? nullptr : t.data(),
+ 	                              static_cast<uint32_t>(range.length));
+@@ -4550,18 +4562,20 @@ - (void)setFragmentBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+ }
+ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+ {
++	id<MTLTexture> tex = rgfxRotatedSampledTexture(texture);
+ 	bool overSurface = false;
+-	const uint64_t obj = rgfxBinds(_enc, texture, &overSurface);
+-	_fragmentSurfaces.bind(index, texture, overSurface);
++	const uint64_t obj = rgfxBinds(_enc, tex, &overSurface);
++	_fragmentSurfaces.bind(index, tex, overSurface);
+ 	_enc->renderSetFragmentTexture(obj, index);
+ }
+ - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
+ {
+ 	std::vector<RgfxTextureBinding> t(range.length);
+ 	for (NSUInteger i = 0; i < range.length; i++) {
++		id<MTLTexture> tex = rgfxRotatedSampledTexture(textures[i]);
+ 		bool overSurface = false;
+-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
+-		_fragmentSurfaces.bind(range.location + i, textures[i], overSurface);
++		t[i].texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++		_fragmentSurfaces.bind(range.location + i, tex, overSurface);
+ 	}
+ 	_enc->renderSetFragmentTextures(range.location, t.empty() ? nullptr : t.data(),
+ 	                                static_cast<uint32_t>(range.length));
+@@ -4635,15 +4649,16 @@ - (void)setTileBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+ }
+ - (void)setTileTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+ {
++	id<MTLTexture> tex = rgfxRotatedSampledTexture(texture);
+ 	RgfxTextureBinding e = {};
+-	e.texture_obj_id = rgfxBinds(_enc, texture);
++	e.texture_obj_id = rgfxBinds(_enc, tex);
+ 	_enc->renderSetTileTextures(index, &e, 1);
+ }
+ - (void)setTileTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
+ {
+ 	std::vector<RgfxTextureBinding> t(range.length);
+ 	for (NSUInteger i = 0; i < range.length; i++) {
+-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i]);
++		t[i].texture_obj_id = rgfxBinds(_enc, rgfxRotatedSampledTexture(textures[i]));
+ 	}
+ 	_enc->renderSetTileTextures(range.location, t.empty() ? nullptr : t.data(),
+ 	                            static_cast<uint32_t>(range.length));
+@@ -4870,13 +4885,14 @@ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
+ }
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+ {
++	id<MTLResource> res = rgfxRotatedSampledResource(resource);
+ 	RgfxResourceBinding e = {};
+-	e.obj_id = rgfxUses(_enc, resource, usage);
+-	e.kind = rgfxResourceKind(resource);
+-	rgfxNoteResident(_vertexSurfaces, resource, usage);
+-	rgfxNoteResident(_fragmentSurfaces, resource, usage);
+-	rgfxNoteResident(_objectSurfaces, resource, usage);
+-	rgfxNoteResident(_meshSurfaces, resource, usage);
++	e.obj_id = rgfxUses(_enc, res, usage);
++	e.kind = rgfxResourceKind(res);
++	rgfxNoteResident(_vertexSurfaces, res, usage);
++	rgfxNoteResident(_fragmentSurfaces, res, usage);
++	rgfxNoteResident(_objectSurfaces, res, usage);
++	rgfxNoteResident(_meshSurfaces, res, usage);
+ 	_enc->renderUseResources(&e, 1, static_cast<uint64_t>(usage));
+ }
+ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
+@@ -4885,12 +4901,13 @@ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
+ {
+ 	std::vector<RgfxResourceBinding> r(count);
+ 	for (NSUInteger i = 0; i < count; i++) {
+-		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
+-		r[i].kind = rgfxResourceKind(resources[i]);
+-		rgfxNoteResident(_vertexSurfaces, resources[i], usage);
+-		rgfxNoteResident(_fragmentSurfaces, resources[i], usage);
+-		rgfxNoteResident(_objectSurfaces, resources[i], usage);
+-		rgfxNoteResident(_meshSurfaces, resources[i], usage);
++		id<MTLResource> res = rgfxRotatedSampledResource(resources[i]);
++		r[i].obj_id = rgfxUses(_enc, res, usage);
++		r[i].kind = rgfxResourceKind(res);
++		rgfxNoteResident(_vertexSurfaces, res, usage);
++		rgfxNoteResident(_fragmentSurfaces, res, usage);
++		rgfxNoteResident(_objectSurfaces, res, usage);
++		rgfxNoteResident(_meshSurfaces, res, usage);
+ 	}
+ 	_enc->renderUseResources(r.empty() ? nullptr : r.data(), static_cast<uint32_t>(count),
+ 	                         static_cast<uint64_t>(usage));
+@@ -4899,17 +4916,18 @@ - (void)useResource:(id<MTLResource>)resource
+               usage:(MTLResourceUsage)usage
+              stages:(MTLRenderStages)stages
+ {
++	id<MTLResource> res = rgfxRotatedSampledResource(resource);
+ 	RgfxResourceBinding e = {};
+-	e.obj_id = rgfxUses(_enc, resource, usage);
+-	e.kind = rgfxResourceKind(resource);
++	e.obj_id = rgfxUses(_enc, res, usage);
++	e.kind = rgfxResourceKind(res);
+ 	if (stages & MTLRenderStageVertex)
+-		rgfxNoteResident(_vertexSurfaces, resource, usage);
++		rgfxNoteResident(_vertexSurfaces, res, usage);
+ 	if (stages & MTLRenderStageFragment)
+-		rgfxNoteResident(_fragmentSurfaces, resource, usage);
++		rgfxNoteResident(_fragmentSurfaces, res, usage);
+ 	if (stages & MTLRenderStageObject)
+-		rgfxNoteResident(_objectSurfaces, resource, usage);
++		rgfxNoteResident(_objectSurfaces, res, usage);
+ 	if (stages & MTLRenderStageMesh)
+-		rgfxNoteResident(_meshSurfaces, resource, usage);
++		rgfxNoteResident(_meshSurfaces, res, usage);
+ 	_enc->renderUseResourcesStages(&e, 1, static_cast<uint64_t>(usage),
+ 	                               static_cast<uint64_t>(stages));
+ }
+@@ -4920,16 +4938,17 @@ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
+ {
+ 	std::vector<RgfxResourceBinding> r(count);
+ 	for (NSUInteger i = 0; i < count; i++) {
+-		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
+-		r[i].kind = rgfxResourceKind(resources[i]);
++		id<MTLResource> res = rgfxRotatedSampledResource(resources[i]);
++		r[i].obj_id = rgfxUses(_enc, res, usage);
++		r[i].kind = rgfxResourceKind(res);
+ 		if (stages & MTLRenderStageVertex)
+-			rgfxNoteResident(_vertexSurfaces, resources[i], usage);
++			rgfxNoteResident(_vertexSurfaces, res, usage);
+ 		if (stages & MTLRenderStageFragment)
+-			rgfxNoteResident(_fragmentSurfaces, resources[i], usage);
++			rgfxNoteResident(_fragmentSurfaces, res, usage);
+ 		if (stages & MTLRenderStageObject)
+-			rgfxNoteResident(_objectSurfaces, resources[i], usage);
++			rgfxNoteResident(_objectSurfaces, res, usage);
+ 		if (stages & MTLRenderStageMesh)
+-			rgfxNoteResident(_meshSurfaces, resources[i], usage);
++			rgfxNoteResident(_meshSurfaces, res, usage);
+ 	}
+ 	_enc->renderUseResourcesStages(r.empty() ? nullptr : r.data(), static_cast<uint32_t>(count),
+ 	                               static_cast<uint64_t>(usage), static_cast<uint64_t>(stages));
+@@ -5279,10 +5298,11 @@ - (void)setObjectTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)in
+ 			RGFX_UNSUPPORTED(kNoMeshes);
+ 		return;
+ 	}
++	id<MTLTexture> tex = rgfxRotatedSampledTexture(texture);
+ 	bool overSurface = false;
+ 	RgfxTextureBinding e = {};
+-	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
+-	_objectSurfaces.bind(index, texture, overSurface);
++	e.texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++	_objectSurfaces.bind(index, tex, overSurface);
+ 	_enc->renderSetObjectTextures(index, &e, 1);
+ }
+ - (void)setObjectTextures:(const id<MTLTexture> __nullable[__nonnull])textures withRange:(NSRange)range
+@@ -5294,9 +5314,10 @@ - (void)setObjectTextures:(const id<MTLTexture> __nullable[__nonnull])textures w
+ 	}
+ 	std::vector<RgfxTextureBinding> t(range.length);
+ 	for (NSUInteger i = 0; i < range.length; i++) {
++		id<MTLTexture> tex = rgfxRotatedSampledTexture(textures[i]);
+ 		bool overSurface = false;
+-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
+-		_objectSurfaces.bind(range.location + i, textures[i], overSurface);
++		t[i].texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++		_objectSurfaces.bind(range.location + i, tex, overSurface);
+ 	}
+ 	_enc->renderSetObjectTextures(range.location, t.empty() ? nullptr : t.data(),
+ 	                              static_cast<uint32_t>(range.length));
+@@ -5416,10 +5437,11 @@ - (void)setMeshTexture:(nullable id<MTLTexture>)texture atIndex:(NSUInteger)inde
+ 			RGFX_UNSUPPORTED(kNoMeshes);
+ 		return;
+ 	}
++	id<MTLTexture> tex = rgfxRotatedSampledTexture(texture);
+ 	bool overSurface = false;
+ 	RgfxTextureBinding e = {};
+-	e.texture_obj_id = rgfxBinds(_enc, texture, &overSurface);
+-	_meshSurfaces.bind(index, texture, overSurface);
++	e.texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++	_meshSurfaces.bind(index, tex, overSurface);
+ 	_enc->renderSetMeshTextures(index, &e, 1);
+ }
+ - (void)setMeshTextures:(const id<MTLTexture> __nullable[__nonnull])textures withRange:(NSRange)range
+@@ -5431,9 +5453,10 @@ - (void)setMeshTextures:(const id<MTLTexture> __nullable[__nonnull])textures wit
+ 	}
+ 	std::vector<RgfxTextureBinding> t(range.length);
+ 	for (NSUInteger i = 0; i < range.length; i++) {
++		id<MTLTexture> tex = rgfxRotatedSampledTexture(textures[i]);
+ 		bool overSurface = false;
+-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
+-		_meshSurfaces.bind(range.location + i, textures[i], overSurface);
++		t[i].texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++		_meshSurfaces.bind(range.location + i, tex, overSurface);
+ 	}
+ 	_enc->renderSetMeshTextures(range.location, t.empty() ? nullptr : t.data(),
+ 	                            static_cast<uint32_t>(range.length));
+@@ -5964,18 +5987,20 @@ - (void)setBufferOffset:(NSUInteger)offset
+ }
+ - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+ {
++	id<MTLTexture> tex = rgfxRotatedSampledTexture(texture);
+ 	bool overSurface = false;
+-	const uint64_t obj = rgfxBinds(_enc, texture, &overSurface);
+-	_surfaces.bind(index, texture, overSurface);
++	const uint64_t obj = rgfxBinds(_enc, tex, &overSurface);
++	_surfaces.bind(index, tex, overSurface);
+ 	_enc->computeSetTexture(obj, index);
+ }
+ - (void)setTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range
+ {
+ 	std::vector<RgfxComputeTextureBinding> t(range.length);
+ 	for (NSUInteger i = 0; i < range.length; i++) {
++		id<MTLTexture> tex = rgfxRotatedSampledTexture(textures[i]);
+ 		bool overSurface = false;
+-		t[i].texture_obj_id = rgfxBinds(_enc, textures[i], &overSurface);
+-		_surfaces.bind(range.location + i, textures[i], overSurface);
++		t[i].texture_obj_id = rgfxBinds(_enc, tex, &overSurface);
++		_surfaces.bind(range.location + i, tex, overSurface);
+ 	}
+ 	_enc->computeSetTextures(range.location, t.empty() ? nullptr : t.data(),
+ 	                         static_cast<uint32_t>(range.length));
+@@ -6073,10 +6098,11 @@ - (void)waitForFence:(id<MTLFence>)fence
+ }
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+ {
++	id<MTLResource> res = rgfxRotatedSampledResource(resource);
+ 	RgfxComputeResourceRef e = {};
+-	e.obj_id = rgfxUses(_enc, resource, usage);
+-	e.kind = rgfxResourceKind(resource);
+-	rgfxNoteResident(_surfaces, resource, usage);
++	e.obj_id = rgfxUses(_enc, res, usage);
++	e.kind = rgfxResourceKind(res);
++	rgfxNoteResident(_surfaces, res, usage);
+ 	_enc->computeUseResources(&e, 1, static_cast<uint64_t>(usage));
+ }
+ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
+@@ -6085,9 +6111,10 @@ - (void)useResources:(const id<MTLResource> __nonnull[__nonnull])resources
+ {
+ 	std::vector<RgfxComputeResourceRef> r(count);
+ 	for (NSUInteger i = 0; i < count; i++) {
+-		r[i].obj_id = rgfxUses(_enc, resources[i], usage);
+-		r[i].kind = rgfxResourceKind(resources[i]);
+-		rgfxNoteResident(_surfaces, resources[i], usage);
++		id<MTLResource> res = rgfxRotatedSampledResource(resources[i]);
++		r[i].obj_id = rgfxUses(_enc, res, usage);
++		r[i].kind = rgfxResourceKind(res);
++		rgfxNoteResident(_surfaces, res, usage);
+ 	}
+ 	_enc->computeUseResources(r.empty() ? nullptr : r.data(), static_cast<uint32_t>(count),
+ 	                          static_cast<uint64_t>(usage));
+@@ -6971,6 +6998,7 @@ - (void)popDebugGroup
+ 
+ - (void)endEncoding
+ {
++	BOOL flushed = NO;
+ 	if (!_ended) {
+ 		_ended = YES;
+ 		os_unfair_lock_lock(&_subsLock);
+@@ -6995,9 +7023,13 @@ - (void)endEncoding
+ 		if (_barrier.fences[_barrier.slot] != 0)
+ 			_enc->renderUpdateFence(_barrier.fences[_barrier.slot], kRgfxBarrierRenderStages);
+ 		_enc->endEncoder();
++		flushed = YES;
+ 	}
+ 	// Last: the buffer may go with it, and its RgfxEncoder with it.
++	id<MTLCommandBuffer> cb = _commandBufferHold;
+ 	_commandBufferHold = nil;
++	if (flushed && [(id)cb isKindOfClass:[RgfxCmdBuffer class]])
++		[(RgfxCmdBuffer *)cb rgfxFlushRotatedWrites];
+ }
+ 
+ - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex
+diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
+index 1f52eaa570a87e9c57be9994d4332aa1e8c12c4f..4c96c4175d8c10f421acdcf51e2b15227a5fb8e4 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.h
++++ b/guest/bundle/src/RgfxRotatedSurface.h
+@@ -13,14 +13,17 @@
+  * surface's height.
+  *
+  * Here the creator answers a texture of the descriptor's own shape that is no surface's
+- * (Private), which every encoder draws into and reads as the client asks, and keeps beside it a
+- * texture over the surface of the surface's shape. A command buffer that renders into the first
+- * (a colour attachment of a render pass) draws it, turned, into the second as the last pass
+- * before its commit, so the surface holds what an Apple GPU would have written by the time the
+- * buffer completes, and the surface's writers and the kext's locks see that pass as any other
+- * write (RgfxIOSurface.h). The pass is a full-screen triangle reading the texel each surface
+- * pixel shows, compiled from source at the first such texture in the process, as the window
+- * server compiles its own (CA_DISABLE_PRECOMPILED_PIPELINES).
++ * (Private), which render passes draw into as the client asks, and keeps beside it a texture over
++ * the surface of the surface's shape. On an Apple GPU, sampling a turned IOSurface texture reads
++ * the underlying physical surface layout rather than the rotated render-target shape (Core
++ * Animation's backdrop capture allocates a portrait scratch texture and samples the framebuffer
++ * texture directly in that layout, then un-rotates when compositing the blur back). Each render
++ * pass that writes a turned texture therefore turns it into its surface texture as soon as the
++ * pass ends (before any later shader reads in the same command buffer, before signal events, and
++ * before commit), and shader texture bindings (fragment, vertex, tile, object, mesh, compute,
++ * argument buffers, and useResource:) read the unturned surface texture. The pass is a full-screen
++ * triangle reading the texel each surface pixel shows, compiled from source at the first such
++ * texture in the process, as the window server compiles its own (CA_DISABLE_PRECOMPILED_PIPELINES).
+  *
+  * Rotation n turns the contents by n quarter turns; 2 is a half turn. Writes other than render
+  * attachments (blits into the texture, shader writes) are not carried to the surface.
+@@ -47,8 +50,22 @@ id<MTLTexture> _Nullable rgfxNewRotatedSurfaceTexture(id<MTLDevice> device,
+                                                       IOSurfaceRef surface, NSUInteger plane,
+                                                       NSUInteger rotation);
+ 
+-/// Adds to `*pending` (made at the first) each colour attachment of `pass` that is a turned
+-/// texture, once.
++/// If `parent` is a turned texture, attaches the matching turned-surface view over its underlying
++/// surface texture to `view`.
++void rgfxRotatedAttachView(id<MTLTexture> parent, id<MTLTexture> view, MTLPixelFormat format,
++                           MTLTextureType type, NSRange levels, NSRange slices,
++                           MTLTextureSwizzleChannels swizzle, BOOL subrange, BOOL swizzled);
++
++/// The texture shaders sample for `texture`: the underlying unturned surface texture for a turned
++/// texture, and `texture` itself otherwise (and while rgfxRotatedEncode reads the drawn texture).
++id<MTLTexture> _Nullable rgfxRotatedSampledTexture(id<MTLTexture> _Nullable texture);
++
++/// The resource shader residency (useResource:) binds for `resource`: the underlying unturned
++/// surface texture where `resource` is a turned texture, and `resource` itself otherwise.
++id<MTLResource> _Nullable rgfxRotatedSampledResource(id<MTLResource> _Nullable resource);
++
++/// Adds to `*pending` (made at the first) each colour attachment (and resolve target) of `pass`
++/// that is a turned texture, once.
+ void rgfxRotatedNoteRenderPass(NSMutableArray *_Nullable __strong *_Nonnull pending,
+                                MTLRenderPassDescriptor *pass);
+ 
+diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+index a47c82f8e20a60e93d27a0dd83cd83d307318ebd..419afec3e4afd6b46b4819a5ec13a66e88fab47d 100644
+--- a/guest/bundle/src/RgfxRotatedSurface.mm
++++ b/guest/bundle/src/RgfxRotatedSurface.mm
+@@ -35,9 +35,14 @@ @implementation RgfxRotatedSurfaceInfo
+ static char kRgfxRotatedKey;
+ 
+ // Whether any turned texture was made in the process: until then a render pass looks at none of
+-// its attachments.
++// its attachments and shader bindings pass through unchanged.
+ static std::atomic<bool> gRgfxRotatedMade{false};
+ 
++// True on this thread only while rgfxRotatedEncode binds the drawn texture as its own source,
++// so rgfxRotatedSampledTexture leaves it as the drawn texture instead of redirecting to the
++// surface texture being written.
++static thread_local bool tRgfxTurning = false;
++
+ NSUInteger rgfxDescriptorRotation(MTLTextureDescriptor *descriptor)
+ {
+ 	if (descriptor == nil || ![descriptor respondsToSelector:@selector(rotation)])
+@@ -64,7 +69,9 @@ NSUInteger rgfxDescriptorRotation(MTLTextureDescriptor *descriptor)
+ 		onSurface.width = descriptor.height;
+ 		onSurface.height = descriptor.width;
+ 	}
+-	onSurface.usage |= MTLTextureUsageRenderTarget;
++	if ([onSurface respondsToSelector:@selector(setFramebufferOnly:)])
++		[(id<RgfxRotatedDescriptor>)onSurface setFramebufferOnly:NO];
++	onSurface.usage |= MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+ 	id<MTLTexture> surfaceTexture = [device newTextureWithDescriptor:onSurface
+ 	                                                       iosurface:surface
+ 	                                                           plane:plane];
+@@ -93,24 +100,75 @@ NSUInteger rgfxDescriptorRotation(MTLTextureDescriptor *descriptor)
+ 	objc_setAssociatedObject(texture, &kRgfxRotatedKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ 	if (!gRgfxRotatedMade.exchange(true, std::memory_order_release))
+ 		rgfxLogLine(@"RGFX: a turned texture over surface %u (rotation %lu, %lux%lu): drawn "
+-		            @"apart and turned into the surface at each commit that renders into it",
++		            @"apart and turned into the surface after each render pass that writes it",
+ 		            IOSurfaceGetID(surface), (unsigned long)rotation,
+ 		            (unsigned long)descriptor.width, (unsigned long)descriptor.height);
+ 	return texture;
+ }
+ 
++void rgfxRotatedAttachView(id<MTLTexture> parent, id<MTLTexture> view, MTLPixelFormat format,
++                           MTLTextureType type, NSRange levels, NSRange slices,
++                           MTLTextureSwizzleChannels swizzle, BOOL subrange, BOOL swizzled)
++{
++	if (!gRgfxRotatedMade.load(std::memory_order_acquire) || parent == nil || view == nil)
++		return;
++	RgfxRotatedSurfaceInfo *info = rotatedInfo(parent);
++	if (info == nil || info.surfaceTexture == nil)
++		return;
++	id<MTLTexture> surfaceView = nil;
++	if (swizzled)
++		surfaceView = [info.surfaceTexture newTextureViewWithPixelFormat:format
++		                                                     textureType:type
++		                                                          levels:levels
++		                                                          slices:slices
++		                                                         swizzle:swizzle];
++	else if (subrange)
++		surfaceView = [info.surfaceTexture newTextureViewWithPixelFormat:format
++		                                                     textureType:type
++		                                                          levels:levels
++		                                                          slices:slices];
++	else
++		surfaceView = [info.surfaceTexture newTextureViewWithPixelFormat:format];
++	if (surfaceView == nil)
++		return;
++	RgfxRotatedSurfaceInfo *viewInfo = [RgfxRotatedSurfaceInfo new];
++	viewInfo.surfaceTexture = surfaceView;
++	viewInfo.rotation = info.rotation;
++	objc_setAssociatedObject(view, &kRgfxRotatedKey, viewInfo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++id<MTLTexture> rgfxRotatedSampledTexture(id<MTLTexture> texture)
++{
++	if (!gRgfxRotatedMade.load(std::memory_order_acquire) || texture == nil || tRgfxTurning)
++		return texture;
++	RgfxRotatedSurfaceInfo *info = rotatedInfo(texture);
++	return info != nil && info.surfaceTexture != nil ? info.surfaceTexture : texture;
++}
++
++id<MTLResource> rgfxRotatedSampledResource(id<MTLResource> resource)
++{
++	if (!gRgfxRotatedMade.load(std::memory_order_acquire) || resource == nil || tRgfxTurning)
++		return resource;
++	RgfxRotatedSurfaceInfo *info = objc_getAssociatedObject(resource, &kRgfxRotatedKey);
++	return info != nil && info.surfaceTexture != nil ? info.surfaceTexture : resource;
++}
++
+ void rgfxRotatedNoteRenderPass(NSMutableArray *__strong *pending, MTLRenderPassDescriptor *pass)
+ {
+ 	if (!gRgfxRotatedMade.load(std::memory_order_acquire) || pass == nil)
+ 		return;
+-	for (NSUInteger i = 0; i < 8; i++) {
+-		id<MTLTexture> texture = pass.colorAttachments[i].texture;
++	auto note = [pending](id<MTLTexture> texture) {
+ 		if (rotatedInfo(texture) == nil)
+-			continue;
++			return;
+ 		if (*pending == nil)
+ 			*pending = [NSMutableArray array];
+ 		if (![*pending containsObject:texture])
+ 			[*pending addObject:texture];
++	};
++	for (NSUInteger i = 0; i < 8; i++) {
++		MTLRenderPassColorAttachmentDescriptor *att = pass.colorAttachments[i];
++		note(att.texture);
++		note(att.resolveTexture);
+ 	}
+ }
+ 
+@@ -151,7 +209,7 @@ fragment float4 rgfx_turn_fragment(RgfxTurnVertex in [[stage_in]],
+ // the library or the pipeline is not made.
+ static id<MTLRenderPipelineState> turnPipeline(id<MTLDevice> device, MTLPixelFormat format)
+ {
+-	static std::mutex lock;
++	static std::mutex &lock = *new std::mutex();
+ 	static id<MTLLibrary> library;
+ 	static bool libraryTried;
+ 	static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pipelines;
+@@ -205,7 +263,9 @@ void rgfxRotatedEncode(id<MTLCommandBuffer> buffer, NSArray *pending)
+ 			continue;
+ 		encoder.label = @"RGFX turn into surface";
+ 		[encoder setRenderPipelineState:state];
++		tRgfxTurning = true;
+ 		[encoder setFragmentTexture:texture atIndex:0];
++		tRgfxTurning = false;
+ 		const uint32_t rotation = static_cast<uint32_t>(info.rotation);
+ 		[encoder setFragmentBytes:&rotation length:sizeof rotation atIndex:0];
+ 		[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 702d2a170f4377ad39a44da3df568a8bba062cfe..07238cd2d969551f9cf0f1bb4b6f20d529232738 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -10,6 +10,7 @@
+ #import "RgfxHeap.h"
+ #import "RgfxMetalError.h"
+ #import "RgfxMetalPrivate.h"
++#import "RgfxRotatedSurface.h"
+ #import "RgfxUnsupported.h"
+ 
+ #include <cstring>
+@@ -2157,6 +2158,7 @@ - (MTLHazardTrackingMode)hazardTrackingMode
+ 		view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
+ 		view->_compressionType = _compressionType;
+ 		view->_framebufferOnly = _framebufferOnly;
++		rgfxRotatedAttachView(self, view, format, type, levels, slices, swizzle, subrange, swizzled);
+ 	}
+ 	return view;
+ }
