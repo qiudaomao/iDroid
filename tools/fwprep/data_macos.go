@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const macOSLaunchdPruneVersion = "macos-g3-v10\n"
+const macOSLaunchdPruneVersion = "macos-g3-v11\n"
 
 // isMacOSRoot reports whether root holds a macOS system layout (firmlinks or macOS dyld cache).
 func isMacOSRoot(root string) bool {
@@ -129,6 +129,12 @@ func prepareMacOSData(root, ikernel string) error {
 		if err := os.MkdirAll(filepath.Join(root, "System/Volumes", vol), 0o755); err != nil {
 			return err
 		}
+	}
+	if appCryptex := filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App"); func() bool {
+		fi, err := os.Stat(appCryptex)
+		return err == nil && fi.IsDir()
+	}() {
+		_ = os.Chmod(appCryptex, 0o755)
 	}
 	if ikernel != "" {
 		if err := makeDisk(root, ikernel); err != nil {
@@ -623,6 +629,13 @@ var macOSLaunchdDisabledLabels = []string{
 	"com.apple.analyticsagent",
 	"com.apple.audioanalyticsd",
 	"com.apple.audiomxd",
+	// macOS has no CoreAudio HAL backend yet; coreaudiod deadlocks connecting to its own
+	// com.apple.audio.audiohald service, which hangs com.apple.WebKit.GPU until Safari
+	// terminates all WebContent processes.
+	"com.apple.audio.coreaudiod",
+	"com.apple.audio.systemsoundserverd",
+	"com.apple.usbaudiod",
+	"com.apple.bluetoothaudiod",
 	"com.apple.ecosystemanalyticsd",
 	"com.apple.geoanalyticsd",
 	"com.apple.inputanalyticsd",

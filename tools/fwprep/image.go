@@ -438,5 +438,12 @@ func copyFile(from, to string) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
-	return os.Chmod(to, info.Mode().Perm())
+	mode := unixMode(info.Mode())
+	if err := os.Chmod(to, mode); err != nil {
+		if mode&(fs.ModeSetuid|fs.ModeSetgid) == 0 {
+			return err
+		}
+		return os.Chmod(to, mode&^(fs.ModeSetuid|fs.ModeSetgid))
+	}
+	return nil
 }

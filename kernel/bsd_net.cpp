@@ -579,10 +579,20 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
+  } else if (level == IPPROTO_IP && (opt == 26 /* IP_PKTINFO */ || opt == 27 /* IP_RECVTOS */)) {
+    // control_to_guest only relays SCM_RIGHTS; accept recv-cmsg requests without setting
+    // them on the Linux socket (which would otherwise emit untranslated cmsgs / MSG_CTRUNC).
+    if (!get) return Sys::ok();
+    policy = true;
   } else if (level == IPPROTO_TCP && opt == 1) {
     opt = TCP_NODELAY;
   } else if (level == IPPROTO_IPV6 && opt == 27) {
     opt = IPV6_V6ONLY;
+  } else if (level == IPPROTO_IPV6 && opt == 36 /* IPV6_TCLASS */) {
+    opt = IPV6_TCLASS;
+  } else if (level == IPPROTO_IPV6 && (opt == 35 /* IPV6_RECVTCLASS */ || opt == 61 /* IPV6_RECVPKTINFO */)) {
+    if (!get) return Sys::ok();
+    policy = true;
   } else if (!out_if) {
     return Sys::fail(d::ENOPROTOOPT_);
   }

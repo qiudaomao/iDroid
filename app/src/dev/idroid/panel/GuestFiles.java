@@ -40,8 +40,8 @@ final class GuestFiles {
         }
         if (device.isMacOS()) {
             copy(c, "assets/daemons-macos/", new File(root, "usr/libexec"));
-            macOSResolvConf(c, root);
             macOSDataRefresh(c, root);
+            macOSResolvConf(c, root);
             registry(c, root);
             return;
         }
@@ -141,17 +141,29 @@ final class GuestFiles {
         if (sb.length() == 0) {
             sb.append("nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
         }
-        File out = new File(root, "System/Volumes/Data/private/var/run/resolv.conf");
-        try {
-            out.getParentFile().mkdirs();
-            File tmp = new File(out.getPath() + ".new");
-            try (OutputStream os = new FileOutputStream(tmp)) {
-                os.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        byte[] data = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        // Write /etc/resolv.conf directly as a regular file (replacing the ../var/run/resolv.conf
+        // symlink) so macOS boot cleanup of /var/run cannot wipe it, and also populate
+        // /var/run/resolv.conf for tools reading the runtime path directly.
+        for (String rel : new String[] {
+                "System/Volumes/Data/private/etc/resolv.conf",
+                "System/Volumes/Data/private/var/run/resolv.conf",
+        }) {
+            File out = new File(root, rel);
+            try {
+                out.getParentFile().mkdirs();
+                File tmp = new File(out.getPath() + ".new");
+                try (OutputStream os = new FileOutputStream(tmp)) {
+                    os.write(data);
+                }
+                tmp.setReadable(true, false);
+                if (!tmp.renameTo(out)) {
+                    out.delete();
+                    tmp.renameTo(out);
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "cannot write " + rel, e);
             }
-            tmp.setReadable(true, false);
-            tmp.renameTo(out);
-        } catch (IOException e) {
-            Log.w(TAG, "cannot write macOS resolv.conf", e);
         }
     }
 
@@ -160,7 +172,7 @@ final class GuestFiles {
     private static void macOSDataRefresh(Context c, File root) {
         File stamp = new File(root, "System/Library/xpc/.idroid-pruned");
         try {
-            if (stamp.exists() && "macos-g3-v10\n".equals(
+            if (stamp.exists() && "macos-g3-v11\n".equals(
                     new String(readAll(stamp), java.nio.charset.StandardCharsets.UTF_8))) {
                 return;
             }

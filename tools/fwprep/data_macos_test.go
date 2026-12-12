@@ -55,6 +55,12 @@ func TestPrepareMacOSData(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := writePlist(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist"), map[string]any{
+		"Label":        "com.apple.audio.coreaudiod",
+		"MachServices": map[string]any{"com.apple.audio.audiohald": true},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := writePlist(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.UserEventAgent-System.plist"), map[string]any{
 		"Label":     "com.apple.UserEventAgent-System",
 		"KeepAlive": true,
@@ -91,6 +97,10 @@ func TestPrepareMacOSData(t *testing.T) {
 			"/System/Library/LaunchDaemons/com.apple.watchdogd.plist": map[string]any{
 				"Label":     "com.apple.watchdogd",
 				"RunAtLoad": true,
+			},
+			"/System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist": map[string]any{
+				"Label":        "com.apple.audio.coreaudiod",
+				"MachServices": map[string]any{"com.apple.audio.audiohald": true},
 			},
 			"/System/Library/LaunchDaemons/com.apple.other.plist": map[string]any{
 				"Label":        "com.apple.other",
@@ -160,6 +170,9 @@ func TestPrepareMacOSData(t *testing.T) {
 	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.watchdogd.plist"]; ok {
 		t.Errorf("watchdogd should be pruned")
 	}
+	if _, ok := lds["/System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist"]; ok {
+		t.Errorf("coreaudiod should be pruned")
+	}
 	od := lds["/System/Library/LaunchDaemons/com.apple.opendirectoryd.plist"].(map[string]any)
 	if od["KeepAlive"] != true {
 		t.Errorf("opendirectoryd should keep KeepAlive")
@@ -175,6 +188,9 @@ func TestPrepareMacOSData(t *testing.T) {
 	// Verify on-disk LaunchDaemons pruning mirrors launchd.plist and backs up originals.
 	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.watchdogd.plist")); !os.IsNotExist(err) {
 		t.Errorf("watchdogd plist should be removed from LaunchDaemons")
+	}
+	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist")); !os.IsNotExist(err) {
+		t.Errorf("coreaudiod plist should be removed from LaunchDaemons")
 	}
 	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchDaemons.orig/com.apple.watchdogd.plist")); err != nil {
 		t.Errorf("watchdogd plist should be backed up in LaunchDaemons.orig: %v", err)

@@ -2117,9 +2117,36 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::ok();
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
-      if (policy && strcmp(policy, "Quarantine") == 0 && (call == 0x54 || call == 0x57 || call == 0xb5)) {
-        // qtn_proc_set_flags (0x54), qtn_proc_apply_to_self (0x57), responsibility setup (0xb5).
-        return Sys::ok();
+      if (policy && strcmp(policy, "Quarantine") == 0) {
+        if (call == 0x50 || call == 0x58) {
+          // qtn_file_init_with_path (0x50) / qtn_file_init_with_mount_point (0x58):
+          // args = {const char* path, size_t* size, void* buf}.
+          if (!a[2] || !vm::range_in_guest(a[2], 24)) return Sys::fail(d::EFAULT_);
+          uint64_t w[3];
+          memcpy(w, gp<uint8_t>(a[2]), sizeof w);
+          const char* gpth = gstr(w[0]);
+          if (!gpth) return Sys::fail(d::EFAULT_);
+          char hp[path::kMax];
+          if (int e = path::resolve(gpth, true, hp)) return Sys::fail(e);
+          struct stat st{};
+          if (stat(hp, &st) != 0) return Sys::fail(d::err(errno));
+          return Sys::fail(d::ENOATTR_);  // not quarantined (libquarantine -> QTN_NOT_QUARANTINED)
+        }
+        if (call == 0x52) {
+          // qtn_file_init_with_fd (0x52): args = {int64_t fd, size_t* size, void* buf}.
+          if (!a[2] || !vm::range_in_guest(a[2], 24)) return Sys::fail(d::EFAULT_);
+          uint64_t w[3];
+          memcpy(w, gp<uint8_t>(a[2]), sizeof w);
+          struct stat st{};
+          if (fstat(static_cast<int>(w[0]), &st) != 0) return Sys::fail(d::err(errno));
+          return Sys::fail(d::ENOATTR_);
+        }
+        if (call == 0x51 || call == 0x53 || call == 0x54 || call == 0x55 || call == 0x57 ||
+            call == 0x59 || call == 0xb5 || (call >= 0xb7 && call <= 0xbb)) {
+          // Quarantine setinfo (0x51/0x53/0x59), getprocinfo (0x54/0x55), setprocinfo (0x57),
+          // and responsibility_set* (0xb5, 0xb7..0xbb).
+          return Sys::ok();
+        }
       }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
       return Sys::fail(d::ENOSYS_);
