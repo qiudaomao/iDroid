@@ -46,7 +46,7 @@ func tvBinaryCmd(args []string) error {
 	return tvBinary(args[0], args[1])
 }
 
-// tvBinary makes a tvOS Mach-O binary `to` of the iOS binary `from` (e.g. iDroidAudio).
+// tvBinary makes a tvOS Mach-O binary `to` of the iOS binary `from` (e.g. iDroidAudio, idroid-installd).
 // An identical destination is left untouched so caches and timestamps last.
 func tvBinary(from, to string) error {
 	b, err := os.ReadFile(from)

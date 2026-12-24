@@ -697,8 +697,8 @@ func pruneLaunchdCache(root string) error {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
 	// iDroid's own jobs go into the same write: a cache made again from .orig never stands
-	// without them, whatever happens after this. (They are built for the phone's system.)
-	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch && !tv {
+	// without them, whatever happens after this.
+	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok && !watch {
 		ownJobs(root, lds)
 	}
 
@@ -709,7 +709,7 @@ func pruneLaunchdCache(root string) error {
 	if err := writeLaunchdCache(cachePath, out); err != nil {
 		return err
 	}
-	if !watch && !tv {
+	if !watch {
 		if st, err := os.Stat(cachePath); err == nil {
 			_ = writeFileAtomic(filepath.Join(xpcDir, ".launchd.own"), []byte(ownJobsStamp(root, st)))
 		}
@@ -875,9 +875,10 @@ func cellularJob() map[string]any {
 }
 
 // Bump whenever installerJob, locationJob, cellularJob, or the DNS job definition changes.
-const ownJobsStampVersion = "own-v2"
+const ownJobsStampVersion = "own-v3"
 
 func ownJobsStamp(root string, st os.FileInfo) string {
+	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
 	_, dnsErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
 	_, locErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-location"))
 	_, cellErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-cellular"))
@@ -885,16 +886,16 @@ func ownJobsStamp(root string, st os.FileInfo) string {
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
 		ino = sys.Ino
 	}
-	return fmt.Sprintf("%s dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
-		ownJobsStampVersion, dnsErr == nil, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
+	return fmt.Sprintf("%s inst=%t dns=%t loc=%t cell=%t size=%d mtime=%d ino=%d\n",
+		ownJobsStampVersion, instErr == nil, dnsErr == nil, locErr == nil, cellErr == nil, st.Size(), st.ModTime().UnixNano(), ino)
 }
 
 // ensureOwnJobs puts iDroid's daemons into /System/Library/xpc/launchd.plist where they are
 // missing or differ (`fwprep data`, and `fwprep job`, which the app runs before each boot).
 // pruneLaunchdCache puts them in too when it makes the cache again from the firmware's.
 func ensureOwnJobs(root string) error {
-	if isWatch(root) || isTV(root) {
-		return nil // iDroid's daemons are built for the phone's system
+	if isWatch(root) {
+		return nil // watchOS has no iDroid daemons
 	}
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
@@ -938,13 +939,22 @@ func ensureOwnJobs(root string) error {
 	return nil
 }
 
-// ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer always, the DNS
-// stand-in where its binary is (and mDNSResponder then gives up its service). Says whether
-// anything changed.
+// ownJobs puts iDroid's jobs into a cache's LaunchDaemons: the installer on iOS (and on
+// tvOS when GuestFiles has staged its retargeted binary), and the DNS/location/cellular
+// daemons where their binaries are. Says whether anything changed.
 func ownJobs(root string, lds map[string]any) bool {
-	want := installerJob()
-	changed := !reflect.DeepEqual(lds[installerJobKey], want)
-	lds[installerJobKey] = want
+	changed := false
+	_, instErr := os.Stat(filepath.Join(root, "usr/libexec/idroid-installd"))
+	if instErr == nil || !isTV(root) {
+		want := installerJob()
+		if !reflect.DeepEqual(lds[installerJobKey], want) {
+			changed = true
+		}
+		lds[installerJobKey] = want
+	} else if os.IsNotExist(instErr) && lds[installerJobKey] != nil {
+		delete(lds, installerJobKey)
+		changed = true
+	}
 	mdns, _ := lds[mdnsJobKey].(map[string]any)
 	services, _ := mdns["MachServices"].(map[string]any)
 	const service = "com.apple.dnssd.service"
@@ -1032,13 +1042,17 @@ func jobCmd(args []string) (result error) {
 	if *lockscreen != "" && *lockscreen != "yes" && *lockscreen != "no" {
 		usage()
 	}
-	// The TV has no phone helpers, IPA migration or phone-specific cache updates.
+	// The TV has no phone helpers, IPA migration or phone-specific cache updates,
+	// but registers idroid-installd when GuestFiles has staged it.
 	if isTV(*root) {
 		clearSetAside(*root)
 		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), false); err != nil {
 			return err
 		}
 		if err := pruneLaunchdCache(*root); err != nil {
+			return err
+		}
+		if err := ensureOwnJobs(*root); err != nil {
 			return err
 		}
 		// Best-effort recovery: a scan error must not block the remaining boot jobs.

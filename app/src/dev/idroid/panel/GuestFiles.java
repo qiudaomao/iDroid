@@ -60,7 +60,10 @@ final class GuestFiles {
         if (device.tvos()) {
             // Interrupted boots can otherwise send PreBoard into hardware recovery.
             new File(root, "private/var/mobile/Library/Caches/com.apple.PreBoard/BootCount").delete();
-            if (device == Device.TV) tvAudio(c, root);
+            if (device == Device.TV) {
+                tvAudio(c, root);
+                tvInstaller(c, root);
+            }
         }
         if (!device.ios()) {  // the daemons and the driver are built for iOS
             // The watch also starts with a UTC Data volume, even alongside a local-time phone.
@@ -633,6 +636,44 @@ final class GuestFiles {
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary iDroidAudio failed");
         } catch (IOException e) {
             Log.w(TAG, "cannot install tvOS audio driver", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Stages idroid-installd for Apple TV by retargeting the bundled iOS binary to tvOS via
+     * `fwprep tv-binary` (preserving its ad-hoc signature and entitlements).
+     */
+    private static void tvInstaller(Context c, File root) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        File stage = new File(root.getParentFile(), "idroid-installd.ios");
+        File target = new File(root, "usr/libexec/idroid-installd");
+        try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
+            ZipEntry entry = apk.getEntry("assets/daemons/idroid-installd");
+            if (entry == null) return;
+            byte[] src;
+            try (InputStream in = apk.getInputStream(entry)) {
+                src = readAll(in);
+            }
+            boolean changed = !stage.isFile() || stage.length() != src.length || !Arrays.equals(readAll(stage), src);
+            if (!changed && target.isFile()) return;
+            if (changed) {
+                File tmp = new File(stage.getPath() + ".new");
+                try (OutputStream out = new FileOutputStream(tmp)) {
+                    out.write(src);
+                }
+                if (!tmp.renameTo(stage)) throw new IOException("cannot stage " + stage);
+            }
+            Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "tv-binary", stage.getPath(), target.getPath()))
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-tv-installer.log"))
+                    .start();
+            if (!BootWait.exited(p, 30)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep tv-binary failed (files/tv/fwprep-tv-installer.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot install tvOS idroid-installd", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

@@ -573,7 +573,7 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         switch (p) {
             case CONTROLS: return current.ios() || current == Device.MAC;
-            case APPS: return current.ios() || current == Device.MAC;
+            case APPS: return current.supportsIpa() || current == Device.MAC;
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
@@ -1252,17 +1252,19 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.ipa_history,
                     "install history 安装记录 历史", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
-            indexSetting(R.string.share_install,
-                    "helper share extension 助手 分享 安装", Page.APPS,
-                    R.drawable.ic_ui_home_apps, green);
-            if (phone) {
-                indexSetting(R.string.clip_title,
-                        "clipboard copy paste sync 剪贴板 复制 粘贴 同步", Page.APPS,
+            if (ios) {
+                indexSetting(R.string.share_install,
+                        "helper share extension 助手 分享 安装", Page.APPS,
+                        R.drawable.ic_ui_home_apps, green);
+                if (phone) {
+                    indexSetting(R.string.clip_title,
+                            "clipboard copy paste sync 剪贴板 复制 粘贴 同步", Page.APPS,
+                            R.drawable.ic_ui_home_apps, green);
+                }
+                indexSetting(R.string.folder_title,
+                        "android folder files shared directory 文件 目录 共享", Page.APPS,
                         R.drawable.ic_ui_home_apps, green);
             }
-            indexSetting(R.string.folder_title,
-                    "android folder files shared directory 文件 目录 共享", Page.APPS,
-                    R.drawable.ic_ui_home_apps, green);
         }
 
         // HARDWARE
@@ -1887,12 +1889,14 @@ public final class SettingsActivity extends Activity {
                 v -> InstallActivity.pick(this));
         row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
                 v -> { Installer.recover(this); InstallHistory.show(this); });
-        row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
-                v -> Installer.manageHelper(this, current));
-        if (current == Device.PHONE)
-            row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
-        row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
-                v -> AndroidFolder.choose(this, current));
+        if (current.ios()) {
+            row(g, getString(R.string.share_install), getString(current == Device.PAD ? R.string.share_detail_pad : R.string.share_detail),
+                    v -> Installer.manageHelper(this, current));
+            if (current == Device.PHONE)
+                row(g, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
+            row(g, getString(R.string.folder_title), getString(R.string.folder_detail),
+                    v -> AndroidFolder.choose(this, current));
+        }
     }
 
     private void hardware() {

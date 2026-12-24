@@ -160,6 +160,11 @@ enum Device {
         return this == TV || this == HOMEVIEW;
     }
 
+    /** Whether the device accepts IPA app installs through idroid-installd. */
+    boolean supportsIpa() {
+        return ios() || this == TV;
+    }
+
     /** Whether Android's Wi-Fi state feeds this guest's Wi-Fi UI (iOS wifid, macOS airportd). */
     boolean wifiBridge() {
         return ios() || this == MAC;

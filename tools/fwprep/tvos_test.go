@@ -128,3 +128,42 @@ func TestHomeViewRegistry(t *testing.T) {
 		t.Errorf("panel = %v", p)
 	}
 }
+
+func TestTVInstallerJob(t *testing.T) {
+	root := t.TempDir()
+	svDir := filepath.Join(root, "System/Library/CoreServices")
+	xpcDir := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(svDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(xpcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sv := "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>ProductName</key><string>Apple TVOS</string></dict></plist>"
+	if err := os.WriteFile(filepath.Join(svDir, "SystemVersion.plist"), []byte(sv), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lds := map[string]any{}
+	if ownJobs(root, lds) {
+		t.Fatal("tvOS root without idroid-installd should not add installer job")
+	}
+	if _, ok := lds[installerJobKey]; ok {
+		t.Fatal("unexpected installer job without binary")
+	}
+	bin := filepath.Join(root, "usr/libexec/idroid-installd")
+	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !ownJobs(root, lds) {
+		t.Fatal("tvOS root with idroid-installd should add installer job")
+	}
+	if _, ok := lds[installerJobKey]; !ok {
+		t.Fatal("installer job missing when binary exists")
+	}
+	if ownJobs(root, lds) {
+		t.Fatal("second ownJobs call should be a no-op")
+	}
+}
