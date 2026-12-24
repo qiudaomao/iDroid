@@ -1062,6 +1062,92 @@ int main() {
     }
   }
 
+  // 7. CloudKit dylib detection and CloudKit entitlement generation / merge preservation
+  {
+    auto append_load_dylib = [](std::vector<uint8_t>* m, uint32_t cmd, const char* path) {
+      size_t plen = strlen(path) + 1u;
+      uint32_t cmdsize = static_cast<uint32_t>((24u + plen + 7u) & ~size_t{7});
+      uint32_t ncmds = adhoc_le32(&(*m)[16]);
+      uint32_t sizeofcmds = adhoc_le32(&(*m)[20]);
+      size_t at = 32u + sizeofcmds;
+      check(at + cmdsize <= 0x4000u, "dylib load command fits in __TEXT header padding");
+      adhoc_put_le32(&(*m)[at + 0], cmd);
+      adhoc_put_le32(&(*m)[at + 4], cmdsize);
+      adhoc_put_le32(&(*m)[at + 8], 24u);
+      memcpy(&(*m)[at + 24], path, plen);
+      adhoc_put_le32(&(*m)[16], ncmds + 1u);
+      adhoc_put_le32(&(*m)[20], sizeofcmds + cmdsize);
+    };
+
+    std::string plain = std::string(dir) + "/NoCloudKit";
+    auto raw_plain = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x100);
+    append_load_dylib(&raw_plain, ADHOC_LC_LOAD_DYLIB, "/System/Library/Frameworks/UIKit.framework/UIKit");
+    check(write_file(plain, raw_plain.data(), raw_plain.size()), "7: write plain Mach-O");
+    check(!adhoc_macho_links_dylib(plain.c_str(), "/CloudKit.framework/"),
+          "7: UIKit-only binary does not match CloudKit");
+    unlink(plain.c_str());
+
+    std::string ck = std::string(dir) + "/HasCloudKit";
+    auto raw_ck = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_EXECUTE, 0x8000, 0x100);
+    append_load_dylib(&raw_ck, ADHOC_LC_LOAD_WEAK_DYLIB,
+                      "/System/Library/Frameworks/CloudKit.framework/CloudKit");
+    check(write_file(ck, raw_ck.data(), raw_ck.size()), "7: write CloudKit Mach-O");
+    check(adhoc_macho_links_dylib(ck.c_str(), "/CloudKit.framework/"),
+          "7: weak-linked CloudKit binary detected");
+
+    uint8_t *xml = nullptr, *der = nullptr;
+    size_t xml_len = 0, der_len = 0;
+    check(adhoc_app_entitlements_full("IDROIDAPPS", "mobile.byteplayer", nullptr, true,
+                                      &xml, &xml_len, &der, &der_len),
+          "7: build CloudKit app entitlements");
+    AdhocPlistVal *from_xml = nullptr, *from_der = nullptr;
+    check(adhoc_plist_parse_xml(xml, xml_len, &from_xml) &&
+              adhoc_plist_parse_der(der, der_len, &from_der) &&
+              adhoc_plist_equal(from_xml, from_der),
+          "7: CloudKit XML and DER entitlements match");
+    const AdhocPlistVal* svcs = adhoc_plist_dict_find(from_der, "com.apple.developer.icloud-services");
+    const AdhocPlistVal* ids = adhoc_plist_dict_find(from_der, "com.apple.developer.icloud-container-identifiers");
+    const AdhocPlistVal* env = adhoc_plist_dict_find(from_der, "com.apple.developer.icloud-container-environment");
+    check(svcs && svcs->kind == ADHOC_PLIST_ARRAY && svcs->u.arr.count == 1 &&
+              svcs->u.arr.items[0]->kind == ADHOC_PLIST_STRING &&
+              strcmp(svcs->u.arr.items[0]->u.s, "CloudKit") == 0,
+          "7: DER icloud-services contains CloudKit");
+    check(ids && ids->kind == ADHOC_PLIST_ARRAY && ids->u.arr.count == 1 &&
+              ids->u.arr.items[0]->kind == ADHOC_PLIST_STRING &&
+              strcmp(ids->u.arr.items[0]->u.s, "iCloud.mobile.byteplayer") == 0,
+          "7: DER icloud-container-identifiers contains iCloud.<bundle_id>");
+    check(env && env->kind == ADHOC_PLIST_STRING && strcmp(env->u.s, "Production") == 0,
+          "7: DER icloud-container-environment is Production");
+    adhoc_plist_free(from_xml);
+    adhoc_plist_free(from_der);
+
+    // Pre-signed binary with custom icloud-container-identifiers but no keychain entitlements
+    // must preserve its custom container ID while receiving missing CloudKit + keychain keys.
+    static const char kCustomCkXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "<key>com.apple.developer.icloud-container-identifiers</key>\n"
+        "<array><string>iCloud.custom.shared</string></array>\n"
+        "</dict></plist>\n";
+    struct AdhocSignInfo pre = {"mobile.byteplayer", nullptr,
+                                reinterpret_cast<const uint8_t*>(kCustomCkXml), strlen(kCustomCkXml),
+                                nullptr, 0, false};
+    check(adhoc_sign_file_info(ck.c_str(), &pre) == ADHOC_SIGN_SIGNED, "7: pre-sign custom icloud ID");
+    struct AdhocSignInfo full_info = {"mobile.byteplayer", "IDROIDAPPS", xml, xml_len, der, der_len, false};
+    check(adhoc_sign_file_info(ck.c_str(), &full_info) == ADHOC_SIGN_SIGNED, "7: merge CloudKit + keychain");
+    std::vector<uint8_t> merged_bin;
+    check(read_file(ck, &merged_bin), "7: read merged CloudKit binary");
+    std::string blob_str(reinterpret_cast<const char*>(merged_bin.data()), merged_bin.size());
+    check(blob_str.find("iCloud.custom.shared") != std::string::npos &&
+              blob_str.find("iCloud.mobile.byteplayer") == std::string::npos &&
+              blob_str.find("<string>CloudKit</string>") != std::string::npos &&
+              blob_str.find("IDROIDAPPS.mobile.byteplayer") != std::string::npos,
+          "7: custom icloud container preserved while missing CloudKit + keychain added");
+    free(xml);
+    free(der);
+    unlink(ck.c_str());
+  }
+
   rmdir(dir);
 
   if (failures) {

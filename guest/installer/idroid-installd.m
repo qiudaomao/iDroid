@@ -371,19 +371,24 @@ static NSDictionary* bundleInfo(NSString* dir, NSMutableDictionary<NSString*, id
 // executable whose existing signature lacks keychain entitlements. Its signing identifier
 // is its parent bundle's CFBundleIdentifier if an Info.plist sits beside it, otherwise its
 // own name. The main executable of an app or app extension bundle gets the team and
-// keychain entitlements.
+// keychain entitlements (plus CloudKit entitlements when it or its bundle links
+// CloudKit.framework, which otherwise aborts unsigned apps on launch).
 static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
-                                         BOOL allowResign) {
+                                         BOOL allowResign, BOOL appCloudKit) {
   NSString* dir = path.stringByDeletingLastPathComponent;
   NSDictionary* info = bundleInfo(dir, cache);
   NSString* ident = info ? info[@"CFBundleIdentifier"] : path.lastPathComponent;
   id exe = info[@"CFBundleExecutable"];
+  BOOL isApp = [dir.pathExtension isEqualToString:@"app"];
+  BOOL isAppex = [dir.pathExtension isEqualToString:@"appex"];
   BOOL main = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent] &&
-              ([dir.pathExtension isEqualToString:@"app"] || [dir.pathExtension isEqualToString:@"appex"]);
+              (isApp || isAppex);
+  BOOL cloudkit = main && ((isApp && appCloudKit) ||
+                           adhoc_macho_links_dylib(path.fileSystemRepresentation, "/CloudKit.framework/"));
   struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign};
   uint8_t *xml = NULL, *der = NULL;
-  if (main && !adhoc_app_entitlements(kSideloadTeam, ident.UTF8String, &xml, &sign.ents_xml_len, &der,
-                                      &sign.ents_der_len))
+  if (main && !adhoc_app_entitlements_full(kSideloadTeam, ident.UTF8String, NULL, cloudkit,
+                                           &xml, &sign.ents_xml_len, &der, &sign.ents_der_len))
     return ADHOC_SIGN_ERROR;
   sign.ents_xml = xml;
   sign.ents_der = der;
@@ -391,7 +396,8 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   free(xml);
   free(der);
   if (main && result == ADHOC_SIGN_SIGNED)
-    NSLog(@"%@: signed with the keychain access group %s.%@", path.lastPathComponent, kSideloadTeam, ident);
+    NSLog(@"%@: signed with the keychain access group %s.%@%@", path.lastPathComponent, kSideloadTeam, ident,
+          cloudkit ? @" and CloudKit entitlements" : @"");
   return result;
 }
 
@@ -602,11 +608,28 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
   // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
+  BOOL appCloudKit = NO;
+  if (allowResign) {
+    NSString* mainPath = [app stringByAppendingPathComponent:exe];
+    appCloudKit = adhoc_macho_links_dylib(mainPath.fileSystemRepresentation, "/CloudKit.framework/");
+    if (!appCloudKit) {
+      for (NSString* rel in entries) {
+        if (![rel hasPrefix:@"Frameworks/"]) continue;
+        @autoreleasepool {
+          NSString* full = [app stringByAppendingPathComponent:rel];
+          if (adhoc_macho_links_dylib(full.fileSystemRepresentation, "/CloudKit.framework/")) {
+            appCloudKit = YES;
+            break;
+          }
+        }
+      }
+    }
+  }
   for (NSString* rel in entries) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
       chmod(full.fileSystemRepresentation, 0755);
-      enum AdhocSignResult sr = signBinary(full, infoCache, allowResign);
+      enum AdhocSignResult sr = signBinary(full, infoCache, allowResign, appCloudKit);
       if (sr == ADHOC_SIGN_SIGNED) {
         ++signedCount;
       } else if (sr == ADHOC_SIGN_ERROR) {
@@ -656,7 +679,7 @@ static void ensureManagedHelpers(void) {
   if (!realDirectory(@"/private/var/jb")) return;
   NSMutableDictionary<NSString*, id>* cache = [NSMutableDictionary dictionary];
   JBSignBinary signFn = ^enum AdhocSignResult(NSString* p, NSMutableDictionary<NSString*, id>* c) {
-    return signBinary(p, c, NO);
+    return signBinary(p, c, NO, NO);
   };
   static NSString* const kHelpers[] = {
       @"/private/var/jb/usr/bin/sbreload",
@@ -705,7 +728,7 @@ static void registerJBApps(void) {
         return b;
       },
       ^enum AdhocSignResult(NSString* binaryPath, NSMutableDictionary<NSString*, id>* infoCache) {
-        return signBinary(binaryPath, infoCache, NO);
+        return signBinary(binaryPath, infoCache, NO, NO);
       },
       rebuildRegistration,
       ^BOOL(NSString* bundleID, NSString* expectedPath, NSDictionary* info) {

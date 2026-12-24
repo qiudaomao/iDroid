@@ -61,10 +61,15 @@ enum AdhocSignResult {
 
 #define ADHOC_LC_SYMTAB 0x02u
 #define ADHOC_LC_DYSYMTAB 0x0Bu
+#define ADHOC_LC_LOAD_DYLIB 0x0Cu
 #define ADHOC_LC_SEGMENT_64 0x19u
 #define ADHOC_LC_CODE_SIGNATURE 0x1Du
+#define ADHOC_LC_LAZY_LOAD_DYLIB 0x20u
 #define ADHOC_LC_DYLD_INFO 0x22u
 #define ADHOC_LC_DYLD_INFO_ONLY 0x80000022u
+#define ADHOC_LC_LOAD_WEAK_DYLIB 0x80000018u
+#define ADHOC_LC_REEXPORT_DYLIB 0x8000001Fu
+#define ADHOC_LC_LOAD_UPWARD_DYLIB 0x80000023u
 #define ADHOC_LC_FUNCTION_STARTS 0x26u
 #define ADHOC_LC_DATA_IN_CODE 0x29u
 #define ADHOC_LC_DYLIB_CODE_SIGN_DRS 0x2Bu
@@ -1290,8 +1295,12 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
   if (!caller_ok) goto done;
 
   for (size_t i = 0; i < caller_dict->u.dict.count; ++i) {
+    const char* key = caller_dict->u.dict.entries[i].key;
+    if (strncmp(key, "com.apple.developer.icloud-", 27) == 0 && adhoc_plist_dict_find(base, key)) {
+      continue;
+    }
     struct AdhocPlistVal* clone = adhoc_plist_clone(caller_dict->u.dict.entries[i].val);
-    if (!clone || !adhoc_plist_dict_put(base, caller_dict->u.dict.entries[i].key, clone)) {
+    if (!clone || !adhoc_plist_dict_put(base, key, clone)) {
       adhoc_plist_free(clone);
       res = ADHOC_ENTS_ERROR;
       goto done;
@@ -1876,15 +1885,128 @@ static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const 
   return ok ? ADHOC_SIGN_SIGNED : ADHOC_SIGN_ERROR;
 }
 
+// Checks whether a thin 64-bit arm64 Mach-O header + load commands buffer loads a dylib
+// whose install name contains `needle` (e.g. "/CloudKit.framework/").
+static inline bool adhoc_slice_links_dylib(const uint8_t* hdr, size_t len, const char* needle) {
+  if (!hdr || !needle || !needle[0] || len < 32u) return false;
+  if (adhoc_le32(hdr) != ADHOC_MH_MAGIC_64 || adhoc_le32(hdr + 4) != ADHOC_CPU_TYPE_ARM64) {
+    return false;
+  }
+  uint32_t ncmds = adhoc_le32(hdr + 16);
+  uint32_t sizeofcmds = adhoc_le32(hdr + 20);
+  uint64_t cmds_end = 32u + (uint64_t)sizeofcmds;
+  if (cmds_end > len) return false;
+  size_t needle_len = strlen(needle);
+  uint64_t off = 32u;
+  for (uint32_t i = 0; i < ncmds; ++i) {
+    if (off + 8u > cmds_end) return false;
+    uint32_t cmd = adhoc_le32(hdr + off);
+    uint32_t cmdsize = adhoc_le32(hdr + off + 4);
+    if (cmdsize < 8u || (cmdsize & 3u) != 0 || off + cmdsize > cmds_end) return false;
+    if (cmd == ADHOC_LC_LOAD_DYLIB || cmd == ADHOC_LC_LOAD_WEAK_DYLIB ||
+        cmd == ADHOC_LC_REEXPORT_DYLIB || cmd == ADHOC_LC_LAZY_LOAD_DYLIB ||
+        cmd == ADHOC_LC_LOAD_UPWARD_DYLIB) {
+      if (cmdsize >= 24u) {
+        uint32_t name_off = adhoc_le32(hdr + off + 8);
+        if (name_off >= 24u && name_off < cmdsize) {
+          const char* s = (const char*)(hdr + off + name_off);
+          size_t avail = (size_t)(cmdsize - name_off);
+          const char* nul = (const char*)memchr(s, '\0', avail);
+          size_t slen = nul ? (size_t)(nul - s) : avail;
+          if (slen >= needle_len) {
+            for (size_t j = 0; j + needle_len <= slen; ++j) {
+              if (memcmp(s + j, needle, needle_len) == 0) return true;
+            }
+          }
+        }
+      }
+    }
+    off += cmdsize;
+  }
+  return false;
+}
+
+static inline bool adhoc_fd_slice_links_dylib(int fd, uint64_t slice_off, uint64_t slice_len,
+                                              const char* needle) {
+  if (slice_len < 32u) return false;
+  uint8_t mh[32];
+  if (pread(fd, mh, sizeof mh, (off_t)slice_off) != (ssize_t)sizeof mh) return false;
+  if (adhoc_le32(mh) != ADHOC_MH_MAGIC_64 || adhoc_le32(mh + 4) != ADHOC_CPU_TYPE_ARM64) {
+    return false;
+  }
+  uint32_t sizeofcmds = adhoc_le32(mh + 20);
+  uint64_t total = 32u + (uint64_t)sizeofcmds;
+  if (total > slice_len || total > (4u << 20)) return false;
+  uint8_t* buf = (uint8_t*)malloc((size_t)total);
+  if (!buf) return false;
+  memcpy(buf, mh, sizeof mh);
+  bool found = false;
+  size_t done = 0;
+  while (done < sizeofcmds) {
+    ssize_t n = pread(fd, buf + 32u + done, sizeofcmds - done, (off_t)(slice_off + 32u + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      free(buf);
+      return false;
+    }
+    if (n == 0) {
+      free(buf);
+      return false;
+    }
+    done += (size_t)n;
+  }
+  found = adhoc_slice_links_dylib(buf, (size_t)total, needle);
+  free(buf);
+  return found;
+}
+
+// Inspects the Mach-O load commands of `path` (thin or fat arm64) without reading the full
+// binary and returns true if any arm64 slice loads a dylib matching `needle`.
+static inline bool adhoc_macho_links_dylib(const char* path, const char* needle) {
+  if (!path || !needle || !needle[0]) return false;
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) return false;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  uint8_t head[8];
+  bool found = false;
+  if (pread(fd, head, sizeof head, 0) == (ssize_t)sizeof head) {
+    uint64_t fsize = (uint64_t)st.st_size;
+    if (adhoc_le32(head) == ADHOC_MH_MAGIC_64) {
+      found = adhoc_fd_slice_links_dylib(fd, 0, fsize, needle);
+    } else if (adhoc_be32(head) == ADHOC_FAT_MAGIC_BE) {
+      uint32_t nfat = adhoc_be32(head + 4);
+      if (nfat > 0 && nfat <= 32u && 8u + (uint64_t)nfat * 20u <= fsize) {
+        uint8_t archs[32 * 20];
+        size_t alen = (size_t)nfat * 20u;
+        if (pread(fd, archs, alen, 8) == (ssize_t)alen) {
+          for (uint32_t i = 0; i < nfat && !found; ++i) {
+            const uint8_t* a = archs + (size_t)i * 20u;
+            uint32_t cputype = adhoc_be32(a + 0);
+            uint32_t soff = adhoc_be32(a + 8);
+            uint32_t ssz = adhoc_be32(a + 12);
+            if (cputype == ADHOC_CPU_TYPE_ARM64 && soff <= fsize && ssz <= fsize - soff) {
+              found = adhoc_fd_slice_links_dylib(fd, soff, ssz, needle);
+            }
+          }
+        }
+      }
+    }
+  }
+  close(fd);
+  return found;
+}
+
 // ---- An app's entitlements ------------------------------------------------------------------
 
 // The entitlements a development signature gives an app whose team is `team`: its
 // application identifier, TEAM.BUNDLE_ID, which is also its one keychain access group,
-// its team identifier and optionally one shared app group. Returns the XML plist and its
-// DER encoding (malloc'd) or false.
-static inline bool adhoc_app_entitlements_with_group(const char* team, const char* bundle_id,
-                                                      const char* group, uint8_t** xml,
-                                                      size_t* xml_len, uint8_t** der, size_t* der_len) {
+// its team identifier, optionally CloudKit entitlements (when the unsigned app links
+// CloudKit.framework, which otherwise traps on launch), and optionally one shared app group.
+// Returns the XML plist and its DER encoding (malloc'd) or false.
+static inline bool adhoc_app_entitlements_full(const char* team, const char* bundle_id,
+                                               const char* group, bool cloudkit, uint8_t** xml,
+                                               size_t* xml_len, uint8_t** der, size_t* der_len) {
   *xml = *der = NULL;
   *xml_len = *der_len = 0;
   if (!team || !team[0] || !bundle_id || !bundle_id[0]) return false;
@@ -1892,6 +2014,17 @@ static inline bool adhoc_app_entitlements_with_group(const char* team, const cha
   char* app = (char*)malloc(app_len);
   if (!app) return false;
   snprintf(app, app_len, "%s.%s", team, bundle_id);
+
+  char* icloud = NULL;
+  if (cloudkit) {
+    size_t ic_len = 7u + strlen(bundle_id) + 1u;  // "iCloud." + bundle_id
+    icloud = (char*)malloc(ic_len);
+    if (!icloud) {
+      free(app);
+      return false;
+    }
+    snprintf(icloud, ic_len, "iCloud.%s", bundle_id);
+  }
 
   struct AdhocBytes x = {NULL, 0, 0, false};
   adhoc_bytes_str(&x,
@@ -1901,7 +2034,20 @@ static inline bool adhoc_app_entitlements_with_group(const char* team, const cha
                   "<plist version=\"1.0\">\n<dict>\n"
                   "\t<key>application-identifier</key>\n\t<string>");
   adhoc_bytes_xml_text(&x, app);
-  adhoc_bytes_str(&x, "</string>\n\t<key>com.apple.developer.team-identifier</key>\n\t<string>");
+  adhoc_bytes_str(&x, "</string>\n");
+  if (cloudkit) {
+    adhoc_bytes_str(&x,
+                    "\t<key>com.apple.developer.icloud-container-environment</key>\n"
+                    "\t<string>Production</string>\n"
+                    "\t<key>com.apple.developer.icloud-container-identifiers</key>\n"
+                    "\t<array>\n\t\t<string>");
+    adhoc_bytes_xml_text(&x, icloud);
+    adhoc_bytes_str(&x,
+                    "</string>\n\t</array>\n"
+                    "\t<key>com.apple.developer.icloud-services</key>\n"
+                    "\t<array>\n\t\t<string>CloudKit</string>\n\t</array>\n");
+  }
+  adhoc_bytes_str(&x, "\t<key>com.apple.developer.team-identifier</key>\n\t<string>");
   adhoc_bytes_xml_text(&x, team);
   adhoc_bytes_str(&x, "</string>\n");
   if (group) {
@@ -1918,6 +2064,24 @@ static inline bool adhoc_app_entitlements_with_group(const char* team, const cha
   struct AdhocBytes v = {NULL, 0, 0, false}, dict = v, groups = v, body = v, d = v;
   adhoc_bytes_der_string(&v, app);
   adhoc_bytes_der_entry(&dict, "application-identifier", &v);
+  if (cloudkit) {
+    v.len = 0;
+    adhoc_bytes_der_string(&v, "Production");
+    adhoc_bytes_der_entry(&dict, "com.apple.developer.icloud-container-environment", &v);
+    v.len = 0;
+    groups.len = 0;
+    adhoc_bytes_der_string(&groups, icloud);
+    adhoc_bytes_der(&v, 0x30u, groups.data, groups.len);
+    if (groups.failed) v.failed = true;
+    adhoc_bytes_der_entry(&dict, "com.apple.developer.icloud-container-identifiers", &v);
+    v.len = 0;
+    groups.len = 0;
+    adhoc_bytes_der_string(&groups, "CloudKit");
+    adhoc_bytes_der(&v, 0x30u, groups.data, groups.len);
+    if (groups.failed) v.failed = true;
+    adhoc_bytes_der_entry(&dict, "com.apple.developer.icloud-services", &v);
+    groups.len = 0;
+  }
   v.len = 0;
   adhoc_bytes_der_string(&v, team);
   adhoc_bytes_der_entry(&dict, "com.apple.developer.team-identifier", &v);
@@ -1941,6 +2105,7 @@ static inline bool adhoc_app_entitlements_with_group(const char* team, const cha
   adhoc_bytes_der(&d, 0x70u, body.data, body.len);     // [APPLICATION 16]
   if (body.failed) d.failed = true;
   free(app);
+  free(icloud);
   free(v.data);
   free(dict.data);
   free(groups.data);
@@ -1955,6 +2120,12 @@ static inline bool adhoc_app_entitlements_with_group(const char* team, const cha
   *der = d.data;
   *der_len = d.len;
   return true;
+}
+
+static inline bool adhoc_app_entitlements_with_group(const char* team, const char* bundle_id,
+                                                     const char* group, uint8_t** xml,
+                                                     size_t* xml_len, uint8_t** der, size_t* der_len) {
+  return adhoc_app_entitlements_full(team, bundle_id, group, false, xml, xml_len, der, der_len);
 }
 
 static inline bool adhoc_app_entitlements(const char* team, const char* bundle_id, uint8_t** xml,
