@@ -100,3 +100,63 @@ func TestTVGraphics(t *testing.T) {
 		t.Error("a client of another platform was taken")
 	}
 }
+
+func TestTVBinary(t *testing.T) {
+	dir := t.TempDir()
+	from := filepath.Join(dir, "iDroidAudio.ios")
+	to := filepath.Join(dir, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/iDroidAudio")
+	// Standalone Mach-O with 0 special slots (no Info.plist hash in CodeDirectory).
+	makeBin := func(platform uint32) []byte {
+		const page = 4096
+		le, be := binary.LittleEndian, binary.BigEndian
+		b := make([]byte, 2*page)
+		for i, v := range []uint32{macho.Magic64, uint32(macho.CpuArm64), 2, uint32(macho.TypeBundle), 2, 40, 0, 0,
+			lcBuildVersion, 24, platform, 27 << 16, 27 << 16, 0,
+			lcCodeSignature, 16, 2 * page, 12 + 2*8 + 44 + 2*32 + 8} {
+			le.PutUint32(b[4*i:], v)
+		}
+		cd := make([]byte, 44+2*32)
+		for at, v := range map[int]uint32{0: csCodeDirectory, 4: uint32(len(cd)), 8: 0x20100, 16: 44, 24: 0, 28: 2, 32: 2 * page} {
+			be.PutUint32(cd[at:], v)
+		}
+		cd[36], cd[37], cd[39] = 32, 2, 12
+		for n := range 2 {
+			h := sha256.Sum256(b[n*page : (n+1)*page])
+			copy(cd[44+n*32:], h[:])
+		}
+		cms := uint32(28 + len(cd))
+		for _, v := range []uint32{csSuperBlob, cms + 8, 2, 0, 28, 0x10000, cms} {
+			b = be.AppendUint32(b, v)
+		}
+		b = append(b, cd...)
+		return be.AppendUint32(be.AppendUint32(b, 0xfade0b01), 8)
+	}
+	if err := os.WriteFile(from, makeBin(platformIOS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mask := syscall.Umask(0o077)
+	err := tvBinary(from, to)
+	syscall.Umask(mask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(to); err != nil || st.Mode().Perm() != 0o755 {
+		t.Errorf("mode = %v, %v", st.Mode(), err)
+	}
+	if b, _ := os.ReadFile(to); !bytes.Equal(b, makeBin(platformTVOS)) {
+		t.Error("retargeted binary does not match tvOS-signed binary")
+	}
+	before, _ := os.Stat(to)
+	if err := tvBinary(from, to); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.Stat(to); !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+		t.Error("binary was rewritten when unchanged")
+	}
+	if err := os.WriteFile(from, makeBin(platformTVOS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tvBinary(from, to); err == nil {
+		t.Error("non-iOS binary was accepted")
+	}
+}

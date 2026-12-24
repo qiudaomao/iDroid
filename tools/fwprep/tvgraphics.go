@@ -20,6 +20,7 @@ import (
 // app makes the TV's of the watch's it carries, rather than carry another copy.
 
 const (
+	platformIOS     = 2
 	platformTVOS    = 3
 	platformWatchOS = 4
 
@@ -36,6 +37,29 @@ func tvGraphicsCmd(args []string) error {
 		usage()
 	}
 	return tvGraphics(args[0], args[1])
+}
+
+func tvBinaryCmd(args []string) error {
+	if len(args) != 2 {
+		usage()
+	}
+	return tvBinary(args[0], args[1])
+}
+
+// tvBinary makes a tvOS Mach-O binary `to` of the iOS binary `from` (e.g. iDroidAudio).
+// An identical destination is left untouched so caches and timestamps last.
+func tvBinary(from, to string) error {
+	b, err := os.ReadFile(from)
+	if err != nil {
+		return err
+	}
+	if err := retarget(b, platformIOS, platformTVOS, nil); err != nil {
+		return fmt.Errorf("%s: %w", from, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		return err
+	}
+	return replaceFile(to, b, 0o755)
 }
 
 // tvGraphics makes the bundle `to` of the watch's bundle `from`. Files that are as they
@@ -147,8 +171,8 @@ func retarget(b []byte, from, to uint32, info []byte) error {
 	return resign(b, sig, changed, info)
 }
 
-// resign puts the hashes of the page at `changed` and of Info.plist into each code
-// directory of the signature.
+// resign puts the hashes of the page at `changed` (and of Info.plist when `info` is non-nil)
+// into each code directory of the signature.
 func resign(b, sig []byte, changed int, info []byte) error {
 	be := binary.BigEndian
 	bad := fmt.Errorf("malformed signature")
@@ -184,15 +208,19 @@ func resign(b, sig []byte, changed int, info []byte) error {
 			return fmt.Errorf("signature of hash type %d", cd[37])
 		}
 		n := changed / page
-		if limit > len(b) || n >= code || special < csInfoSlot || size > h.Size() ||
-			hashes-csInfoSlot*size < 44 || hashes+code*size > len(cd) {
+		if limit > len(b) || n >= code || size > h.Size() || hashes+code*size > len(cd) {
+			return bad
+		}
+		if info != nil && (special < csInfoSlot || hashes-csInfoSlot*size < 44) {
 			return bad
 		}
 		h.Write(b[n*page : min((n+1)*page, limit)])
 		copy(cd[hashes+n*size:][:size], h.Sum(nil))
-		h.Reset()
-		h.Write(info)
-		copy(cd[hashes-csInfoSlot*size:][:size], h.Sum(nil))
+		if info != nil {
+			h.Reset()
+			h.Write(info)
+			copy(cd[hashes-csInfoSlot*size:][:size], h.Sum(nil))
+		}
 	}
 	if !found {
 		return bad

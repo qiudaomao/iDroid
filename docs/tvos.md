@@ -69,7 +69,7 @@ The button in the corner brings the picture back, or sends it out again. Unplugg
 display brings it back too. Keep iDroid in front: leaving the app or locking the device
 ends the output. Android chooses the display's mode and scales the TV's picture to it. The
 guest takes its refresh rate at boot, so connect the display before starting the TV to
-use the display's rate. There is no sound, here as on the device itself.
+use the display's rate.
 
 Use the normal device switcher to return to another guest. Delete the TV from
 Settings like any installed system.
@@ -77,4 +77,4 @@ Settings like any installed system.
 ## Limits
 
 Use hardware rendering. Apple Account services, app installation, protected video,
-Siri, HDMI mode switching and guest audio are outside this experiment.
+Siri and HDMI mode switching are outside this experiment.
