@@ -551,16 +551,73 @@ bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_nam
   return false;
 }
 
-bool staged_tmp_publish_link(const char* src, const char* dst) {
+bool same_dir_in_root(const char* src, const char* dst, const char** src_base, const char** dst_base) {
   if (!in_guest_root(src) || !in_guest_root(dst)) return false;
-  if (webkit_cache_dir(src + g_root_len)) return false;
+  if (webkit_cache_dir(src + g_root_len) || webkit_cache_dir(dst + g_root_len)) return false;
   const char* src_slash = strrchr(src, '/');
   const char* dst_slash = strrchr(dst, '/');
   if (!src_slash || !dst_slash) return false;
   const size_t dir_len = static_cast<size_t>(src_slash - src);
   if (dir_len != static_cast<size_t>(dst_slash - dst) || memcmp(src, dst, dir_len) != 0)
     return false;
-  return target_derived_tmp_name(src_slash + 1, dst_slash + 1);
+  *src_base = src_slash + 1;
+  *dst_base = dst_slash + 1;
+  return true;
+}
+
+bool staged_tmp_publish_link(const char* src, const char* dst) {
+  const char *src_base = nullptr, *dst_base = nullptr;
+  if (!same_dir_in_root(src, dst, &src_base, &dst_base)) return false;
+  return target_derived_tmp_name(src_base, dst_base);
+}
+
+// Matches target-derived sibling staging socket names used for atomic no-clobber socket
+// publication (e.g. OpenSSH muxserver_listen: `<dst>.<random>` or `.<dst>.<random>` -> `<dst>`).
+bool target_derived_socket_stage_name(std::string_view src_name, std::string_view dst_name) {
+  if (dst_name.empty() || dst_name == "." || dst_name == "..") return false;
+  auto matches = [&](std::string_view candidate) {
+    if (candidate.size() <= dst_name.size() + 1) return false;
+    if (!candidate.starts_with(dst_name) || candidate[dst_name.size()] != '.') return false;
+    std::string_view suffix = candidate.substr(dst_name.size() + 1);
+    if (suffix.empty()) return false;
+    for (char ch : suffix) {
+      unsigned char c = static_cast<unsigned char>(ch);
+      const bool alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+      if (!alnum && ch != '_' && ch != '-') return false;
+    }
+    return true;
+  };
+  if (matches(src_name)) return true;
+  return dst_name.front() != '.' && src_name.starts_with('.') && matches(src_name.substr(1));
+}
+
+bool staged_socket_publish_link(const char* src, const char* dst) {
+  const char *src_base = nullptr, *dst_base = nullptr;
+  if (!same_dir_in_root(src, dst, &src_base, &dst_base)) return false;
+  return target_derived_socket_stage_name(src_base, dst_base);
+}
+
+// Android SELinux denies sock_file:link on app_data_file (EACCES), which breaks OpenSSH's
+// muxserver_listen() idiom of binding `<control_path>.<random>` and publishing it via
+// link(src, dst) + unlink(src). A listening Unix socket cannot be copied without losing its
+// kernel socket inode, so atomically move it into place with RENAME_NOREPLACE (preserving
+// EEXIST) and recreate `src` as a same-directory relative symlink to `dst` so immediate
+// unlink(src) succeeds while the live socket remains at `dst`. If symlink creation fails,
+// restore `dst` back to `src` with RENAME_NOREPLACE (never clobbering a concurrent entry)
+// and propagate the error.
+int publish_socket_link(const char* src, const char* dst, const struct stat& st, int fallback_error) {
+  if (!S_ISSOCK(st.st_mode) || st.st_nlink != 1) return fallback_error;
+  const char* dst_base = strrchr(dst, '/');
+  if (!dst_base || !dst_base[1]) return fallback_error;
+  if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
+    return errno;
+  }
+  if (symlink(dst_base + 1, src) != 0) {
+    int e = errno;
+    (void)syscall(SYS_renameat2, AT_FDCWD, dst, AT_FDCWD, src, 1u /*RENAME_NOREPLACE*/);
+    return e;
+  }
+  return 0;
 }
 
 // On macOS, BOMCopier (installd / ditto) stages framework symlinks (.BC.D_*) and payload
@@ -819,6 +876,12 @@ int link_fallback(const char* src, const char* dst, int error) {
     error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
     close(fd);
     return error;
+  }
+  if (staged_socket_publish_link(src, dst)) {
+    struct stat st;
+    if (lstat(src, &st) == 0 && S_ISSOCK(st.st_mode)) {
+      return publish_socket_link(src, dst, st, error);
+    }
   }
   if (jb_rootless_path(src) && jb_rootless_path(dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/false, error);

@@ -263,6 +263,11 @@ struct SocketMeta {
   std::atomic<int32_t> buf_size[2]{};
   // SO_SNDLOWAT, SO_RCVLOWAT as XNU keeps them (0: never set; socket_lowat).
   std::atomic<int32_t> lowat[2]{};
+  // Connection-time guest peer identity snapshotted on AF_UNIX socketpair() / accept()
+  // so LOCAL_PEERCRED / LOCAL_PEERPID remain stable if the peer later changes UID or exits.
+  std::atomic<bool> has_peer_cred{false};
+  int32_t peer_pid = 0;
+  proc::Cred peer_cred{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -3436,7 +3441,22 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
   auto meta = socket_meta(fd, false);
-  auto accepted = meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
+  const bool is_unix = peer.storage.ss_family == AF_UNIX;
+  auto accepted = meta_install_fresh(conn, is_unix || peer.storage.ss_family == AF_INET ||
+                                               peer.storage.ss_family == AF_INET6);
+  if (accepted && is_unix) {
+    ucred u{};
+    socklen_t ulen = sizeof u;
+    if (getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &u, &ulen) == 0 && u.pid > 0) {
+      int32_t gpid = proc::guest_pid_of(u.pid);
+      proc::Cred cr{};
+      if (gpid > 0 && proc::cred_of_pid(gpid, &cr)) {
+        accepted->peer_pid = gpid;
+        accepted->peer_cred = cr;
+        accepted->has_peer_cred.store(true, std::memory_order_release);
+      }
+    }
+  }
   if ((meta && meta->carplay_callback.load()) || (!local && !loopback(peer.storage))) {
     Address here;
     const auto link = wifi::carplay_link();
@@ -3865,22 +3885,56 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
-  // Local (AF_UNIX) peer PID: Darwin SOL_LOCAL (0), LOCAL_PEERPID (2) returns the peer's
-  // guest PID translated from Linux SO_PEERCRED.
-  if (domain == AF_UNIX && get && level == 0 && opt == 2) {
-    if (!a[3] || !a[4]) return Sys::fail(d::EFAULT_);
-    uint32_t cap = 0;
-    if (!copy_in(&cap, a[4], sizeof cap)) return Sys::fail(d::EFAULT_);
-    if (cap < sizeof(int32_t)) return Sys::fail(d::EINVAL_);
-    ucred peer{};
-    socklen_t peer_len = sizeof peer;
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0) return Sys::fail(d::err(errno));
-    int32_t gpid = peer.pid > 0 ? proc::guest_pid_of(peer.pid) : -1;
+  // Local (AF_UNIX) peer credentials and PID: Darwin SOL_LOCAL (0), LOCAL_PEERCRED (1),
+  // LOCAL_PEERPID (2), and LOCAL_PEEREPID (3). Exclude converted guest IPv4 UDP loopback
+  // sockets (lo_bound_port >= 0), whose level 0 is IPPROTO_IP (e.g. IP_TOS == 3).
+  const bool real_unix = domain == AF_UNIX && lo_bound_port(fd) < 0;
+  if (real_unix && get && level == 0 && (opt == 1 || opt == 2 || opt == 3)) {
+    // Linux records the listener's own PID on listen(), so reject listening sockets first.
+    int listening = 0;
+    socklen_t listen_len = sizeof listening;
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &listen_len) == 0 && listening)
+      return Sys::fail(d::err(ENOTCONN));
+
+    auto m = socket_meta(fd, false);
+    int32_t gpid = -1;
+    proc::Cred cr{};
+    bool have_cred = false;
+    if (m && m->has_peer_cred.load(std::memory_order_acquire)) {
+      gpid = m->peer_pid;
+      cr = m->peer_cred;
+      have_cred = true;
+    } else {
+      ucred peer{};
+      socklen_t peer_len = sizeof peer;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) < 0) return Sys::fail(d::err(errno));
+      if (peer.pid <= 0) return Sys::fail(d::err(ENOTCONN));
+      gpid = proc::guest_pid_of(peer.pid);
+      if (gpid <= 0) return Sys::fail(d::ESRCH_);
+      if (opt == 1) {
+        if (!proc::cred_of_pid(gpid, &cr)) return Sys::fail(d::ESRCH_);
+        have_cred = true;
+      }
+    }
+    if (opt == 1) {
+      if (!have_cred) return Sys::fail(d::ESRCH_);
+      // Darwin struct xucred (XNU bsd/sys/ucred.h): 76 bytes on arm64.
+      struct DarwinXucred {
+        uint32_t cr_version;
+        uint32_t cr_uid;
+        int16_t cr_ngroups;
+        uint16_t pad;
+        uint32_t cr_groups[16];
+      };
+      static_assert(sizeof(DarwinXucred) == 76);
+      DarwinXucred xu{};
+      xu.cr_version = 0;  // XUCRED_VERSION
+      xu.cr_uid = cr.euid;
+      xu.cr_ngroups = static_cast<int16_t>(proc::group_list(cr, xu.cr_groups));
+      return option_result(a, xu);
+    }
     if (gpid <= 0) return Sys::fail(d::ESRCH_);
-    uint32_t out_len = sizeof gpid;
-    if (!copy_out(a[3], &gpid, sizeof gpid) || !copy_out(a[4], &out_len, sizeof out_len))
-      return Sys::fail(d::EFAULT_);
-    return Sys::ok();
+    return option_result(a, gpid);
   }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   // SO_TYPE describes the socket itself, even for local socket pairs.  Programs
@@ -5728,8 +5782,20 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         set_inert_ctl(pair[1], false);
         set_local_dgram(pair[0], is_udgram);
         set_local_dgram(pair[1], is_udgram);
-        meta_install_fresh(pair[0], false);
-        meta_install_fresh(pair[1], false);
+        if (domain == AF_UNIX) {
+          const int32_t pid = proc::self_pid();
+          const proc::Cred cr = proc::cred();
+          for (int pfd : pair) {
+            if (auto m = meta_install_fresh(pfd, true)) {
+              m->peer_pid = pid;
+              m->peer_cred = cr;
+              m->has_peer_cred.store(true, std::memory_order_release);
+            }
+          }
+        } else {
+          meta_install_fresh(pair[0], false);
+          meta_install_fresh(pair[1], false);
+        }
       }
       return true;
     }

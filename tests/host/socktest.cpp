@@ -268,7 +268,26 @@ Cred& cred() {
   return c;
 }
 int32_t self_pid() { return 10; }
-int32_t guest_pid_of(int32_t host_pid) { return host_pid == getpid() ? self_pid() : -1; }
+// Configurable peer lookup overrides for LOCAL_PEERCRED / LOCAL_PEERPID / LOCAL_PEEREPID tests.
+bool g_peer_override = false;
+int32_t g_peer_guest_pid = 10;
+bool g_peer_cred_found = true;
+Cred g_peer_cred{};
+int32_t guest_pid_of(int32_t host_pid) {
+  if (g_peer_override && host_pid == getpid()) return g_peer_guest_pid;
+  return host_pid == getpid() ? self_pid() : -1;
+}
+bool cred_of_pid(int32_t pid, Cred* out) {
+  if (!out) return false;
+  if (g_peer_override) {
+    if (!g_peer_cred_found || pid != g_peer_guest_pid) return false;
+    *out = g_peer_cred;
+    return true;
+  }
+  if (pid != self_pid()) return false;
+  *out = cred();
+  return true;
+}
 int32_t host_pid_of(int32_t pid) { return pid == self_pid() ? getpid() : -1; }
 uint64_t start_abstime_of(int32_t) { return 500; }
 int snapshot_net(NetSnapshot* out, int max_out) {
@@ -3725,6 +3744,188 @@ int main() {
 
       munmap(noacc, 2 * pg);
     }
+  }
+
+  // SOL_LOCAL LOCAL_PEERCRED (1), LOCAL_PEERPID (2), and LOCAL_PEEREPID (3):
+  // distinct peer vs caller creds, connection-time snapshot across cred change & peer exit,
+  // ESRCH when peer is retired (never substituting caller creds), ENOTCONN on unconnected and
+  // listening sockets, short/empty buffer truncation, and no collision with IPPROTO_IP on
+  // converted IPv4 UDP loopback sockets.
+  {
+    struct DarwinXucred {
+      uint32_t cr_version;
+      uint32_t cr_uid;
+      int16_t cr_ngroups;
+      uint16_t pad;
+      uint32_t cr_groups[16];
+    };
+    constexpr size_t kXu = 256, kLen2 = 512, kPair = 640;
+    auto saved_cred = proc::cred();
+
+    // 1. Distinct caller (euid=0) vs peer (pid=42, euid=501, egid=20, groups=[20,12]).
+    proc::cred() = proc::Cred{};
+    proc::g_peer_override = true;
+    proc::g_peer_guest_pid = 42;
+    proc::g_peer_cred_found = true;
+    proc::g_peer_cred = proc::Cred{};
+    proc::g_peer_cred.euid = 501;
+    proc::g_peer_cred.egid = 20;
+    proc::g_peer_cred.ngroups = 2;
+    proc::g_peer_cred.groups[0] = 20;
+    proc::g_peer_cred.groups[1] = 12;
+
+    int raw_sv[2] = {-1, -1};
+    check("AF_UNIX raw socketpair for LOCAL_PEERCRED", socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, raw_sv) == 0);
+    if (raw_sv[0] >= 0) {
+      memset(gmem + kXu, 0xaa, sizeof(DarwinXucred));
+      *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+      auto r = call(B_getsockopt, {uint64_t(raw_sv[0]), 0 /*SOL_LOCAL*/, 1 /*LOCAL_PEERCRED*/, G(kXu), G(kLen2)});
+      DarwinXucred xu{};
+      memcpy(&xu, gmem + kXu, sizeof xu);
+      check("LOCAL_PEERCRED returns distinct peer cred (not caller cred)",
+            !r.err && *P<uint32_t>(kLen2) == sizeof(DarwinXucred) &&
+                xu.cr_version == 0 && xu.cr_uid == 501 && xu.cr_ngroups == 2 &&
+                xu.cr_groups[0] == 20 && xu.cr_groups[1] == 12);
+
+      // Short and empty buffers truncate via option_result like XNU sooptcopyout.
+      *P<uint32_t>(kLen2) = 12;
+      auto r_short = call(B_getsockopt, {uint64_t(raw_sv[0]), 0, 1, G(kXu), G(kLen2)});
+      check("LOCAL_PEERCRED truncates short buffer", !r_short.err && *P<uint32_t>(kLen2) == 12);
+      *P<uint32_t>(kLen2) = 0;
+      auto r_empty = call(B_getsockopt, {uint64_t(raw_sv[0]), 0, 1, G(kXu), G(kLen2)});
+      check("LOCAL_PEERCRED handles empty buffer", !r_empty.err && *P<uint32_t>(kLen2) == 0);
+
+      // LOCAL_PEERPID (2) and LOCAL_PEEREPID (3) return peer's guest PID (42).
+      *P<int32_t>(kXu) = 0;
+      *P<uint32_t>(kLen2) = sizeof(int32_t);
+      auto r_pid = call(B_getsockopt, {uint64_t(raw_sv[0]), 0, 2, G(kXu), G(kLen2)});
+      check("LOCAL_PEERPID returns distinct peer guest pid",
+            !r_pid.err && *P<uint32_t>(kLen2) == sizeof(int32_t) && *P<int32_t>(kXu) == 42);
+      *P<int32_t>(kXu) = 0;
+      *P<uint32_t>(kLen2) = sizeof(int32_t);
+      auto r_epid = call(B_getsockopt, {uint64_t(raw_sv[0]), 0, 3, G(kXu), G(kLen2)});
+      check("LOCAL_PEEREPID returns distinct peer guest pid",
+            !r_epid.err && *P<uint32_t>(kLen2) == sizeof(int32_t) && *P<int32_t>(kXu) == 42);
+
+      // 2. Exited/retired peer (no snapshot, cred lookup fails): must return ESRCH, never caller cred.
+      proc::g_peer_cred_found = false;
+      *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+      auto r_gone = call(B_getsockopt, {uint64_t(raw_sv[0]), 0, 1, G(kXu), G(kLen2)});
+      check("LOCAL_PEERCRED returns ESRCH when peer cred unavailable", r_gone.err == darwin::ESRCH_);
+      proc::g_peer_guest_pid = -1;
+      *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+      auto r_gone_pid = call(B_getsockopt, {uint64_t(raw_sv[0]), 0, 1, G(kXu), G(kLen2)});
+      check("LOCAL_PEERCRED returns ESRCH when peer pid retired", r_gone_pid.err == darwin::ESRCH_);
+
+      trap::net_fd_closed(raw_sv[0]);
+      trap::net_fd_closed(raw_sv[1]);
+      close(raw_sv[0]);
+      close(raw_sv[1]);
+    }
+
+    // 3. Connection-time snapshot on B_socketpair survives later cred change and peer retirement.
+    proc::g_peer_override = false;
+    proc::cred() = proc::Cred{};
+    proc::cred().euid = 502;
+    proc::cred().egid = 30;
+    proc::cred().ngroups = 1;
+    proc::cred().groups[0] = 30;
+    auto sp = call(B_socketpair, {1 /*AF_UNIX*/, SOCK_STREAM, 0, G(kPair)});
+    check("B_socketpair AF_UNIX succeeds for snapshot test", !sp.err);
+    if (!sp.err) {
+      int sp0 = P<int>(kPair)[0], sp1 = P<int>(kPair)[1];
+      // Mutate caller cred and retire peer lookup: snapshot must still report uid=502, gid=30.
+      proc::cred() = proc::Cred{};
+      proc::g_peer_override = true;
+      proc::g_peer_guest_pid = -1;
+      proc::g_peer_cred_found = false;
+      *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+      auto r_snap = call(B_getsockopt, {uint64_t(sp0), 0, 1, G(kXu), G(kLen2)});
+      DarwinXucred xu{};
+      memcpy(&xu, gmem + kXu, sizeof xu);
+      check("LOCAL_PEERCRED preserves connection-time snapshot after cred change and peer exit",
+            !r_snap.err && *P<uint32_t>(kLen2) == sizeof(DarwinXucred) &&
+                xu.cr_uid == 502 && xu.cr_ngroups == 1 && xu.cr_groups[0] == 30);
+      trap::net_fd_closed(sp0);
+      trap::net_fd_closed(sp1);
+      close(sp0);
+      close(sp1);
+    }
+
+    // 4. Unconnected and listening AF_UNIX sockets return ENOTCONN.
+    proc::g_peer_override = false;
+    int unconn = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (unconn >= 0) {
+      *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+      check("LOCAL_PEERCRED on unconnected socket returns ENOTCONN",
+            call(B_getsockopt, {uint64_t(unconn), 0, 1, G(kXu), G(kLen2)}).err == darwin::err(ENOTCONN));
+      *P<uint32_t>(kLen2) = sizeof(int32_t);
+      check("LOCAL_PEERPID on unconnected socket returns ENOTCONN",
+            call(B_getsockopt, {uint64_t(unconn), 0, 2, G(kXu), G(kLen2)}).err == darwin::err(ENOTCONN));
+      close(unconn);
+    }
+    int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listener >= 0) {
+      sockaddr_un abs{};
+      abs.sun_family = AF_UNIX;
+      int n = snprintf(abs.sun_path + 1, sizeof abs.sun_path - 1, "idroid-socktest-listen-%d", getpid());
+      socklen_t alen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+      if (bind(listener, reinterpret_cast<sockaddr*>(&abs), alen) == 0 && listen(listener, 4) == 0) {
+        *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+        check("LOCAL_PEERCRED on listening socket returns ENOTCONN",
+              call(B_getsockopt, {uint64_t(listener), 0, 1, G(kXu), G(kLen2)}).err == darwin::err(ENOTCONN));
+        *P<uint32_t>(kLen2) = sizeof(int32_t);
+        check("LOCAL_PEERPID on listening socket returns ENOTCONN",
+              call(B_getsockopt, {uint64_t(listener), 0, 2, G(kXu), G(kLen2)}).err == darwin::err(ENOTCONN));
+        *P<uint32_t>(kLen2) = sizeof(int32_t);
+        check("LOCAL_PEEREPID on listening socket returns ENOTCONN",
+              call(B_getsockopt, {uint64_t(listener), 0, 3, G(kXu), G(kLen2)}).err == darwin::err(ENOTCONN));
+      }
+      close(listener);
+    }
+
+    // 5. Converted guest IPv4 UDP loopback socket (127.0.0.1:53) must not hit SOL_LOCAL on level 0 (IPPROTO_IP).
+    {
+      const char* base = getenv("TMPDIR");
+      if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+      char lo_dir[128];
+      snprintf(lo_dir, sizeof lo_dir, "%s/socktest-lo-XXXXXX", base);
+      if (mkdtemp(lo_dir)) {
+        std::string prev_root = test_root;
+        test_root = lo_dir;
+        auto lo_s = call(B_socket, {2 /*AF_INET*/, SOCK_DGRAM, 0});
+        if (!lo_s.err) {
+          int lfd = static_cast<int>(lo_s.v0);
+          darwin_in(kAddr, htons(53), htonl(INADDR_LOOPBACK));
+          int bind_err = call(B_bind, {uint64_t(lfd), G(kAddr), 16}).err;
+          if (!bind_err) {
+            *P<int32_t>(kXu) = -1;
+            *P<uint32_t>(kLen2) = sizeof(int32_t);
+            auto r_tos = call(B_getsockopt, {uint64_t(lfd), 0 /*IPPROTO_IP*/, 3 /*IP_TOS*/, G(kXu), G(kLen2)});
+            check("converted IPv4 UDP loopback IP_TOS avoids SOL_LOCAL collision", !r_tos.err && *P<int32_t>(kXu) == 0);
+            *P<int32_t>(kXu) = -1;
+            *P<uint32_t>(kLen2) = sizeof(int32_t);
+            auto r_opt1 = call(B_getsockopt, {uint64_t(lfd), 0 /*IPPROTO_IP*/, 1, G(kXu), G(kLen2)});
+            check("converted IPv4 UDP loopback level 0 opt 1 avoids LOCAL_PEERCRED", !r_opt1.err);
+            int port = trap::net_lo_closing(lfd);
+            trap::net_fd_closed(lfd);
+            close(lfd);
+            trap::net_lo_closed(port);
+          } else {
+            // Host SELinux (e.g. adb shell /data/local/tmp) may deny AF_UNIX pathname binds.
+            check("converted IPv4 UDP loopback bind (skipped only on EACCES)",
+                  bind_err == darwin::EACCES_ || bind_err == darwin::EPERM_);
+            trap::net_fd_closed(lfd);
+            close(lfd);
+          }
+        }
+        test_root = prev_root;
+        rmdir(lo_dir);
+      }
+    }
+
+    proc::g_peer_override = false;
+    proc::cred() = saved_cred;
   }
 
   if (failures) {
