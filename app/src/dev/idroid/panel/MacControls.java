@@ -925,9 +925,10 @@ final class MacControls extends FrameLayout {
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
             if (!keyboardOpen) return null;
             boolean composing = unicode;
-            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT :
-                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            // TYPE_NULL requests direct key/commit input without password variations:
+            // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD triggers OEM secure/safe keyboards
+            // (e.g. ColorOS) and blocks third-party IMEs such as Gboard.
+            outAttrs.inputType = composing ? InputType.TYPE_CLASS_TEXT : InputType.TYPE_NULL;
             outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
             // Only the connection the IME is served by gets its calls: typing is not tied to the
