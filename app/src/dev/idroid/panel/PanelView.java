@@ -23,6 +23,7 @@ import android.provider.Settings;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
@@ -94,6 +95,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * every watch is about as large as the largest is in the hand, and sharp.
      */
     private final TvRemote remote;
+    private int tvHoldStage;
+    private int tvPendingReleaseKey;
+    private final Runnable tvHold = this::fireTvHold;
+    private final Runnable tvTapRelease = this::flushTvTapRelease;
     private final boolean homeView;
     private final boolean watch;
     private final boolean mac;
@@ -381,7 +386,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         penMouse = pen.mouse();
         pencil = pen.pencil();
         int slop = ViewConfiguration.get(context).getScaledTouchSlop();
-        remote = device == Device.TV ? new TvRemote(slop) : null;
+        remote = device == Device.TV
+                ? new TvRemote(slop, TvRemote.SURFACE_DP * getResources().getDisplayMetrics().density) : null;
         menuBar = mac ? new MacMenuBar(device.home(context), slop, this::sendDirect) : null;
         touchMouse = mac ? new MacTouchMouse(slop, this::sendContacts) : null;
         phoneDisplayPrefs = device == Device.PHONE
@@ -430,6 +436,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
+        if (remote != null) cancelTvRemote(true);
         cancelContacts(SystemClock.uptimeMillis() * 1000000L, true);
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
@@ -492,11 +499,65 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         onOrientationResynced = r;
     }
 
+    private void fireTvHold() {
+        tvHoldStage = TvRemote.HOLD_NONE;
+        if (remote == null || !showsIos()) return;
+        flushTvTapRelease();
+        int stage = remote.onHoldTimeout(SystemClock.uptimeMillis() * 1_000_000L,
+                this::sendTvTouch, this::tvKey);
+        if (stage == TvRemote.HOLD_ARM_HOME) {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            syncTvHold();
+        } else if (stage != TvRemote.HOLD_NONE) {
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        }
+    }
+
+    private void flushTvTapRelease() {
+        removeCallbacks(tvTapRelease);
+        int key = tvPendingReleaseKey;
+        if (key == 0) return;
+        tvPendingReleaseKey = 0;
+        tvKey(key, false);
+    }
+
+    private void syncTvHold() {
+        int next = remote != null && showsIos() ? remote.holdStage() : TvRemote.HOLD_NONE;
+        if (next == tvHoldStage) return;
+        removeCallbacks(tvHold);
+        tvHoldStage = next;
+        if (next != TvRemote.HOLD_NONE) postDelayed(tvHold, remote.holdDelayMs());
+    }
+
+    private void cancelTvRemote(boolean notifyGuest) {
+        if (remote == null) return;
+        removeCallbacks(tvHold);
+        tvHoldStage = TvRemote.HOLD_NONE;
+        long now = SystemClock.uptimeMillis() * 1_000_000L;
+        if (notifyGuest) {
+            flushTvTapRelease();
+            remote.cancel(now, this::sendTvTouch, this::tvKey);
+        } else {
+            removeCallbacks(tvTapRelease);
+            tvPendingReleaseKey = 0;
+            remote.cancel(now, null, null);
+        }
+    }
+
+    void tvKey(int key, boolean down) {
+        PanelLink target = link;
+        if (target == null || remote == null) return;
+        if (down) flushTvTapRelease();
+        target.hidKey(key >>> 16, key & 0xffff, down);
+    }
+
     void tvPress(int key) {
         PanelLink target = link;
         if (target == null || remote == null) return;
-        int usage = key & 0xffff;
-        target.keyPair(key >>> 16, usage, true, usage, false);
+        flushTvTapRelease();
+        target.hidKey(key >>> 16, key & 0xffff, true);
+        tvPendingReleaseKey = key;
+        postDelayed(tvTapRelease, TvRemote.TAP_PRESS_MS);
     }
 
     /**
@@ -999,7 +1060,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void cancelTouches() {
+        cancelTouches(false);
+    }
+
+    private void cancelTouches(boolean forZoom) {
         long now = SystemClock.uptimeMillis() * 1000000L;
+        if (remote != null) {
+            if (forZoom) remote.cancelTouch(now, this::sendTvTouch);
+            else cancelTvRemote(true);
+        }
         cancelContacts(now);
         if (link == null) return;
         mouseHasLast = false;
@@ -1438,7 +1507,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (!zoomTakes) return false;
         if (!zooming) {
             if (action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() != 2) return false;
-            cancelTouches();  // the first finger's touch was iOS's until now: it ends there
+            cancelTouches(true);  // the first finger's touch was iOS's until now: it ends there
             zooming = true;
             zoomSpan = 0;  // measured at the first move
         }
@@ -1450,7 +1519,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             zoomSpan = 0;  // other fingers: the gesture goes on from where they are
             return true;
         }
-        if (action != MotionEvent.ACTION_MOVE || e.getPointerCount() < 2) return true;
+        if (action != MotionEvent.ACTION_MOVE || e.getPointerCount() != 2) return true;
         float x0 = e.getX(0), y0 = e.getY(0), x1 = e.getX(1), y1 = e.getY(1);
         float span = (float) Math.hypot(x1 - x0, y1 - y0), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
         int width = getWidth(), height = getHeight();
@@ -1482,7 +1551,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 reset = true;
             }
         }
-        if (reset) cancelTouches();  // a settled view is a fresh surface for the next touch
+        if (reset) cancelTouches(true);  // a settled view is a fresh surface for the next touch
         layoutScreen(width, height);
         draw();
         return true;
@@ -1991,7 +2060,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         mouseHasLast = false;
         mouseButtons = 0;
         // A press that began on the splash stays suppressed when the connection opens.
-        if (connection == 0) mouseSplashPress = false;
+        if (connection == 0) {
+            mouseSplashPress = false;
+            cancelTvRemote(false);
+        }
         stylusPointerId = -1;
         pen.reset();  // a pen's stroke or click was the last connection's
         slots.reset();
@@ -2574,16 +2646,54 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    private void sendTvTouch(long timeNs, int phase, float x, float y) {
+        if (!showsIos()) return;
+        PanelLink target = link;
+        if (target != null) target.touch(timeNs, 0, phase, x, y, false);
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (remote != null) {
-            int key = remote.touch(e.getActionMasked(), e.getX(), e.getY(),
-                    e.getEventTime() - e.getDownTime(), ViewConfiguration.getLongPressTimeout());
-            // Let the remote see POINTER_DOWN first so it cancels the pending click.
-            // Keep the entire pinch, including the last finger up, in the view.
+            int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                requestUnbufferedDispatch(e);
+                flushTvTapRelease();
+            }
+            int idx = (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP)
+                    ? e.getActionIndex() : 0;
+            int ptrCount = e.getPointerCount();
+            if (action == MotionEvent.ACTION_MOVE) {
+                if (ptrCount == 1) {
+                    int pid0 = e.getPointerId(0);
+                    for (int h = 0, n = e.getHistorySize(); h < n; h++) {
+                        remote.touch(MotionEvent.ACTION_MOVE, timeOf(e, h), pid0, 1,
+                                e.getHistoricalX(0, h), e.getHistoricalY(0, h),
+                                e.getHistoricalEventTime(h) - e.getDownTime(),
+                                ViewConfiguration.getLongPressTimeout(), this::sendTvTouch, this::tvKey);
+                    }
+                } else {
+                    for (int p = 0; p < ptrCount; p++) {
+                        remote.trackPointer(e.getPointerId(p), e.getX(p), e.getY(p));
+                    }
+                }
+            }
+            int key = remote.touch(action, timeOf(e), e.getPointerId(idx), ptrCount,
+                    e.getX(idx), e.getY(idx),
+                    e.getEventTime() - e.getDownTime(), ViewConfiguration.getLongPressTimeout(),
+                    this::sendTvTouch, this::tvKey);
+            syncTvHold();
+            // Let the remote see POINTER_DOWN first so it cancels the active indirect touch
+            // and tracks two-finger Back / Home gestures alongside pinch-zoom.
             boolean elsewhere;
             synchronized (lock) { elsewhere = externalHolder != null; }
-            if (!elsewhere && zoomTouch(e)) return true;
+            if (!elsewhere) {
+                if (remote.isHoldingKey()) {
+                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) zooming = false;
+                } else {
+                    zoomTouch(e);
+                }
+            }
             if (key != 0 && showsIos()) tvPress(key);
             return true;
         }

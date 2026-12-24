@@ -14,7 +14,7 @@ func TestTVRegistry(t *testing.T) {
 	dt := &dtNode{props: []dtProp{{name: "name", value: []byte("device-tree")}, {name: "model", value: []byte("AppleTV14,1")}},
 		children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("arm-io")}},
 			children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("dispext0")}}}}}}}
-	var frames, keys int
+	var frames, keys, pads int
 	var visit func(*regNode)
 	visit = func(n *regNode) {
 		switch n.name {
@@ -24,6 +24,20 @@ func TestTVRegistry(t *testing.T) {
 			keys++
 			if v, _ := n.props.get("Built-In"); v != vBool(true) {
 				t.Error("panel keyboard would be hidden as a hotplug slot")
+			}
+		case "touchpad":
+			pads++
+			if v, _ := n.props.get("PrimaryUsagePage"); v != vNum(0x0D) {
+				t.Errorf("touchpad usage page = %v", v)
+			}
+			if v, _ := n.props.get("PrimaryUsage"); v != vNum(0x05) {
+				t.Errorf("touchpad usage = %v", v)
+			}
+			if v, _ := n.props.get("DisplayIntegrated"); v != vBool(false) {
+				t.Errorf("touchpad DisplayIntegrated = %v", v)
+			}
+			if v, _ := n.props.get("Built-In"); v != vBool(false) {
+				t.Errorf("touchpad Built-In = %v", v)
 			}
 		}
 		if n.class == "IOMobileFramebufferShim" {
@@ -42,8 +56,8 @@ func TestTVRegistry(t *testing.T) {
 		}
 	}
 	visit(buildRegistry(dt, false))
-	if frames != 1 || keys != 1 {
-		t.Fatalf("got %d displays and %d keyboards", frames, keys)
+	if frames != 1 || keys != 1 || pads != 1 {
+		t.Fatalf("got %d displays, %d keyboards and %d touchpads", frames, keys, pads)
 	}
 }
 

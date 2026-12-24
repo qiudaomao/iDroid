@@ -545,10 +545,22 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
 	if tv {
-		// A permanent keyboard for the remote's arrows, Return and Escape.
-		// Built-In keeps ikernel from treating it as a hotplug slot.
-		services = append(services, hidService(id, "keyboard", "Keyboard", 0x01, 0x06,
-			vDict{{"Built-In", vBool(true)}, {"Transport", vStr("USB")}}))
+		// A permanent keyboard for the remote's arrows, Return and Escape, plus an
+		// indirect digitizer touchpad (Siri Remote clickpad surface) so tvOS's Focus
+		// Engine drives native 3D parallax, smooth focus movement and momentum scrolling.
+		// Built-In keeps ikernel from treating keyboard as a hotplug slot.
+		services = append(services,
+			hidService(id, "keyboard", "Keyboard", 0x01, 0x06,
+				vDict{{"Built-In", vBool(true)}, {"Transport", vStr("USB")}}),
+			hidService(id, "touchpad", "Siri Remote", 0x0D, 0x05, vDict{
+				{"Built-In", vBool(false)},
+				{"DisplayIntegrated", vBool(false)},
+				{"Transport", vStr("BluetoothLowEnergy")},
+				{"ProductID", vNum(0x0314)},
+				{"Sensor Surface Width", vNum(3300)},
+				{"Sensor Surface Height", vNum(3300)},
+				{"SurfaceDimensions", vDict{{"Width", vNum(3300)}, {"Height", vNum(3300)}}},
+			}))
 	} else {
 		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	}
@@ -1081,7 +1093,7 @@ func stampFor(dt *dtNode) string {
 	} else if cstr(m) == "HomeAccessory17,1" {
 		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {
-		return "tv-2\n"
+		return "tv-3\n"
 	}
 	return registryVersion
 }

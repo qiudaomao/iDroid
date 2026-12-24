@@ -4,16 +4,71 @@ package dev.idroid.panel;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
-/** A TV has no digitizer. Its focus engine takes keyboard and consumer HID keys. */
+/**
+ * Siri Remote surface and button mapping for tvOS.
+ *
+ * Continuous single-finger touches stream normalized [0, 1] coordinates relative to the touch-down
+ * anchor (0.5, 0.5) across a virtual Siri Remote clickpad span so tvOS's Focus Engine drives
+ * native 3D parallax, smooth focus movement, and inertial scrolling. Short single-finger taps
+ * pulse Select (held briefly so tvOS renders its press-down animation); holding one finger still
+ * engages a continuous Select press for native long-press actions (edit mode, context menus);
+ * two-finger taps send Back; two-finger holds (and three- or four-finger taps/holds where the
+ * host OS does not intercept them) send Home / Control Center; hardware D-pad / keyboard keys
+ * send discrete HID keys.
+ */
 final class TvRemote {
-    static final int BACK = 0x70029, HOME = 0xc0060;
-    private static final int SELECT = 0x70028, RIGHT = 0x7004f, LEFT = 0x70050,
+    static final int BACK = 0x70029, HOME = 0xc0060, SELECT = 0x70028;
+    private static final int RIGHT = 0x7004f, LEFT = 0x70050,
             DOWN = 0x70051, UP = 0x70052, PLAY_PAUSE = 0xc00cd;
-    private final int slop;
-    private float x, y;
-    private boolean tracking;
+    /** Touch phases matching PanelLink.DOWN/MOVE/UP/CANCEL. */
+    static final int DOWN_PHASE = 0, MOVE_PHASE = 1, UP_PHASE = 2, CANCEL_PHASE = 3;
+    /** Virtual Siri Remote touch surface width/height in dp (full normalized 0..1 span). */
+    static final float SURFACE_DP = 360f;
+    /** Stationary hold delay before engaging a continuous Select press (1 finger). */
+    static final long HOLD_PRESS_MS = 250;
+    /** Stationary two-finger hold delay before arming a Home tap (1st haptic tick). */
+    static final long TWO_FINGER_HOME_MS = 350;
+    /** Extra two-finger hold after arming Home before engaging continuous Home (Control Center). */
+    static final long HOME_LONG_HOLD_MS = 650;
+    /** Stationary 3-4 finger hold delay before engaging continuous Home (Control Center). */
+    static final long MULTI_HOME_LONG_MS = 900;
+    /** Hold stages for scheduling timers in PanelView. */
+    static final int HOLD_NONE = 0, HOLD_SELECT = 1, HOLD_ARM_HOME = 2, HOLD_LONG_HOME = 3;
+    /** Pulse duration for tap-triggered keys so tvOS renders its press-down animation. */
+    static final long TAP_PRESS_MS = 80;
+    private static final int MAX_TRACKED = 4;
 
-    TvRemote(int slop) { this.slop = slop; }
+    interface TouchSink {
+        void onTouch(long timeNs, int phase, float x, float y);
+    }
+
+    interface KeySink {
+        void onKey(int key, boolean down);
+    }
+
+    private final int slop;
+    private final int twoFingerSlop;
+    private final int homeFingerSlop;
+    private final float spanPx;
+    private float downX, downY;
+    private float curX = 0.5f, curY = 0.5f;
+    private boolean tracking, moved;
+    private int maxPointers;
+    private float maxMultiTravel;
+    private boolean multiExceeded;
+    private boolean homeArmed, homeLifting;
+    private int heldKey;
+    private final int[] downIds = new int[MAX_TRACKED];
+    private final float[] downXs = new float[MAX_TRACKED];
+    private final float[] downYs = new float[MAX_TRACKED];
+    private int downCount;
+
+    TvRemote(int slop, float spanPx) {
+        this.slop = slop;
+        this.twoFingerSlop = Math.max(slop * 3, slop);
+        this.homeFingerSlop = Math.max(slop * 5, slop);
+        this.spanPx = Math.max(spanPx, 1f);
+    }
 
     static int key(int code) {
         switch (code) {
@@ -32,27 +87,221 @@ final class TvRemote {
         }
     }
 
-    int touch(int action, float px, float py, long elapsed, int longPress) {
+    /** Returns the next hold stage to schedule, or HOLD_NONE when no timer should run. */
+    int holdStage() {
+        if (heldKey != 0) return HOLD_NONE;
+        if (tracking && !moved && maxPointers == 1) return HOLD_SELECT;
+        if (homeArmed) return homeLifting ? HOLD_NONE : HOLD_LONG_HOME;
+        if (maxPointers == 2 && !multiMovedFor(2)) return HOLD_ARM_HOME;
+        if ((maxPointers == 3 || maxPointers == 4) && !multiMovedFor(maxPointers)) return HOLD_LONG_HOME;
+        return HOLD_NONE;
+    }
+
+    /** Delay in ms before {@link #onHoldTimeout} should fire for the current {@link #holdStage()}. */
+    long holdDelayMs() {
+        switch (holdStage()) {
+            case HOLD_SELECT: return HOLD_PRESS_MS;
+            case HOLD_ARM_HOME: return TWO_FINGER_HOME_MS;
+            case HOLD_LONG_HOME: return homeArmed ? HOME_LONG_HOLD_MS : MULTI_HOME_LONG_MS;
+            default: return 0;
+        }
+    }
+
+    /** Whether a touch-hold key or armed Home hold has taken over this gesture (suppress zoom). */
+    boolean isHoldingKey() {
+        return heldKey != 0 || homeArmed;
+    }
+
+    /** Advances the current hold stage when its timer fires; returns the stage triggered or HOLD_NONE. */
+    int onHoldTimeout(long timeNs, TouchSink touchSink, KeySink keySink) {
+        int stage = holdStage();
+        if (stage == HOLD_NONE) return HOLD_NONE;
+        if (stage == HOLD_ARM_HOME) {
+            homeArmed = true;
+            return HOLD_ARM_HOME;
+        }
+        int key = stage == HOLD_SELECT ? SELECT : HOME;
+        if (key == SELECT) cancelTouch(timeNs, touchSink);
+        homeArmed = false;
+        homeLifting = false;
+        heldKey = key;
+        if (keySink != null) keySink.onKey(key, true);
+        return stage;
+    }
+
+    int touch(int action, long timeNs, int pointerId, int pointerCount, float px, float py,
+              long elapsed, int longPress, TouchSink touchSink, KeySink keySink) {
         switch (action) {
             case MotionEvent.ACTION_DOWN:
+                if (heldKey != 0) {
+                    int prev = heldKey;
+                    heldKey = 0;
+                    if (keySink != null) keySink.onKey(prev, false);
+                }
                 tracking = true;
-                x = px;
-                y = py;
+                moved = false;
+                maxPointers = 1;
+                maxMultiTravel = 0f;
+                multiExceeded = false;
+                homeArmed = false;
+                homeLifting = false;
+                downCount = 0;
+                recordDown(pointerId, px, py);
+                downX = px;
+                downY = py;
+                curX = 0.5f;
+                curY = 0.5f;
+                if (touchSink != null) touchSink.onTouch(timeNs, DOWN_PHASE, curX, curY);
                 break;
             case MotionEvent.ACTION_POINTER_DOWN:
+                if (heldKey != 0 || homeArmed) break;
+                cancelTouch(timeNs, touchSink);
+                if (maxPointers > 0) {
+                    recordDown(pointerId, px, py);
+                    if (pointerCount > maxPointers) maxPointers = pointerCount;
+                    if (maxPointers > 4) multiExceeded = true;
+                }
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (heldKey != 0 || homeArmed) break;
+                if (tracking) {
+                    updatePosition(px, py);
+                    if (touchSink != null) touchSink.onTouch(timeNs, MOVE_PHASE, curX, curY);
+                } else if (maxPointers >= 2) {
+                    checkMultiMove(pointerId, px, py);
+                }
+                break;
+            case MotionEvent.ACTION_POINTER_UP:
+                if (heldKey != 0) break;
+                if (homeArmed) {
+                    homeLifting = true;
+                    break;
+                }
+                if (maxPointers >= 2) checkMultiMove(pointerId, px, py);
+                break;
             case MotionEvent.ACTION_CANCEL:
-                tracking = false;
+                cancel(timeNs, touchSink, keySink);
                 break;
             case MotionEvent.ACTION_UP:
-                if (!tracking) break;
-                tracking = false;
-                float dx = px - x, dy = py - y;
-                if (Math.max(Math.abs(dx), Math.abs(dy)) <= slop)
-                    return elapsed >= longPress
-                            ? HOME : SELECT;
-                if (Math.abs(dx) > Math.abs(dy)) return dx > 0 ? RIGHT : LEFT;
-                return dy > 0 ? DOWN : UP;
+                if (heldKey != 0) {
+                    int key = heldKey;
+                    heldKey = 0;
+                    tracking = false;
+                    moved = false;
+                    maxPointers = 0;
+                    maxMultiTravel = 0f;
+                    multiExceeded = false;
+                    homeArmed = false;
+                    homeLifting = false;
+                    downCount = 0;
+                    if (keySink != null) keySink.onKey(key, false);
+                    break;
+                }
+                if (homeArmed) {
+                    tracking = false;
+                    moved = false;
+                    maxPointers = 0;
+                    maxMultiTravel = 0f;
+                    multiExceeded = false;
+                    homeArmed = false;
+                    homeLifting = false;
+                    downCount = 0;
+                    return HOME;
+                }
+                if (tracking) {
+                    tracking = false;
+                    maxPointers = 0;
+                    downCount = 0;
+                    updatePosition(px, py);
+                    if (touchSink != null) touchSink.onTouch(timeNs, UP_PHASE, curX, curY);
+                    if (!moved) return SELECT;
+                } else if (maxPointers >= 2) {
+                    checkMultiMove(pointerId, px, py);
+                    int fingers = maxPointers;
+                    boolean stayed = !multiMovedFor(fingers);
+                    maxPointers = 0;
+                    maxMultiTravel = 0f;
+                    multiExceeded = false;
+                    downCount = 0;
+                    if (stayed) {
+                        if (fingers == 2 && elapsed < longPress) return BACK;
+                        if (fingers == 3 || fingers == 4) return HOME;
+                    }
+                }
+                break;
         }
         return 0;
+    }
+
+    /** Tracks movement of any active pointer during a multi-finger gesture (e.g. pinch/pan). */
+    void trackPointer(int pointerId, float px, float py) {
+        if (heldKey == 0 && !homeArmed && maxPointers >= 2) checkMultiMove(pointerId, px, py);
+    }
+
+    /** Ends only the active indirect touchpad contact, preserving multi-finger tap/hold state. */
+    void cancelTouch(long timeNs, TouchSink touchSink) {
+        if (!tracking) return;
+        tracking = false;
+        moved = false;
+        if (touchSink != null) touchSink.onTouch(timeNs, CANCEL_PHASE, curX, curY);
+    }
+
+    /** Aborts the active indirect touchpad contact, any held key, and multi-finger state. */
+    void cancel(long timeNs, TouchSink touchSink, KeySink keySink) {
+        cancelTouch(timeNs, touchSink);
+        if (heldKey != 0) {
+            int key = heldKey;
+            heldKey = 0;
+            if (keySink != null) keySink.onKey(key, false);
+        }
+        maxPointers = 0;
+        maxMultiTravel = 0f;
+        multiExceeded = false;
+        homeArmed = false;
+        homeLifting = false;
+        downCount = 0;
+    }
+
+    private boolean multiMovedFor(int fingers) {
+        if (multiExceeded) return true;
+        int limit = fingers >= 3 ? homeFingerSlop : twoFingerSlop;
+        return maxMultiTravel > limit;
+    }
+
+    private void recordDown(int id, float px, float py) {
+        for (int i = 0; i < downCount; i++) {
+            if (downIds[i] == id) {
+                downXs[i] = px;
+                downYs[i] = py;
+                return;
+            }
+        }
+        if (downCount < MAX_TRACKED) {
+            downIds[downCount] = id;
+            downXs[downCount] = px;
+            downYs[downCount] = py;
+            downCount++;
+        }
+    }
+
+    private void checkMultiMove(int id, float px, float py) {
+        for (int i = 0; i < downCount; i++) {
+            if (downIds[i] == id) {
+                float d = Math.max(Math.abs(px - downXs[i]), Math.abs(py - downYs[i]));
+                if (d > maxMultiTravel) maxMultiTravel = d;
+                return;
+            }
+        }
+    }
+
+    private void updatePosition(float px, float py) {
+        float dx = px - downX, dy = py - downY;
+        if (Math.max(Math.abs(dx), Math.abs(dy)) > slop) moved = true;
+        curX = clamp(0.5f + dx / spanPx);
+        curY = clamp(0.5f + dy / spanPx);
+    }
+
+    private static float clamp(float v) {
+        return v < 0f ? 0f : v > 1f ? 1f : v;
     }
 }

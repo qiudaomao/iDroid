@@ -711,7 +711,11 @@ public class MainActivity extends Activity {
         if (tv && panel != null && panel.showsIos()) {
             int key = TvRemote.key(e.getKeyCode());
             if (key != 0) {
-                if (e.getAction() == KeyEvent.ACTION_DOWN) panel.tvPress(key);
+                if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                    if (e.getRepeatCount() == 0) panel.tvKey(key, true);
+                } else if (e.getAction() == KeyEvent.ACTION_UP) {
+                    panel.tvKey(key, false);
+                }
                 return true;
             }
         }
