@@ -174,7 +174,7 @@
     <string name="share_failed">ไม่สามารถโหลด iDroid Assistant ได้</string>
     <string name="ipa_no_picker">ไม่มีตัวเลือกไฟล์</string>
     <string name="ipa_invalid_selection">ไม่สามารถอ่านรายการที่เลือกได้ โปรดเลือกไฟล์ IPA ในเครื่อง</string>
-    <string name="ipa_target">ติดตั้งใน iOS</string>
+    <string name="ipa_target">ติดตั้ง IPA ด้วย iDroid</string>
     <string name="ipa_not_ipa">เลือกไฟล์ IPA หรือ TIPA: %1$s</string>
     <string name="ipa_not_zip">%1$s ไม่ใช่ไฟล์ IPA (ไม่ใช่ไฟล์บีบอัด ZIP)</string>
     <string name="ipa_no_payload">%1$s ไม่มีแอปอยู่ภายใน (ไม่มีโฟลเดอร์ Payload)</string>

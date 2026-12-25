@@ -162,7 +162,7 @@
     <string name="share_failed">無法載入 iDroid 助手</string>
     <string name="ipa_no_picker">無法開啟系統檔案選擇器</string>
     <string name="ipa_invalid_selection">無法讀取所選檔案，請重新選擇本地 IPA 檔案</string>
-    <string name="ipa_target">安裝到 iOS</string>
+    <string name="ipa_target">透過 iDroid 安裝 IPA</string>
     <string name="ipa_not_ipa">請選擇 IPA 或 TIPA 檔案：%1$s</string>
     <string name="ipa_not_zip">%1$s 不是 IPA 檔案（不是 ZIP 壓縮包）。</string>
     <string name="ipa_no_payload">%1$s 裡沒有 App（缺少 Payload 資料夾）。</string>

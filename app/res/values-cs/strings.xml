@@ -174,7 +174,7 @@
     <string name="share_failed">Nelze načíst iDroid Assistant</string>
     <string name="ipa_no_picker">Není k dispozici žádný výběr souborů.</string>
     <string name="ipa_invalid_selection">Výběr nelze přečíst. Vyberte místní soubor IPA.</string>
-    <string name="ipa_target">Instalovat v iOS</string>
+    <string name="ipa_target">Instalovat IPA přes iDroid</string>
     <string name="ipa_not_ipa">Vyberte soubor IPA nebo TIPA: %1$s</string>
     <string name="ipa_not_zip">%1$s není soubor IPA (není to archiv ZIP).</string>
     <string name="ipa_no_payload">%1$s neobsahuje žádnou aplikaci (chybí složka Payload).</string>

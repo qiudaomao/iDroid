@@ -657,15 +657,15 @@ final class GuestFiles {
             try (InputStream in = apk.getInputStream(entry)) {
                 src = readAll(in);
             }
-            boolean changed = !stage.isFile() || stage.length() != src.length || !Arrays.equals(readAll(stage), src);
-            if (!changed && target.isFile()) return;
-            if (changed) {
+            if (!stage.isFile() || stage.length() != src.length || !Arrays.equals(readAll(stage), src)) {
                 File tmp = new File(stage.getPath() + ".new");
                 try (OutputStream out = new FileOutputStream(tmp)) {
                     out.write(src);
                 }
                 if (!tmp.renameTo(stage)) throw new IOException("cannot stage " + stage);
             }
+            // Always run tv-binary so a previously interrupted or failed upgrade is retried;
+            // fwprep's replaceFile leaves an already-current target untouched.
             Process p = new ProcessBuilder(Pin.wrap(fwprep.getPath(), "tv-binary", stage.getPath(), target.getPath()))
                     .redirectErrorStream(true)
                     .redirectOutput(new File(root.getParentFile(), "fwprep-tv-installer.log"))

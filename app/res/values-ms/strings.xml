@@ -174,7 +174,7 @@
     <string name="share_failed">Tidak dapat memuatkan iDroid Assistant</string>
     <string name="ipa_no_picker">Tiada pemilih fail tersedia.</string>
     <string name="ipa_invalid_selection">Tidak dapat membaca pilihan. Pilih fail IPA tempatan.</string>
-    <string name="ipa_target">Pasang dalam iOS</string>
+    <string name="ipa_target">Pasang IPA dengan iDroid</string>
     <string name="ipa_not_ipa">Pilih fail IPA atau TIPA: %1$s</string>
     <string name="ipa_not_zip">%1$s bukan fail IPA (bukan arkib ZIP).</string>
     <string name="ipa_no_payload">%1$s tiada aplikasi di dalamnya (tiada folder Payload).</string>
