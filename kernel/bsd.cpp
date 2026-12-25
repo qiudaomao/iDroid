@@ -2814,6 +2814,8 @@ void init_status_lock() {
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
 }
 
+shm::Lock* status_lock() { return g_status_lock; }
+
 void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();

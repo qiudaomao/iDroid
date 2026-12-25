@@ -286,7 +286,7 @@ struct SocketMeta {
 // `connect_lock` serializes (push + non-blocking host connect) and `accept_lock` serializes
 // (non-blocking host accept + pop) so kernel accept-queue order and table FIFO order agree
 // identically under concurrent threads/processes. The two locks are disjoint and never held
-// across blocking waits; `lock` is a pure leaf lock protecting `entries`.
+// across blocking waits; `lock` is a pure leaf lock protecting `entries` and `overflows`.
 struct UnixPendingPeer {
   bool used;
   uint64_t seq;
@@ -297,15 +297,37 @@ struct UnixPendingPeer {
   proc::Cred cred;
 };
 
+// Records contiguous runs of overflowed (untracked) connections for a (host_pid, listener)
+// ordered by `seq` against `entries`, so table exhaustion never evicts live entries or shifts
+// later tracked connections onto earlier queued connections.
+struct UnixOverflow {
+  bool used;
+  uint32_t count;
+  int32_t host_pid;
+  uint64_t first_seq;
+  uint64_t last_seq;
+  uint64_t dst_dev;
+  uint64_t dst_ino;
+};
+
 struct UnixPeerCredTable {
   static constexpr size_t kCap = 256;
+  static constexpr size_t kOverflowCap = 256;
   shm::Lock connect_lock;
   shm::Lock accept_lock;
   shm::Lock lock;
   uint64_t next_seq;
   UnixPendingPeer entries[kCap];
+  UnixOverflow overflows[kOverflowCap];
 };
-static_assert(sizeof(UnixPeerCredTable) <= 48 * 1024);
+static_assert(sizeof(UnixPeerCredTable) <= 64 * 1024);
+
+struct UnixPush {
+  enum Kind : uint8_t { kNone, kEntry, kOverflow, kFull };
+  Kind kind = kNone;
+  uint64_t seq = 0;
+  size_t overflow_idx = 0;
+};
 
 UnixPeerCredTable* unix_peer_cred_table() {
   return static_cast<UnixPeerCredTable*>(proc::shared_slot("unix-peer-creds", sizeof(UnixPeerCredTable)));
@@ -339,10 +361,10 @@ bool unix_socket_key(const sockaddr* sa, socklen_t len, uint64_t* dev, uint64_t*
   return true;
 }
 
-uint64_t unix_peer_push(int32_t host_pid, int32_t guest_pid, uint64_t dst_dev, uint64_t dst_ino,
+UnixPush unix_peer_push(int32_t host_pid, int32_t guest_pid, uint64_t dst_dev, uint64_t dst_ino,
                         const proc::Cred& cr) {
   auto* t = unix_peer_cred_table();
-  if (!t || !dst_ino) return 0;
+  if (!t || !dst_ino) return {};
   shm::Hold hold(t->lock);
   size_t slot = UnixPeerCredTable::kCap;
   for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
@@ -352,7 +374,7 @@ uint64_t unix_peer_push(int32_t host_pid, int32_t guest_pid, uint64_t dst_dev, u
     }
   }
   if (slot == UnixPeerCredTable::kCap) {
-    // Prune entries belonging to exited host processes before giving up.
+    // Prune entries belonging to exited host processes before overflowing.
     for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
       if (t->entries[i].used && t->entries[i].host_pid > 0 &&
           kill(t->entries[i].host_pid, 0) < 0 && errno == ESRCH) {
@@ -361,37 +383,85 @@ uint64_t unix_peer_push(int32_t host_pid, int32_t guest_pid, uint64_t dst_dev, u
       }
     }
   }
-  if (slot == UnixPeerCredTable::kCap) {
-    // Never silently evict a live entry and shift FIFO ordering: drop pending entries for
-    // this (host_pid, listener) so accept() falls back cleanly rather than mismatching.
-    for (auto& e : t->entries) {
-      if (e.used && e.host_pid == host_pid && e.dst_dev == dst_dev && e.dst_ino == dst_ino)
-        e.used = false;
-    }
-    return 0;
+  if (slot < UnixPeerCredTable::kCap) {
+    const uint64_t seq = ++t->next_seq;
+    auto& e = t->entries[slot];
+    e.used = true;
+    e.seq = seq;
+    e.host_pid = host_pid;
+    e.guest_pid = guest_pid;
+    e.dst_dev = dst_dev;
+    e.dst_ino = dst_ino;
+    e.cred = cr;
+    e.cred.groups_seq = 0;
+    return {UnixPush::kEntry, seq, 0};
   }
+  // Pending table is full of live entries: preserve every existing entry intact and record an
+  // ordered overflow marker so accept() consumes unmatched positions in exact FIFO sequence.
+  uint64_t max_entry_seq = 0;
+  for (const auto& e : t->entries) {
+    if (e.used && e.host_pid == host_pid && e.dst_dev == dst_dev && e.dst_ino == dst_ino &&
+        e.seq > max_entry_seq) {
+      max_entry_seq = e.seq;
+    }
+  }
+  for (size_t i = 0; i < UnixPeerCredTable::kOverflowCap; ++i) {
+    auto& o = t->overflows[i];
+    if (o.used && o.host_pid == host_pid && o.dst_dev == dst_dev && o.dst_ino == dst_ino &&
+        o.last_seq > max_entry_seq && o.count < UINT32_MAX) {
+      const uint64_t seq = ++t->next_seq;
+      o.count++;
+      o.last_seq = seq;
+      return {UnixPush::kOverflow, seq, i};
+    }
+  }
+  size_t ov_slot = UnixPeerCredTable::kOverflowCap;
+  for (size_t i = 0; i < UnixPeerCredTable::kOverflowCap; ++i) {
+    if (!t->overflows[i].used) {
+      ov_slot = i;
+      break;
+    }
+  }
+  if (ov_slot == UnixPeerCredTable::kOverflowCap) {
+    for (size_t i = 0; i < UnixPeerCredTable::kOverflowCap; ++i) {
+      if (t->overflows[i].used && t->overflows[i].host_pid > 0 &&
+          kill(t->overflows[i].host_pid, 0) < 0 && errno == ESRCH) {
+        t->overflows[i].used = false;
+        if (ov_slot == UnixPeerCredTable::kOverflowCap) ov_slot = i;
+      }
+    }
+  }
+  if (ov_slot == UnixPeerCredTable::kOverflowCap) return {UnixPush::kFull, 0, 0};
   const uint64_t seq = ++t->next_seq;
-  auto& e = t->entries[slot];
-  e.used = true;
-  e.seq = seq;
-  e.host_pid = host_pid;
-  e.guest_pid = guest_pid;
-  e.dst_dev = dst_dev;
-  e.dst_ino = dst_ino;
-  e.cred = cr;
-  e.cred.groups_seq = 0;
-  return seq;
+  auto& o = t->overflows[ov_slot];
+  o.used = true;
+  o.count = 1;
+  o.host_pid = host_pid;
+  o.first_seq = seq;
+  o.last_seq = seq;
+  o.dst_dev = dst_dev;
+  o.dst_ino = dst_ino;
+  return {UnixPush::kOverflow, seq, ov_slot};
 }
 
-void unix_peer_cancel(uint64_t seq) {
-  if (!seq) return;
+void unix_peer_cancel(const UnixPush& p) {
+  if (p.kind == UnixPush::kNone || p.kind == UnixPush::kFull || !p.seq) return;
   auto* t = unix_peer_cred_table();
   if (!t) return;
   shm::Hold hold(t->lock);
-  for (auto& e : t->entries) {
-    if (e.used && e.seq == seq) {
-      e.used = false;
-      return;
+  if (p.kind == UnixPush::kEntry) {
+    for (auto& e : t->entries) {
+      if (e.used && e.seq == p.seq) {
+        e.used = false;
+        return;
+      }
+    }
+    return;
+  }
+  if (p.kind == UnixPush::kOverflow && p.overflow_idx < UnixPeerCredTable::kOverflowCap) {
+    auto& o = t->overflows[p.overflow_idx];
+    if (o.used && o.count > 0 && o.last_seq == p.seq) {
+      if (--o.count == 0) o.used = false;
     }
   }
 }
@@ -401,23 +471,65 @@ bool unix_peer_take(int32_t host_pid, uint64_t listen_dev, uint64_t listen_ino, 
   auto* t = unix_peer_cred_table();
   if (!t || host_pid <= 0 || !listen_ino) return false;
   shm::Hold hold(t->lock);
-  size_t best = UnixPeerCredTable::kCap;
-  uint64_t best_seq = UINT64_MAX;
+  size_t best_entry = UnixPeerCredTable::kCap;
+  uint64_t best_entry_seq = UINT64_MAX;
   for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
     const auto& e = t->entries[i];
     if (!e.used || e.host_pid != host_pid || e.dst_dev != listen_dev || e.dst_ino != listen_ino) continue;
-    if (e.seq < best_seq) {
-      best_seq = e.seq;
-      best = i;
+    if (e.seq < best_entry_seq) {
+      best_entry_seq = e.seq;
+      best_entry = i;
     }
   }
-  if (best == UnixPeerCredTable::kCap) return false;
-  auto& e = t->entries[best];
+  size_t best_ov = UnixPeerCredTable::kOverflowCap;
+  uint64_t best_ov_seq = UINT64_MAX;
+  for (size_t i = 0; i < UnixPeerCredTable::kOverflowCap; ++i) {
+    const auto& o = t->overflows[i];
+    if (!o.used || o.count == 0 || o.host_pid != host_pid || o.dst_dev != listen_dev ||
+        o.dst_ino != listen_ino) continue;
+    if (o.first_seq < best_ov_seq) {
+      best_ov_seq = o.first_seq;
+      best_ov = i;
+    }
+  }
+  if (best_entry == UnixPeerCredTable::kCap && best_ov == UnixPeerCredTable::kOverflowCap) return false;
+  if (best_ov != UnixPeerCredTable::kOverflowCap && best_ov_seq < best_entry_seq) {
+    auto& o = t->overflows[best_ov];
+    if (--o.count == 0) o.used = false;
+    return false;
+  }
+  auto& e = t->entries[best_entry];
   *guest_pid = e.guest_pid;
   *cr = e.cred;
   cr->groups_seq = 0;
   e.used = false;
   return true;
+}
+
+// Reads SO_RCVTIMEO or SO_SNDTIMEO on `fd` and returns a CLOCK_MONOTONIC deadline in ns,
+// or 0 if no timeout is configured.
+int64_t socket_timeout_deadline_ns(int fd, int opt) {
+  timeval tv{};
+  socklen_t tvlen = sizeof tv;
+  if (getsockopt(fd, SOL_SOCKET, opt, &tv, &tvlen) != 0 || tvlen < sizeof tv) return 0;
+  if (tv.tv_sec < 0 || (tv.tv_sec == 0 && tv.tv_usec <= 0)) return 0;
+  constexpr int64_t kNsPerSec = 1000000000LL;
+  constexpr int64_t kMaxSec = (INT64_MAX / kNsPerSec) / 2;
+  if (tv.tv_sec > kMaxSec) return 0;
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  const int64_t now_ns = static_cast<int64_t>(now.tv_sec) * kNsPerSec + now.tv_nsec;
+  const int64_t add_ns =
+      static_cast<int64_t>(tv.tv_sec) * kNsPerSec + static_cast<int64_t>(tv.tv_usec) * 1000LL;
+  if (add_ns <= 0 || now_ns > INT64_MAX - add_ns) return 0;
+  return now_ns + add_ns;
+}
+
+int64_t remaining_deadline_ns(int64_t deadline_ns) {
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  const int64_t now_ns = static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec;
+  return deadline_ns > now_ns ? (deadline_ns - now_ns) : 0;
 }
 
 std::mutex g_meta_lock;
@@ -3605,10 +3717,12 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     if (!copy_in(&cap, len, sizeof cap) || !vm::range_in_guest(dst, std::min(cap, kAddressMax)))
       return Sys::fail(d::EFAULT_);
   }
-  int listen_dom = 0;
-  socklen_t listen_dom_len = sizeof listen_dom;
+  int listen_dom = 0, accepting = 0;
+  socklen_t opt_len = sizeof listen_dom;
   const bool unix_listener =
-      getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &listen_dom, &listen_dom_len) == 0 && listen_dom == AF_UNIX;
+      getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &listen_dom, &opt_len) == 0 && listen_dom == AF_UNIX &&
+      (opt_len = sizeof accepting,
+       getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &opt_len) == 0 && accepting != 0);
   auto meta = socket_meta(fd, false);
   Address peer;
   int conn = -1;
@@ -3628,11 +3742,27 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
         unix_socket_key(reinterpret_cast<const sockaddr*>(&bound), blen, &listen_dev, &listen_ino);
     }
     const int fd_flags = fcntl(fd, F_GETFL);
-    const bool nonblock = fd_flags >= 0 && (fd_flags & O_NONBLOCK) != 0;
+    if (fd_flags < 0) return Sys::fail(d::err(errno));
+    const bool nonblock = (fd_flags & O_NONBLOCK) != 0;
+    const int64_t deadline_ns = !nonblock ? socket_timeout_deadline_ns(fd, SO_RCVTIMEO) : 0;
+    const bool may_block = threads::fd_may_block(fd);
     for (;;) {
       if (!nonblock) {
+        int poll_ms = -1;
+        if (deadline_ns > 0) {
+          const int64_t rem = remaining_deadline_ns(deadline_ns);
+          if (rem <= 0) return Sys::fail(d::err(EAGAIN));
+          const int64_t ms = (rem + 999999LL) / 1000000LL;
+          poll_ms = ms > INT_MAX ? INT_MAX : static_cast<int>(ms);
+        }
         pollfd pfd{fd, POLLIN, 0};
-        if (poll(&pfd, 1, -1) < 0) return Sys::fail(d::err(errno));
+        int pr;
+        {
+          threads::BlockingGuard bg(may_block);
+          pr = poll(&pfd, 1, poll_ms);
+        }
+        if (pr < 0) return Sys::fail(d::err(errno));
+        if (pr == 0) return Sys::fail(d::err(EAGAIN));
       }
       if (t) t->accept_lock.lock();
       pollfd probe{fd, POLLIN, 0};
@@ -3753,37 +3883,81 @@ Sys connect_socket(int fd, Address& dst) {
     const proc::Cred snap = proc::cred_snapshot();
     uint64_t dst_dev = 0, dst_ino = 0;
     unix_socket_key(dst.ptr(), dst.len, &dst_dev, &dst_ino);
-    const int orig_fl = fcntl(fd, F_GETFL);
-    const bool orig_nonblock = orig_fl >= 0 && (orig_fl & O_NONBLOCK) != 0;
-    // Serialize (push + non-blocking connect) under connect_lock so table FIFO order matches
-    // Linux's accept queue order. Never hold connect_lock while waiting on a full backlog.
-    if (!orig_nonblock && orig_fl >= 0) fcntl(fd, F_SETFL, orig_fl | O_NONBLOCK);
-    {
-      threads::BlockingGuard bg(!orig_nonblock && threads::fd_may_block(fd));
-      for (;;) {
+    const int init_fl = fcntl(fd, F_GETFL);
+    if (init_fl < 0) return Sys::fail(d::err(errno));
+    const bool may_block = threads::fd_may_block(fd);
+    const int64_t deadline_ns = !(init_fl & O_NONBLOCK) ? socket_timeout_deadline_ns(fd, SO_SNDTIMEO) : 0;
+    // Serialize (push + non-blocking host connect) under connect_lock so table FIFO order matches
+    // Linux's accept queue order. Coordinate each temporary O_NONBLOCK toggle with status_lock
+    // and restore flags before releasing locks or sleeping on a full backlog.
+    threads::BlockingGuard bg(may_block);
+    for (;;) {
+      bool attempt_nonblock = false;
+      int rc = -1;
+      int ce = 0;
+      bool overflow_full = false;
+      {
+        shm::Lock* sl = status_lock();
         if (t) t->connect_lock.lock();
-        uint64_t pending_seq = unix_peer_push(getpid(), proc::self_pid(), dst_dev, dst_ino, snap);
-        int rc = connect(fd, dst.ptr(), dst.len);
-        int ce = rc < 0 ? errno : 0;
-        if (rc < 0 && ce != EINPROGRESS) unix_peer_cancel(pending_seq);
-        if (t) t->connect_lock.unlock();
-        if (rc == 0) {
-          result = Sys::ok();
+        if (sl) sl->lock();
+        const int cur_fl = fcntl(fd, F_GETFL);
+        if (cur_fl < 0) {
+          ce = errno;
+          if (sl) sl->unlock();
+          if (t) t->connect_lock.unlock();
+          result = Sys::fail(d::err(ce));
           break;
         }
-        if (!orig_nonblock && ce == EAGAIN) {
-          struct timespec ts{0, 1000000};  // 1 ms backoff while server drains backlog
-          if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) {
-            result = Sys::fail(d::err(EINTR));
+        attempt_nonblock = (cur_fl & O_NONBLOCK) != 0;
+        bool added_nonblock = false;
+        if (!attempt_nonblock) {
+          if (fcntl(fd, F_SETFL, cur_fl | O_NONBLOCK) < 0) {
+            ce = errno;
+            if (sl) sl->unlock();
+            if (t) t->connect_lock.unlock();
+            result = Sys::fail(d::err(ce));
             break;
           }
-          continue;
+          added_nonblock = true;
         }
-        result = Sys::fail(d::err(ce));
+        const UnixPush push = unix_peer_push(getpid(), proc::self_pid(), dst_dev, dst_ino, snap);
+        if (push.kind == UnixPush::kFull) {
+          overflow_full = true;
+          ce = EAGAIN;
+        } else {
+          rc = connect(fd, dst.ptr(), dst.len);
+          ce = rc < 0 ? errno : 0;
+          if (rc < 0 && ce != EINPROGRESS) unix_peer_cancel(push);
+        }
+        if (added_nonblock) (void)fcntl(fd, F_SETFL, cur_fl);
+        if (sl) sl->unlock();
+        if (t) t->connect_lock.unlock();
+      }
+      if (rc == 0) {
+        result = Sys::ok();
         break;
       }
+      if (!attempt_nonblock && ce == EAGAIN) {
+        int64_t sleep_ns = 1000000LL;  // 1 ms backoff while server drains backlog
+        if (deadline_ns > 0) {
+          const int64_t rem = remaining_deadline_ns(deadline_ns);
+          if (rem <= 0) {
+            result = Sys::fail(d::err(EAGAIN));
+            break;
+          }
+          if (rem < sleep_ns) sleep_ns = rem;
+        }
+        struct timespec ts{0, static_cast<long>(sleep_ns)};
+        if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) {
+          result = Sys::fail(d::err(EINTR));
+          break;
+        }
+        continue;
+      }
+      if (overflow_full) ce = ENOBUFS;
+      result = Sys::fail(d::err(ce));
+      break;
     }
-    if (!orig_nonblock && orig_fl >= 0) fcntl(fd, F_SETFL, orig_fl);
   } else {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));

@@ -16,6 +16,9 @@
 
 namespace idroid {
 struct ThreadHost;
+namespace shm {
+class Lock;
+}
 }
 
 namespace idroid::trap {
@@ -86,6 +89,7 @@ void codesign_after_fork(bool child);
 
 // Shared lock for file status flag changes, initialized before the first fork.
 void init_status_lock();
+shm::Lock* status_lock();
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);

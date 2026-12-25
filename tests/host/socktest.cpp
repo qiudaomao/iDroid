@@ -260,9 +260,9 @@ void* shared_slot(const char* name, size_t size) {
   static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   // NECP clients handed to another process (none here).
   static void* offers = mmap(nullptr, 72 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  static void* unix_peers = mmap(nullptr, 48 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  static void* unix_peers = mmap(nullptr, 64 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (!strcmp(name, "necp-offers") && offers != MAP_FAILED && size <= 72 * 1024) return offers;
-  if (!strcmp(name, "unix-peer-creds") && unix_peers != MAP_FAILED && size <= 48 * 1024) return unix_peers;
+  if (!strcmp(name, "unix-peer-creds") && unix_peers != MAP_FAILED && size <= 64 * 1024) return unix_peers;
   if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
   return slot;
 }
@@ -322,6 +322,10 @@ bool stale_carplay_socket(int fd);
 int carplay_socket_alias(int closing, dev_t dev, ino_t ino);
 bool entitlement(const char*, const char*, char*, size_t) { return false; }
 bool is_open_receiver(int fd) { return fd >= 0 && fd == pending_receiver; }
+shm::Lock* status_lock() {
+  static shm::Lock lock;
+  return &lock;
+}
 bool net_call(int n, const uint64_t* a, Sys* out);
 Sys dns4(const uint64_t* a);
 Sys resolve4(const uint64_t* a);
@@ -4016,39 +4020,85 @@ int main() {
 
           // 3d. Overlapping concurrent connect() and accept() across threads with distinct
           // assumed identities: each accepted socket's LOCAL_PEERCRED must match the exact
-          // connection identified by its payload byte.
+          // connection identified by its payload byte, with bounded waits so a client error
+          // never stalls a server thread.
           std::string conc_path = std::string(udir) + "/conc.sock";
           int csrv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
           uint8_t len_conc = make_dsu(2048, conc_path);
           if (csrv >= 0 && !call(B_bind, {uint64_t(csrv), G(2048), len_conc}).err &&
               !call(B_listen, {uint64_t(csrv), 64}).err) {
+            timeval acc_to{0, 200000};  // 200 ms bounded wait per accept iteration
+            setsockopt(csrv, SOL_SOCKET, SO_RCVTIMEO, &acc_to, sizeof acc_to);
             constexpr int kRounds = 24;
-            std::atomic<int> mismatches{0}, errors{0};
+            constexpr int kTotal = 2 * kRounds;
+            std::atomic<int> mismatches{0}, errors{0}, accepted_total{0}, clients_done{0};
+            std::atomic<bool> failed{false};
             auto client_fn = [&](uint32_t uid, uint32_t gid, char tag) {
               proc::t_cred_override = true;
               proc::t_cred = proc::Cred{};
               proc::t_cred.euid = uid;
               proc::t_cred.egid = gid;
-              for (int i = 0; i < kRounds; ++i) {
+              for (int i = 0; i < kRounds && !failed.load(std::memory_order_acquire); ++i) {
                 int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-                if (c < 0) { errors.fetch_add(1); continue; }
+                if (c < 0) {
+                  errors.fetch_add(1);
+                  failed.store(true, std::memory_order_release);
+                  break;
+                }
                 auto rc = call(B_connect, {uint64_t(c), G(2048), len_conc});
-                if (rc.err) { errors.fetch_add(1); }
-                else {
-                  if (write(c, &tag, 1) != 1) errors.fetch_add(1);
+                if (rc.err) {
+                  errors.fetch_add(1);
+                  failed.store(true, std::memory_order_release);
+                } else if (write(c, &tag, 1) != 1) {
+                  errors.fetch_add(1);
+                  failed.store(true, std::memory_order_release);
                 }
                 trap::net_fd_closed(c);
                 close(c);
               }
               proc::t_cred_override = false;
+              clients_done.fetch_add(1, std::memory_order_acq_rel);
             };
             auto server_fn = [&](size_t xu_off, size_t len_off) {
-              for (int i = 0; i < kRounds; ++i) {
+              timespec ts{};
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              const int64_t end_ms = static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL + 5000LL;
+              while (accepted_total.load(std::memory_order_acquire) < kTotal) {
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                const int64_t now_ms = static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+                if (now_ms >= end_ms) {
+                  errors.fetch_add(1);
+                  break;
+                }
+                pollfd pfd{csrv, POLLIN, 0};
+                int pr = poll(&pfd, 1, 100);
+                if (pr == 0) {
+                  if (failed.load(std::memory_order_acquire) ||
+                      clients_done.load(std::memory_order_acquire) >= 2)
+                    break;
+                  continue;
+                }
+                if (pr < 0) {
+                  if (errno == EINTR) continue;
+                  errors.fetch_add(1);
+                  break;
+                }
                 auto ra = call(B_accept, {uint64_t(csrv), 0, 0});
-                if (ra.err) { errors.fetch_add(1); continue; }
+                if (ra.err == darwin::err(EAGAIN)) {
+                  if (failed.load(std::memory_order_acquire) ||
+                      clients_done.load(std::memory_order_acquire) >= 2)
+                    break;
+                  continue;
+                }
+                if (ra.err) {
+                  errors.fetch_add(1);
+                  break;
+                }
                 int afd = static_cast<int>(ra.v0);
+                accepted_total.fetch_add(1, std::memory_order_acq_rel);
+                pollfd rfd{afd, POLLIN, 0};
                 char tag = 0;
-                if (read(afd, &tag, 1) != 1) {
+                if (poll(&rfd, 1, 2000) <= 0 || read(afd, &tag, 1) != 1) {
                   errors.fetch_add(1);
                 } else {
                   *P<uint32_t>(len_off) = sizeof(DarwinXucred);
@@ -4071,10 +4121,334 @@ int main() {
             std::thread cB(client_fn, 702, 72, 'B');
             cA.join(); cB.join(); s1.join(); s2.join();
             check("concurrent overlapping connect+accept matches exact per-connection credentials",
-                  errors.load() == 0 && mismatches.load() == 0);
+                  errors.load() == 0 && mismatches.load() == 0 && accepted_total.load() == kTotal);
           }
           if (csrv >= 0) { trap::net_fd_closed(csrv); close(csrv); }
           unlink(conc_path.c_str());
+
+          // 3e. Pending-table exhaustion (255 unrelated + A = 256 full, then B overflows, then
+          // one unrelated entry drains and C connects with a distinct identity): A keeps its
+          // original cred, B falls back cleanly without stealing C's cred, and C keeps its own cred.
+          {
+            constexpr int kFillListeners = 4;
+            int fill_srv[kFillListeners] = {-1, -1, -1, -1};
+            std::string fill_paths[kFillListeners];
+            std::vector<int> fill_clients;
+            bool fill_ok = true;
+            for (int i = 0; i < kFillListeners; ++i) {
+              fill_paths[i] = std::string(udir) + "/fill" + std::to_string(i) + ".sock";
+              fill_srv[i] = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+              uint8_t flen = make_dsu(kAddr, fill_paths[i]);
+              if (fill_srv[i] < 0 || call(B_bind, {uint64_t(fill_srv[i]), G(kAddr), flen}).err ||
+                  call(B_listen, {uint64_t(fill_srv[i]), 128}).err) {
+                fill_ok = false;
+                break;
+              }
+            }
+            std::string tgt_path = std::string(udir) + "/exhaust.sock";
+            int tgt_srv = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            uint8_t tgt_len = make_dsu(2048, tgt_path);
+            if (fill_ok && tgt_srv >= 0 && !call(B_bind, {uint64_t(tgt_srv), G(2048), tgt_len}).err &&
+                !call(B_listen, {uint64_t(tgt_srv), 16}).err) {
+              proc::cred() = proc::Cred{};
+              proc::cred().euid = 800;
+              proc::cred().egid = 80;
+              // Fill 255 slots with unrelated pending connections across the 4 filler listeners.
+              for (int i = 0; i < 255 && fill_ok; ++i) {
+                uint8_t flen = make_dsu(kAddr, fill_paths[i % kFillListeners]);
+                int fc = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                if (fc < 0 || call(B_connect, {uint64_t(fc), G(kAddr), flen}).err) {
+                  if (fc >= 0) { trap::net_fd_closed(fc); close(fc); }
+                  fill_ok = false;
+                  break;
+                }
+                fill_clients.push_back(fc);
+              }
+              // Connection A (UID 801) takes the 256th and final slot in entries[].
+              proc::cred() = proc::Cred{};
+              proc::cred().euid = 801;
+              proc::cred().egid = 81;
+              int cA = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+              auto rA = cA >= 0 ? call(B_connect, {uint64_t(cA), G(2048), tgt_len}) : trap::Sys::fail(ENOMEM);
+
+              // Connection B (UID 802) overflows entries[] -> tracked in overflows[]; A stays intact.
+              proc::cred() = proc::Cred{};
+              proc::cred().euid = 802;
+              proc::cred().egid = 82;
+              int cB = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+              auto rB = cB >= 0 ? call(B_connect, {uint64_t(cB), G(2048), tgt_len}) : trap::Sys::fail(ENOMEM);
+
+              // Failed connect while table is full must cancel cleanly without corrupting A or B.
+              std::string missing_path = std::string(udir) + "/no-such.sock";
+              uint8_t miss_len = make_dsu(kAddr, missing_path);
+              int cFail = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+              if (cFail >= 0) {
+                (void)call(B_connect, {uint64_t(cFail), G(kAddr), miss_len});
+                trap::net_fd_closed(cFail);
+                close(cFail);
+              }
+
+              // Drain one unrelated filler connection so a slot frees up in entries[].
+              auto rDrain = call(B_accept, {uint64_t(fill_srv[0]), 0, 0});
+              if (!rDrain.err) {
+                trap::net_fd_closed(static_cast<int>(rDrain.v0));
+                close(static_cast<int>(rDrain.v0));
+              }
+
+              // Connection C (UID 803) occupies the freed slot AFTER B's overflow marker.
+              proc::cred() = proc::Cred{};
+              proc::cred().euid = 803;
+              proc::cred().egid = 83;
+              int cC = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+              auto rC = cC >= 0 ? call(B_connect, {uint64_t(cC), G(2048), tgt_len}) : trap::Sys::fail(ENOMEM);
+
+              // Switch live process cred to UID 899 before accepting A, B, C.
+              proc::cred() = proc::Cred{};
+              proc::cred().euid = 899;
+              proc::cred().egid = 89;
+              auto aA = !rA.err ? call(B_accept, {uint64_t(tgt_srv), 0, 0}) : trap::Sys::fail(rA.err);
+              auto aB = !rB.err ? call(B_accept, {uint64_t(tgt_srv), 0, 0}) : trap::Sys::fail(rB.err);
+              auto aC = !rC.err ? call(B_accept, {uint64_t(tgt_srv), 0, 0}) : trap::Sys::fail(rC.err);
+              check("pending-table exhaustion setup and A/B/C accepts succeed",
+                    fill_ok && !rA.err && !rB.err && !rDrain.err && !rC.err &&
+                        !aA.err && !aB.err && !aC.err);
+              if (!aA.err && !aB.err && !aC.err) {
+                auto read_xu = [&](int afd, DarwinXucred* out) -> bool {
+                  *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+                  auto g = call(B_getsockopt, {uint64_t(afd), 0, 1, G(kXu), G(kLen2)});
+                  memcpy(out, gmem + kXu, sizeof *out);
+                  return !g.err;
+                };
+                DarwinXucred xuA{}, xuB{}, xuC{};
+                bool okA = read_xu(static_cast<int>(aA.v0), &xuA);
+                bool okB = read_xu(static_cast<int>(aB.v0), &xuB);
+                bool okC = read_xu(static_cast<int>(aC.v0), &xuC);
+                check("table exhaustion preserves A's snapshot, falls back on B without consuming C, and preserves C",
+                      okA && xuA.cr_uid == 801 && xuA.cr_groups[0] == 81 &&
+                          okB && xuB.cr_uid == 899 && xuB.cr_groups[0] == 89 &&
+                          okC && xuC.cr_uid == 803 && xuC.cr_groups[0] == 83);
+                for (int afd : {static_cast<int>(aA.v0), static_cast<int>(aB.v0), static_cast<int>(aC.v0)}) {
+                  trap::net_fd_closed(afd);
+                  close(afd);
+                }
+              }
+              for (int cfd : {cA, cB, cC}) {
+                if (cfd >= 0) { trap::net_fd_closed(cfd); close(cfd); }
+              }
+              // Drain all remaining filler entries so the shared table starts clean for subsequent tests.
+              for (int i = 0; i < kFillListeners; ++i) {
+                for (;;) {
+                  auto rd = call(B_accept, {uint64_t(fill_srv[i]), 0, 0});
+                  if (rd.err) break;
+                  trap::net_fd_closed(static_cast<int>(rd.v0));
+                  close(static_cast<int>(rd.v0));
+                }
+              }
+            }
+            for (int fc : fill_clients) { trap::net_fd_closed(fc); close(fc); }
+            for (int i = 0; i < kFillListeners; ++i) {
+              if (fill_srv[i] >= 0) { trap::net_fd_closed(fill_srv[i]); close(fill_srv[i]); }
+              if (!fill_paths[i].empty()) unlink(fill_paths[i].c_str());
+            }
+            if (tgt_srv >= 0) { trap::net_fd_closed(tgt_srv); close(tgt_srv); }
+            unlink(tgt_path.c_str());
+          }
+
+          // 3f. Socket deadlines: idle listener honors SO_RCVTIMEO, full backlog honors SO_SNDTIMEO.
+          {
+            auto mono_ms = []() -> int64_t {
+              timespec ts{};
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+            };
+            std::string to_path = std::string(udir) + "/timeout.sock";
+            int tsrv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            uint8_t tlen = make_dsu(2048, to_path);
+            if (tsrv >= 0 && !call(B_bind, {uint64_t(tsrv), G(2048), tlen}).err &&
+                !call(B_listen, {uint64_t(tsrv), 1}).err) {
+              timeval rto{0, 80000};  // 80 ms
+              setsockopt(tsrv, SOL_SOCKET, SO_RCVTIMEO, &rto, sizeof rto);
+              int64_t t0 = mono_ms();
+              auto ra = call(B_accept, {uint64_t(tsrv), 0, 0});
+              int64_t dt = mono_ms() - t0;
+              check("blocking AF_UNIX accept honors SO_RCVTIMEO deadline",
+                    ra.err == darwin::err(EAGAIN) && dt >= 40 && dt < 2000);
+
+              // Fill backlog until non-blocking connect returns EAGAIN.
+              std::vector<int> fillers;
+              for (int i = 0; i < 64; ++i) {
+                int fc = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                if (fc < 0) break;
+                if (call(B_connect, {uint64_t(fc), G(2048), tlen}).err) {
+                  trap::net_fd_closed(fc);
+                  close(fc);
+                  break;
+                }
+                fillers.push_back(fc);
+              }
+              int bc = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+              if (bc >= 0) {
+                timeval sto{0, 80000};  // 80 ms
+                setsockopt(bc, SOL_SOCKET, SO_SNDTIMEO, &sto, sizeof sto);
+                int64_t s0 = mono_ms();
+                auto rc = call(B_connect, {uint64_t(bc), G(2048), tlen});
+                int64_t sdt = mono_ms() - s0;
+                check("blocking AF_UNIX connect on full backlog honors SO_SNDTIMEO deadline",
+                      rc.err == darwin::err(EAGAIN) && sdt >= 40 && sdt < 2000);
+                trap::net_fd_closed(bc);
+                close(bc);
+              }
+
+              // 3g. Constrained worker waiting on a full backlog must release its concurrency
+              // slot via BlockingGuard so an accepting worker can drain the backlog.
+              {
+                static std::atomic<int> bg_enters{0}, bg_leaves{0};
+                static std::atomic<bool> bg_armed{false};
+                static int bg_srv = -1;
+                static std::atomic<int> bg_drained{-1};
+                bg_enters.store(0);
+                bg_leaves.store(0);
+                bg_armed.store(false);
+                bg_srv = tsrv;
+                bg_drained.store(-1);
+                auto* prev_enter = idroid::threads::g_blocking_enter;
+                auto* prev_leave = idroid::threads::g_blocking_leave;
+                bool prev_worker = idroid::threads::t_constrained_worker;
+                std::thread acceptor([&] {
+                  // Wait until the constrained worker releases its slot via BlockingGuard.
+                  for (int i = 0; i < 200 && !bg_armed.load(std::memory_order_acquire); ++i) usleep(5000);
+                  if (bg_armed.load(std::memory_order_acquire)) {
+                    auto rd = call(B_accept, {uint64_t(bg_srv), 0, 0});
+                    if (!rd.err) bg_drained.store(static_cast<int>(rd.v0), std::memory_order_release);
+                  }
+                });
+                idroid::threads::g_blocking_enter = [](bool* active) {
+                  bg_enters.fetch_add(1, std::memory_order_acq_rel);
+                  *active = true;
+                  bg_armed.store(true, std::memory_order_release);
+                };
+                idroid::threads::g_blocking_leave = [](bool active) {
+                  if (active) bg_leaves.fetch_add(1, std::memory_order_acq_rel);
+                };
+                idroid::threads::t_constrained_worker = true;
+
+                int wc = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                trap::Sys wrc = trap::Sys::fail(ENOMEM);
+                if (wc >= 0) {
+                  timeval wto{1, 0};
+                  setsockopt(wc, SOL_SOCKET, SO_SNDTIMEO, &wto, sizeof wto);
+                  wrc = call(B_connect, {uint64_t(wc), G(2048), tlen});
+                }
+                idroid::threads::t_constrained_worker = prev_worker;
+                idroid::threads::g_blocking_enter = prev_enter;
+                idroid::threads::g_blocking_leave = prev_leave;
+                acceptor.join();
+                check("blocking AF_UNIX connect on full backlog enters BlockingGuard so acceptor drains",
+                      !wrc.err && bg_enters.load() == 1 && bg_leaves.load() == 1 && bg_drained.load() >= 0);
+                if (bg_drained.load() >= 0) {
+                  trap::net_fd_closed(bg_drained.load());
+                  close(bg_drained.load());
+                }
+                if (wc >= 0) fillers.push_back(wc);  // backlog is full again
+              }
+
+              // 3h. Concurrent descriptor flag changes through a duplicate fd during backlog wait:
+              // (i) setting O_APPEND via dup() while waiting is preserved and O_NONBLOCK is not leaked;
+              // (ii) setting O_NONBLOCK via dup() while waiting causes connect() to return EAGAIN
+              //      promptly and leaves O_NONBLOCK intact.
+              {
+                int dc = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                int dc_dup = dc >= 0 ? dup(dc) : -1;
+                if (dc >= 0 && dc_dup >= 0) {
+                  timeval dto{2, 0};
+                  setsockopt(dc, SOL_SOCKET, SO_SNDTIMEO, &dto, sizeof dto);
+                  trap::Sys drc{};
+                  std::thread connector([&] {
+                    drc = call(B_connect, {uint64_t(dc), G(2048), tlen});
+                  });
+                  usleep(25000);
+                  int seen_before = -1;
+                  {
+                    shm::Hold hold(*trap::status_lock());
+                    seen_before = fcntl(dc_dup, F_GETFL);
+                    if (seen_before >= 0) (void)fcntl(dc_dup, F_SETFL, seen_before | O_APPEND);
+                  }
+                  auto rd = call(B_accept, {uint64_t(tsrv), 0, 0});
+                  connector.join();
+                  int final_fl = fcntl(dc, F_GETFL);
+                  check("concurrent O_APPEND via dup() during backlog wait is preserved without exposing O_NONBLOCK",
+                        !drc.err && !rd.err && seen_before >= 0 && !(seen_before & O_NONBLOCK) &&
+                            final_fl >= 0 && (final_fl & O_APPEND) != 0 && !(final_fl & O_NONBLOCK));
+                  if (!rd.err) {
+                    trap::net_fd_closed(static_cast<int>(rd.v0));
+                    close(static_cast<int>(rd.v0));
+                  }
+                  close(dc_dup);
+                  fillers.push_back(dc);  // backlog full again
+                }
+
+                int nc = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                int nc_dup = nc >= 0 ? dup(nc) : -1;
+                if (nc >= 0 && nc_dup >= 0) {
+                  timeval nto{5, 0};
+                  setsockopt(nc, SOL_SOCKET, SO_SNDTIMEO, &nto, sizeof nto);
+                  trap::Sys nrc{};
+                  int64_t n0 = mono_ms();
+                  std::thread connector([&] {
+                    nrc = call(B_connect, {uint64_t(nc), G(2048), tlen});
+                  });
+                  usleep(25000);
+                  {
+                    shm::Hold hold(*trap::status_lock());
+                    int cur = fcntl(nc_dup, F_GETFL);
+                    if (cur >= 0) (void)fcntl(nc_dup, F_SETFL, cur | O_NONBLOCK);
+                  }
+                  connector.join();
+                  int64_t ndt = mono_ms() - n0;
+                  int final_fl = fcntl(nc, F_GETFL);
+                  check("concurrent O_NONBLOCK via dup() during backlog wait wakes connect with EAGAIN",
+                        nrc.err == darwin::err(EAGAIN) && ndt < 2000 &&
+                            final_fl >= 0 && (final_fl & O_NONBLOCK) != 0);
+                  close(nc_dup);
+                  trap::net_fd_closed(nc);
+                  close(nc);
+                }
+              }
+
+              // Drain all backlog entries so shared table stays clean.
+              int fl = fcntl(tsrv, F_GETFL);
+              if (fl >= 0) fcntl(tsrv, F_SETFL, fl | O_NONBLOCK);
+              for (;;) {
+                auto rd = call(B_accept, {uint64_t(tsrv), 0, 0});
+                if (rd.err) break;
+                trap::net_fd_closed(static_cast<int>(rd.v0));
+                close(static_cast<int>(rd.v0));
+              }
+              for (int fc : fillers) { trap::net_fd_closed(fc); close(fc); }
+            }
+            if (tsrv >= 0) { trap::net_fd_closed(tsrv); close(tsrv); }
+            unlink(to_path.c_str());
+          }
+
+          // 3i. Non-listening AF_UNIX sockets (connected socketpair, datagram) must delegate
+          // directly to host accept() without polling indefinitely.
+          {
+            int sp[2] = {-1, -1};
+            if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) == 0) {
+              check("accept on connected AF_UNIX socketpair returns EINVAL immediately",
+                    call(B_accept, {uint64_t(sp[0]), 0, 0}).err == darwin::EINVAL_);
+              close(sp[0]);
+              close(sp[1]);
+            }
+            int dg = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (dg >= 0) {
+              int host_err = accept(dg, nullptr, nullptr) < 0 ? errno : 0;
+              check("accept on AF_UNIX SOCK_DGRAM preserves host error immediately",
+                    host_err != 0 &&
+                        call(B_accept, {uint64_t(dg), 0, 0}).err == darwin::err(host_err));
+              close(dg);
+            }
+          }
         } else {
           check("AF_UNIX connect+accept test (skipped only on host SELinux EACCES)",
                 errno == EACCES || errno == EPERM);
