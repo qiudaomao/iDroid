@@ -617,10 +617,35 @@ static void check_host_vm_info() {
         "host_statistics64 returns legacy HOST_VM_INFO as 32-bit words");
 }
 
+static void check_host_priority_info() {
+  constexpr uint32_t kHostPort = 0x103, kHostInfo = 200;
+  constexpr int32_t kPriorityInfo = 5;
+  // struct host_priority_info: kernel, system, server, user, depress, idle, min, max
+  constexpr uint32_t kWant[8] = {80, 80, 64, 31, 0, 0, 0, 79};
+  ReplyView reply{};
+  check(call_thread_info(kHostPort, mig::Kobj::kHost, kPriorityInfo, 8, 8, &reply, kHostInfo) &&
+            reply.id == kHostInfo + 100 && reply.ret == kKernSuccess && reply.count == 8,
+        "host_info HOST_PRIORITY_INFO wire layout");
+  bool match = true;
+  for (int i = 0; i < 8; ++i) {
+    if (reply.words[i] != kWant[i]) match = false;
+  }
+  // Darwin libsystem_pthread computes sched_get_priority_min/max(SCHED_OTHER) as user_priority +/- 16.
+  check(match && reply.words[3] == 31 && reply.words[3] >= 16 && reply.words[6] <= reply.words[3] &&
+            reply.words[3] <= reply.words[7],
+        "HOST_PRIORITY_INFO matches XNU layout and yields non-negative SCHED_OTHER range");
+  reply = {};
+  check(call_thread_info(kHostPort, mig::Kobj::kHost, kPriorityInfo, 4, 8, &reply, kHostInfo) &&
+            reply.id == kHostInfo + 100 && reply.ret == kKernSuccess && reply.count == 4 &&
+            reply.words[3] == 31,
+        "HOST_PRIORITY_INFO honors caller capacity");
+}
+
 int main() {
   check_method_replies();
   check_resident_pages();
   check_host_vm_info();
+  check_host_priority_info();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
   prctl(PR_SET_NAME, "twoyi-test", 0, 0, 0);

@@ -626,8 +626,8 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
       memcpy(out, v, 8);
       return 2;
     }
-    case 5: {  // HOST_PRIORITY_INFO
-      int32_t v[8] = {31, 47, 31, 0, 4, 63, 80, 127};
+    case 5: {  // HOST_PRIORITY_INFO: kernel, system, server, user, depress, idle, min, max
+      int32_t v[8] = {80, 80, 64, 31, 0, 0, 0, 79};
       uint32_t n = cap < 8 ? cap : 8;
       memcpy(out, v, n * 4);
       return n;
