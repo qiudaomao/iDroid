@@ -1095,12 +1095,15 @@ int main() {
     std::string race_src = race_dst + ".stage1";
     std::string race2_dst = sock_dir + "/race2mux";
     std::string race2_src = race2_dst + ".stage1";
+    std::string noex_dst = sock_dir + "/noexmux";
+    std::string noex_src = noex_dst + ".stage1";
     int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int srv2 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int srv_svc = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int srv_fail = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int srv_race = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int srv_race2 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv_noex = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     auto has_temp_socklink = [&]() -> bool {
       DIR* d = opendir(sock_dir.c_str());
       if (!d) return true;
@@ -1136,7 +1139,7 @@ int main() {
       close(c);
       return ok;
     };
-    if (ok_sock && srv >= 0 && srv2 >= 0 && srv_svc >= 0 && srv_fail >= 0 && srv_race >= 0 && srv_race2 >= 0) {
+    if (ok_sock && srv >= 0 && srv2 >= 0 && srv_svc >= 0 && srv_fail >= 0 && srv_race >= 0 && srv_race2 >= 0 && srv_noex >= 0) {
       if (!bind_listen(srv, tmp_sock)) {
         if (errno == EACCES || errno == EPERM) skipped = true;
         else { step = 1; err = errno; ok_sock = false; }
@@ -1218,16 +1221,40 @@ int main() {
           ok_sock = false;
         }
       }
+      // 5c. When RENAME_EXCHANGE returns EOPNOTSUPP and src is concurrently replaced with a
+      // regular file, publication declines the fallback (preserving EACCES), leaves the
+      // replacement file intact at src, creates no dst, and leaves no temp symlinks.
+      if (ok_sock && !skipped && !bind_listen(srv_noex, noex_src)) { step = 18; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped) {
+        g_symlink_replace_src = noex_src;
+        path::g_test_rename_exchange = [](const char*, const char*) -> int {
+          errno = EOPNOTSUPP;
+          return -1;
+        };
+        int r_noex = path::link_fallback(noex_src.c_str(), noex_dst.c_str(), EACCES);
+        path::g_test_rename_exchange = nullptr;
+        g_symlink_replace_src.clear();
+        if (r_noex != EACCES ||
+            lstat(noex_src.c_str(), &st_src) != 0 || !S_ISREG(st_src.st_mode) ||
+            lstat(noex_dst.c_str(), &st_dst) == 0 || errno != ENOENT ||
+            has_temp_socklink()) {
+          step = 19;
+          err = r_noex;
+          ok_sock = false;
+        }
+      }
     } else {
       step = 99;
       ok_sock = false;
     }
+    if (srv_noex >= 0) close(srv_noex);
     if (srv_race2 >= 0) close(srv_race2);
     if (srv_race >= 0) close(srv_race);
     if (srv_fail >= 0) close(srv_fail);
     if (srv_svc >= 0) close(srv_svc);
     if (srv2 >= 0) close(srv2);
     if (srv >= 0) close(srv);
+    unlink(noex_dst.c_str()); unlink(noex_src.c_str());
     unlink(race2_dst.c_str()); unlink(race2_src.c_str());
     unlink(race_dst.c_str()); unlink(race_src.c_str());
     unlink(fail_dst.c_str()); unlink(fail_src.c_str());

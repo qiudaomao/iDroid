@@ -260,15 +260,17 @@ void* shared_slot(const char* name, size_t size) {
   static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   // NECP clients handed to another process (none here).
   static void* offers = mmap(nullptr, 72 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  static void* unix_peers = mmap(nullptr, 16 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  static void* unix_peers = mmap(nullptr, 48 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (!strcmp(name, "necp-offers") && offers != MAP_FAILED && size <= 72 * 1024) return offers;
-  if (!strcmp(name, "unix-peer-creds") && unix_peers != MAP_FAILED && size <= 16 * 1024) return unix_peers;
+  if (!strcmp(name, "unix-peer-creds") && unix_peers != MAP_FAILED && size <= 48 * 1024) return unix_peers;
   if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
   return slot;
 }
+thread_local bool t_cred_override = false;
+thread_local Cred t_cred{};
 Cred& cred() {
   static Cred c{};
-  return c;
+  return t_cred_override ? t_cred : c;
 }
 Cred cred_snapshot() {
   Cred out = cred();
@@ -3939,6 +3941,140 @@ int main() {
           if (c1 >= 0) { trap::net_fd_closed(c1); close(c1); }
           if (c2 >= 0) { trap::net_fd_closed(c2); close(c2); }
           unlink(upath.c_str());
+
+          // 3c. Two published listeners after staging-name removal, accepted in reverse order:
+          // each listener retains its bound (dev, ino) in metadata and never consumes the other's cred.
+          std::string s1_stage = std::string(udir) + "/mux1.stage";
+          std::string s1_pub = std::string(udir) + "/mux1";
+          std::string s2_stage = std::string(udir) + "/mux2.stage";
+          std::string s2_pub = std::string(udir) + "/mux2";
+          auto make_dsu = [](size_t off, const std::string& path) -> uint8_t {
+            DarwinSun d{};
+            d.sun_family = 1;
+            snprintf(d.sun_path, sizeof d.sun_path, "%s", path.c_str());
+            d.sun_len = static_cast<uint8_t>(2 + strlen(d.sun_path) + 1);
+            memcpy(gmem + off, &d, d.sun_len);
+            return d.sun_len;
+          };
+          int l1 = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+          int l2 = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+          uint8_t len_s1 = make_dsu(kAddr, s1_stage);
+          bool pub_ok = l1 >= 0 && l2 >= 0 &&
+                        !call(B_bind, {uint64_t(l1), G(kAddr), len_s1}).err &&
+                        !call(B_listen, {uint64_t(l1), 4}).err;
+          uint8_t len_s2 = make_dsu(kAddr, s2_stage);
+          pub_ok = pub_ok &&
+                   !call(B_bind, {uint64_t(l2), G(kAddr), len_s2}).err &&
+                   !call(B_listen, {uint64_t(l2), 4}).err &&
+                   rename(s1_stage.c_str(), s1_pub.c_str()) == 0 &&
+                   rename(s2_stage.c_str(), s2_pub.c_str()) == 0;
+          check("two published AF_UNIX listeners bind, listen, and remove staging paths", pub_ok);
+          if (pub_ok) {
+            proc::cred() = proc::Cred{};
+            proc::cred().euid = 601;
+            proc::cred().egid = 61;
+            int pc1 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            uint8_t len_p1 = make_dsu(kAddr, s1_pub);
+            auto rc_p1 = call(B_connect, {uint64_t(pc1), G(kAddr), len_p1});
+
+            proc::cred() = proc::Cred{};
+            proc::cred().euid = 602;
+            proc::cred().egid = 62;
+            int pc2 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            uint8_t len_p2 = make_dsu(kAddr, s2_pub);
+            auto rc_p2 = call(B_connect, {uint64_t(pc2), G(kAddr), len_p2});
+
+            // Reset process cred to 0 and accept l2 BEFORE l1 (reverse order).
+            proc::cred() = proc::Cred{};
+            auto ra_p2 = !rc_p2.err ? call(B_accept, {uint64_t(l2), 0, 0}) : trap::Sys::fail(rc_p2.err);
+            auto ra_p1 = !rc_p1.err ? call(B_accept, {uint64_t(l1), 0, 0}) : trap::Sys::fail(rc_p1.err);
+            check("reverse-order accept on two published listeners succeeds",
+                  !rc_p1.err && !rc_p2.err && !ra_p1.err && !ra_p2.err);
+            if (!ra_p1.err && !ra_p2.err) {
+              int a_p2 = static_cast<int>(ra_p2.v0), a_p1 = static_cast<int>(ra_p1.v0);
+              *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+              auto gp2 = call(B_getsockopt, {uint64_t(a_p2), 0, 1, G(kXu), G(kLen2)});
+              DarwinXucred xup2{};
+              memcpy(&xup2, gmem + kXu, sizeof xup2);
+              *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+              auto gp1 = call(B_getsockopt, {uint64_t(a_p1), 0, 1, G(kXu), G(kLen2)});
+              DarwinXucred xup1{};
+              memcpy(&xup1, gmem + kXu, sizeof xup1);
+              check("published listeners accepted in reverse order keep distinct peer creds",
+                    !gp2.err && xup2.cr_uid == 602 && xup2.cr_groups[0] == 62 &&
+                        !gp1.err && xup1.cr_uid == 601 && xup1.cr_groups[0] == 61);
+              trap::net_fd_closed(a_p1); trap::net_fd_closed(a_p2);
+              close(a_p1); close(a_p2);
+            }
+            if (pc1 >= 0) { trap::net_fd_closed(pc1); close(pc1); }
+            if (pc2 >= 0) { trap::net_fd_closed(pc2); close(pc2); }
+          }
+          if (l1 >= 0) { trap::net_fd_closed(l1); close(l1); }
+          if (l2 >= 0) { trap::net_fd_closed(l2); close(l2); }
+          unlink(s1_pub.c_str()); unlink(s1_stage.c_str());
+          unlink(s2_pub.c_str()); unlink(s2_stage.c_str());
+
+          // 3d. Overlapping concurrent connect() and accept() across threads with distinct
+          // assumed identities: each accepted socket's LOCAL_PEERCRED must match the exact
+          // connection identified by its payload byte.
+          std::string conc_path = std::string(udir) + "/conc.sock";
+          int csrv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+          uint8_t len_conc = make_dsu(2048, conc_path);
+          if (csrv >= 0 && !call(B_bind, {uint64_t(csrv), G(2048), len_conc}).err &&
+              !call(B_listen, {uint64_t(csrv), 64}).err) {
+            constexpr int kRounds = 24;
+            std::atomic<int> mismatches{0}, errors{0};
+            auto client_fn = [&](uint32_t uid, uint32_t gid, char tag) {
+              proc::t_cred_override = true;
+              proc::t_cred = proc::Cred{};
+              proc::t_cred.euid = uid;
+              proc::t_cred.egid = gid;
+              for (int i = 0; i < kRounds; ++i) {
+                int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                if (c < 0) { errors.fetch_add(1); continue; }
+                auto rc = call(B_connect, {uint64_t(c), G(2048), len_conc});
+                if (rc.err) { errors.fetch_add(1); }
+                else {
+                  if (write(c, &tag, 1) != 1) errors.fetch_add(1);
+                }
+                trap::net_fd_closed(c);
+                close(c);
+              }
+              proc::t_cred_override = false;
+            };
+            auto server_fn = [&](size_t xu_off, size_t len_off) {
+              for (int i = 0; i < kRounds; ++i) {
+                auto ra = call(B_accept, {uint64_t(csrv), 0, 0});
+                if (ra.err) { errors.fetch_add(1); continue; }
+                int afd = static_cast<int>(ra.v0);
+                char tag = 0;
+                if (read(afd, &tag, 1) != 1) {
+                  errors.fetch_add(1);
+                } else {
+                  *P<uint32_t>(len_off) = sizeof(DarwinXucred);
+                  auto g = call(B_getsockopt, {uint64_t(afd), 0, 1, G(xu_off), G(len_off)});
+                  DarwinXucred xu{};
+                  memcpy(&xu, gmem + xu_off, sizeof xu);
+                  uint32_t want_uid = tag == 'A' ? 701u : tag == 'B' ? 702u : 0u;
+                  uint32_t want_gid = tag == 'A' ? 71u : tag == 'B' ? 72u : 0u;
+                  if (g.err || xu.cr_uid != want_uid || xu.cr_groups[0] != want_gid) {
+                    mismatches.fetch_add(1);
+                  }
+                }
+                trap::net_fd_closed(afd);
+                close(afd);
+              }
+            };
+            std::thread s1(server_fn, 2560, 2688);
+            std::thread s2(server_fn, 2816, 2944);
+            std::thread cA(client_fn, 701, 71, 'A');
+            std::thread cB(client_fn, 702, 72, 'B');
+            cA.join(); cB.join(); s1.join(); s2.join();
+            check("concurrent overlapping connect+accept matches exact per-connection credentials",
+                  errors.load() == 0 && mismatches.load() == 0);
+          }
+          if (csrv >= 0) { trap::net_fd_closed(csrv); close(csrv); }
+          unlink(conc_path.c_str());
         } else {
           check("AF_UNIX connect+accept test (skipped only on host SELinux EACCES)",
                 errno == EACCES || errno == EPERM);

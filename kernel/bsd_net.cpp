@@ -13,6 +13,8 @@
 #include <linux/filter.h>
 #include <linux/tcp.h>
 #include <net/if.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -268,6 +270,11 @@ struct SocketMeta {
   std::atomic<bool> has_peer_cred{false};
   int32_t peer_pid = 0;
   proc::Cred peer_cred{};
+  // Bound AF_UNIX listener filesystem identity (dev, ino) retained across rename+unlink
+  // socket publication (e.g. OpenSSH muxserver_listen) when getsockname() still reports
+  // the removed staging path.
+  std::atomic<uint64_t> unix_bound_dev{0};
+  std::atomic<uint64_t> unix_bound_ino{0};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
@@ -275,6 +282,11 @@ struct SocketMeta {
 // Shared-memory queue of connecting clients' effective credentials for AF_UNIX stream/seqpacket
 // sockets so accept() records the peer identity as it was at connect() time (matching XNU
 // unp_connect), even if the client changes credentials or exits before accept() runs.
+//
+// `connect_lock` serializes (push + non-blocking host connect) and `accept_lock` serializes
+// (non-blocking host accept + pop) so kernel accept-queue order and table FIFO order agree
+// identically under concurrent threads/processes. The two locks are disjoint and never held
+// across blocking waits; `lock` is a pure leaf lock protecting `entries`.
 struct UnixPendingPeer {
   bool used;
   uint64_t seq;
@@ -286,12 +298,14 @@ struct UnixPendingPeer {
 };
 
 struct UnixPeerCredTable {
-  static constexpr size_t kCap = 96;
+  static constexpr size_t kCap = 256;
+  shm::Lock connect_lock;
+  shm::Lock accept_lock;
   shm::Lock lock;
   uint64_t next_seq;
   UnixPendingPeer entries[kCap];
 };
-static_assert(sizeof(UnixPeerCredTable) <= 16 * 1024);
+static_assert(sizeof(UnixPeerCredTable) <= 48 * 1024);
 
 UnixPeerCredTable* unix_peer_cred_table() {
   return static_cast<UnixPeerCredTable*>(proc::shared_slot("unix-peer-creds", sizeof(UnixPeerCredTable)));
@@ -328,22 +342,34 @@ bool unix_socket_key(const sockaddr* sa, socklen_t len, uint64_t* dev, uint64_t*
 uint64_t unix_peer_push(int32_t host_pid, int32_t guest_pid, uint64_t dst_dev, uint64_t dst_ino,
                         const proc::Cred& cr) {
   auto* t = unix_peer_cred_table();
-  if (!t) return 0;
+  if (!t || !dst_ino) return 0;
   shm::Hold hold(t->lock);
   size_t slot = UnixPeerCredTable::kCap;
-  uint64_t oldest = UINT64_MAX;
-  size_t oldest_idx = 0;
   for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
     if (!t->entries[i].used) {
       slot = i;
       break;
     }
-    if (t->entries[i].seq < oldest) {
-      oldest = t->entries[i].seq;
-      oldest_idx = i;
+  }
+  if (slot == UnixPeerCredTable::kCap) {
+    // Prune entries belonging to exited host processes before giving up.
+    for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
+      if (t->entries[i].used && t->entries[i].host_pid > 0 &&
+          kill(t->entries[i].host_pid, 0) < 0 && errno == ESRCH) {
+        t->entries[i].used = false;
+        if (slot == UnixPeerCredTable::kCap) slot = i;
+      }
     }
   }
-  if (slot == UnixPeerCredTable::kCap) slot = oldest_idx;
+  if (slot == UnixPeerCredTable::kCap) {
+    // Never silently evict a live entry and shift FIFO ordering: drop pending entries for
+    // this (host_pid, listener) so accept() falls back cleanly rather than mismatching.
+    for (auto& e : t->entries) {
+      if (e.used && e.host_pid == host_pid && e.dst_dev == dst_dev && e.dst_ino == dst_ino)
+        e.used = false;
+    }
+    return 0;
+  }
   const uint64_t seq = ++t->next_seq;
   auto& e = t->entries[slot];
   e.used = true;
@@ -373,28 +399,20 @@ void unix_peer_cancel(uint64_t seq) {
 bool unix_peer_take(int32_t host_pid, uint64_t listen_dev, uint64_t listen_ino, int32_t* guest_pid,
                     proc::Cred* cr) {
   auto* t = unix_peer_cred_table();
-  if (!t || host_pid <= 0) return false;
+  if (!t || host_pid <= 0 || !listen_ino) return false;
   shm::Hold hold(t->lock);
-  auto find_oldest = [&](bool match_dst) -> size_t {
-    size_t best = UnixPeerCredTable::kCap;
-    uint64_t best_seq = UINT64_MAX;
-    for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
-      const auto& e = t->entries[i];
-      if (!e.used || e.host_pid != host_pid) continue;
-      if (match_dst && (e.dst_dev != listen_dev || e.dst_ino != listen_ino)) continue;
-      if (e.seq < best_seq) {
-        best_seq = e.seq;
-        best = i;
-      }
+  size_t best = UnixPeerCredTable::kCap;
+  uint64_t best_seq = UINT64_MAX;
+  for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
+    const auto& e = t->entries[i];
+    if (!e.used || e.host_pid != host_pid || e.dst_dev != listen_dev || e.dst_ino != listen_ino) continue;
+    if (e.seq < best_seq) {
+      best_seq = e.seq;
+      best = i;
     }
-    return best;
-  };
-  size_t idx = listen_ino ? find_oldest(true) : UnixPeerCredTable::kCap;
-  // Listeners published via rename+unlink (e.g. OpenSSH muxserver_listen) keep the unlinked
-  // staging path in getsockname(), so listen_ino is 0; match the oldest pending connect by host PID.
-  if (idx == UnixPeerCredTable::kCap && !listen_ino) idx = find_oldest(false);
-  if (idx == UnixPeerCredTable::kCap) return false;
-  auto& e = t->entries[idx];
+  }
+  if (best == UnixPeerCredTable::kCap) return false;
+  auto& e = t->entries[best];
   *guest_pid = e.guest_pid;
   *cr = e.cred;
   cr->groups_seq = 0;
@@ -419,6 +437,15 @@ std::shared_ptr<SocketMeta> socket_meta(int fd, bool create) {
     g_has_meta.store(true, std::memory_order_release);
   }
   return g_fd_meta[fd];
+}
+
+void record_unix_bound_key(int fd, const sockaddr* sa, socklen_t len) {
+  uint64_t bdev = 0, bino = 0;
+  if (!unix_socket_key(sa, len, &bdev, &bino) || !bino) return;
+  if (auto m = socket_meta(fd, true)) {
+    m->unix_bound_dev.store(bdev, std::memory_order_relaxed);
+    m->unix_bound_ino.store(bino, std::memory_order_release);
+  }
 }
 
 std::shared_ptr<SocketMeta> meta_install_fresh(int fd, bool create) {
@@ -3068,7 +3095,12 @@ bool filter_carplay_peer(int fd, uint32_t peer) {
 
 Sys bind_guest(int fd, Address& addr) {
   const auto link = wifi::carplay_link();
-  auto ordinary = [&] { return host(bind(fd, addr.ptr(), addr.len)); };
+  auto ordinary = [&] {
+    Sys r = host(bind(fd, addr.ptr(), addr.len));
+    if (!r.err && addr.storage.ss_family == AF_UNIX && lo_bound_port(fd) < 0)
+      record_unix_bound_key(fd, addr.ptr(), addr.len);
+    return r;
+  };
   const bool is_airplay = !strcmp(g_exe_path, "/usr/libexec/airplayd");
   if (!link || (!is_airplay && !is_carplay_media_daemon(g_exe_path))) return ordinary();
   uint16_t req_port_be = 0;
@@ -3553,7 +3585,17 @@ Sys listen_socket(int fd, int backlog) {
   if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
-  return host(listen(fd, backlog));
+  Sys r = host(listen(fd, backlog));
+  if (!r.err && domain == AF_UNIX && lo_bound_port(fd) < 0) {
+    auto meta = socket_meta(fd, false);
+    if (!meta || !meta->unix_bound_ino.load(std::memory_order_acquire)) {
+      sockaddr_storage bound{};
+      socklen_t blen = sizeof bound;
+      if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0)
+        record_unix_bound_key(fd, reinterpret_cast<const sockaddr*>(&bound), blen);
+    }
+  }
+  return r;
 }
 
 // (fd, sockaddr* peer, socklen_t* len)
@@ -3563,40 +3605,80 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     if (!copy_in(&cap, len, sizeof cap) || !vm::range_in_guest(dst, std::min(cap, kAddressMax)))
       return Sys::fail(d::EFAULT_);
   }
+  int listen_dom = 0;
+  socklen_t listen_dom_len = sizeof listen_dom;
+  const bool unix_listener =
+      getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &listen_dom, &listen_dom_len) == 0 && listen_dom == AF_UNIX;
+  auto meta = socket_meta(fd, false);
   Address peer;
-  int conn = accept(fd, peer.ptr(), &peer.len);
-  if (conn < 0) return Sys::fail(d::err(errno));
+  int conn = -1;
+  int32_t taken_gpid = -1;
+  proc::Cred taken_cred{};
+  bool have_taken_cred = false;
+  if (unix_listener) {
+    auto* t = unix_peer_cred_table();
+    uint64_t listen_dev = 0, listen_ino = 0;
+    if (meta && meta->unix_bound_ino.load(std::memory_order_acquire)) {
+      listen_dev = meta->unix_bound_dev.load(std::memory_order_relaxed);
+      listen_ino = meta->unix_bound_ino.load(std::memory_order_acquire);
+    } else {
+      sockaddr_storage bound{};
+      socklen_t blen = sizeof bound;
+      if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0)
+        unix_socket_key(reinterpret_cast<const sockaddr*>(&bound), blen, &listen_dev, &listen_ino);
+    }
+    const int fd_flags = fcntl(fd, F_GETFL);
+    const bool nonblock = fd_flags >= 0 && (fd_flags & O_NONBLOCK) != 0;
+    for (;;) {
+      if (!nonblock) {
+        pollfd pfd{fd, POLLIN, 0};
+        if (poll(&pfd, 1, -1) < 0) return Sys::fail(d::err(errno));
+      }
+      if (t) t->accept_lock.lock();
+      pollfd probe{fd, POLLIN, 0};
+      int ready = poll(&probe, 1, 0);
+      if (ready <= 0) {
+        int pe = ready < 0 ? errno : EAGAIN;
+        if (t) t->accept_lock.unlock();
+        if (ready < 0) return Sys::fail(d::err(pe));
+        if (nonblock) return Sys::fail(d::err(EAGAIN));
+        continue;
+      }
+      peer.len = sizeof peer.storage;
+      conn = accept(fd, peer.ptr(), &peer.len);
+      int ae = conn < 0 ? errno : 0;
+      if (conn >= 0) {
+        ucred u{};
+        socklen_t ulen = sizeof u;
+        if (getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &u, &ulen) == 0 && u.pid > 0) {
+          have_taken_cred = unix_peer_take(u.pid, listen_dev, listen_ino, &taken_gpid, &taken_cred);
+          if (!have_taken_cred) {
+            taken_gpid = proc::guest_pid_of(u.pid);
+            have_taken_cred = taken_gpid > 0 && proc::cred_of_pid(taken_gpid, &taken_cred);
+          }
+        }
+      }
+      if (t) t->accept_lock.unlock();
+      if (conn >= 0) break;
+      if (!nonblock && (ae == EAGAIN || ae == EWOULDBLOCK)) continue;
+      return Sys::fail(d::err(ae));
+    }
+  } else {
+    conn = accept(fd, peer.ptr(), &peer.len);
+    if (conn < 0) return Sys::fail(d::err(errno));
+  }
   // Through the loopback interface everything is the device's own, whatever address it used.
   char dev[16] = {};
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
-  auto meta = socket_meta(fd, false);
-  const bool is_unix = peer.storage.ss_family == AF_UNIX;
+  const bool is_unix = unix_listener || peer.storage.ss_family == AF_UNIX;
   auto accepted = meta_install_fresh(conn, is_unix || peer.storage.ss_family == AF_INET ||
                                                peer.storage.ss_family == AF_INET6);
-  if (accepted && is_unix) {
-    ucred u{};
-    socklen_t ulen = sizeof u;
-    if (getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &u, &ulen) == 0 && u.pid > 0) {
-      sockaddr_storage bound{};
-      socklen_t blen = sizeof bound;
-      uint64_t listen_dev = 0, listen_ino = 0;
-      if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0)
-        unix_socket_key(reinterpret_cast<const sockaddr*>(&bound), blen, &listen_dev, &listen_ino);
-      int32_t gpid = -1;
-      proc::Cred cr{};
-      bool ok = unix_peer_take(u.pid, listen_dev, listen_ino, &gpid, &cr);
-      if (!ok) {
-        gpid = proc::guest_pid_of(u.pid);
-        ok = gpid > 0 && proc::cred_of_pid(gpid, &cr);
-      }
-      if (ok && gpid > 0) {
-        cr.groups_seq = 0;
-        accepted->peer_pid = gpid;
-        accepted->peer_cred = cr;
-        accepted->has_peer_cred.store(true, std::memory_order_release);
-      }
-    }
+  if (accepted && is_unix && have_taken_cred && taken_gpid > 0) {
+    taken_cred.groups_seq = 0;
+    accepted->peer_pid = taken_gpid;
+    accepted->peer_cred = taken_cred;
+    accepted->has_peer_cred.store(true, std::memory_order_release);
   }
   if ((meta && meta->carplay_callback.load()) || (!local && !loopback(peer.storage))) {
     Address here;
@@ -3657,20 +3739,52 @@ Sys connect_socket(int fd, Address& dst) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
-  uint64_t pending_unix_seq = 0;
   const bool unix_connect = dst.storage.ss_family == AF_UNIX && lo_bound_port(fd) < 0;
+  bool unix_stream = false;
   if (unix_connect) {
     int stype = 0;
     socklen_t slen = sizeof stype;
-    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
-        (stype == SOCK_STREAM || stype == SOCK_SEQPACKET)) {
-      uint64_t dst_dev = 0, dst_ino = 0;
-      unix_socket_key(dst.ptr(), dst.len, &dst_dev, &dst_ino);
-      pending_unix_seq = unix_peer_push(getpid(), proc::self_pid(), dst_dev, dst_ino, proc::cred_snapshot());
-    }
+    unix_stream = getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+                  (stype == SOCK_STREAM || stype == SOCK_SEQPACKET);
   }
   Sys result;
-  {
+  if (unix_stream) {
+    auto* t = unix_peer_cred_table();
+    const proc::Cred snap = proc::cred_snapshot();
+    uint64_t dst_dev = 0, dst_ino = 0;
+    unix_socket_key(dst.ptr(), dst.len, &dst_dev, &dst_ino);
+    const int orig_fl = fcntl(fd, F_GETFL);
+    const bool orig_nonblock = orig_fl >= 0 && (orig_fl & O_NONBLOCK) != 0;
+    // Serialize (push + non-blocking connect) under connect_lock so table FIFO order matches
+    // Linux's accept queue order. Never hold connect_lock while waiting on a full backlog.
+    if (!orig_nonblock && orig_fl >= 0) fcntl(fd, F_SETFL, orig_fl | O_NONBLOCK);
+    {
+      threads::BlockingGuard bg(!orig_nonblock && threads::fd_may_block(fd));
+      for (;;) {
+        if (t) t->connect_lock.lock();
+        uint64_t pending_seq = unix_peer_push(getpid(), proc::self_pid(), dst_dev, dst_ino, snap);
+        int rc = connect(fd, dst.ptr(), dst.len);
+        int ce = rc < 0 ? errno : 0;
+        if (rc < 0 && ce != EINPROGRESS) unix_peer_cancel(pending_seq);
+        if (t) t->connect_lock.unlock();
+        if (rc == 0) {
+          result = Sys::ok();
+          break;
+        }
+        if (!orig_nonblock && ce == EAGAIN) {
+          struct timespec ts{0, 1000000};  // 1 ms backoff while server drains backlog
+          if (nanosleep(&ts, nullptr) < 0 && errno == EINTR) {
+            result = Sys::fail(d::err(EINTR));
+            break;
+          }
+          continue;
+        }
+        result = Sys::fail(d::err(ce));
+        break;
+      }
+    }
+    if (!orig_nonblock && orig_fl >= 0) fcntl(fd, F_SETFL, orig_fl);
+  } else {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));
   }
@@ -3694,7 +3808,6 @@ Sys connect_socket(int fd, Address& dst) {
     tcp_endpoints::connected(fd);
     kevent::socket_connecting(fd);
   } else {
-    unix_peer_cancel(pending_unix_seq);
     kevent::socket_ready(fd);
   }
   return result;

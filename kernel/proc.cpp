@@ -879,7 +879,7 @@ void init_first(int32_t pid) {
   shared_slot("loopback", sizeof(shm::Lock));
   shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
-  shared_slot("unix-peer-creds", 16 * 1024);
+  shared_slot("unix-peer-creds", 48 * 1024);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;

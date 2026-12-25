@@ -28,6 +28,7 @@
 #include "open_guard.h"
 
 namespace idroid::path {
+int (*g_test_rename_exchange)(const char* a, const char* b) = nullptr;
 namespace {
 
 char g_root[kMax];
@@ -629,7 +630,8 @@ int publish_socket_link(const char* src, const char* dst, const struct stat& st,
     return e;
   }
 
-  if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, tmp, 2u /*RENAME_EXCHANGE*/) == 0) {
+  if (g_test_rename_exchange ? g_test_rename_exchange(src, tmp) == 0
+                             : syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, tmp, 2u /*RENAME_EXCHANGE*/) == 0) {
     struct stat moved_st{};
     if (lstat(tmp, &moved_st) != 0 || moved_st.st_dev != st.st_dev || moved_st.st_ino != st.st_ino) {
       // `src` changed concurrently before the exchange: swap back and abort without touching `dst`.
@@ -659,25 +661,10 @@ int publish_socket_link(const char* src, const char* dst, const struct stat& st,
 
   int ex_err = errno;
   unlink(tmp);
-  if (ex_err != EINVAL && ex_err != ENOSYS && ex_err != EOPNOTSUPP) return ex_err;
-
-  // Fallback for filesystems without RENAME_EXCHANGE: if alias recreation fails and `src`
-  // cannot be restored, unlink `dst` if it is still our socket so no stale control socket
-  // remains published on error.
-  if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
-    return errno;
-  }
-  if (symlink(dst_base + 1, src) != 0) {
-    int e = errno;
-    if (syscall(SYS_renameat2, AT_FDCWD, dst, AT_FDCWD, src, 1u /*RENAME_NOREPLACE*/) != 0) {
-      struct stat check_dst{};
-      if (lstat(dst, &check_dst) == 0 && check_dst.st_dev == st.st_dev && check_dst.st_ino == st.st_ino) {
-        unlink(dst);
-      }
-    }
-    return e;
-  }
-  return 0;
+  // Without RENAME_EXCHANGE, we cannot verify that `src` was not concurrently replaced
+  // before moving it to `dst`, so decline the fallback cleanly and preserve the original error.
+  if (ex_err == EINVAL || ex_err == ENOSYS || ex_err == EOPNOTSUPP) return fallback_error;
+  return ex_err;
 }
 
 // On macOS, BOMCopier (installd / ditto) stages framework symlinks (.BC.D_*) and payload
