@@ -127,6 +127,67 @@ final class TvRemote {
         }
     }
 
+    /**
+     * Arbitrates TV two-finger panel zoom/pan against Siri Remote multi-finger taps and holds.
+     * Enters pending state on the initial two-finger POINTER_DOWN (preserving the initial span
+     * and midpoint for the first MOVE), cancels pending tracking only on subsequent pointer
+     * transitions before activation (2-finger Back lifts or 3-/4-finger Home gestures), and once
+     * movement crosses {@link #shouldStartZoom} activates exclusive zoom/pan and suppresses the
+     * remote gesture until all fingers lift.
+     */
+    static final class ZoomArbitrator {
+        static final int IGNORED = 0, PENDING = 1, ACTIVE = 2, RESET_SPAN = 3;
+        boolean tracking;
+        boolean active;
+        float downSpan;
+        float downMx;
+        float downMy;
+
+        void reset() {
+            tracking = false;
+            active = false;
+            downSpan = 0f;
+        }
+
+        int onTouch(int action, int pointerCount, float x0, float y0, float x1, float y1,
+                    long timeNs, TvRemote remote, TouchSink touchSink, KeySink keySink) {
+            if (!tracking) {
+                if (action != MotionEvent.ACTION_POINTER_DOWN || pointerCount != 2) return IGNORED;
+                tracking = true;
+                active = false;
+                downSpan = Math.max(1f, (float) Math.hypot(x1 - x0, y1 - y0));
+                downMx = (x0 + x1) / 2f;
+                downMy = (y0 + y1) / 2f;
+                return PENDING;
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                tracking = false;
+                active = false;
+                return ACTIVE;
+            }
+            if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_POINTER_DOWN) {
+                if (!active) {
+                    // Subsequent pointer transition before zoom took over belongs to 2-finger tap
+                    // or 3-/4-finger remote gestures.
+                    tracking = false;
+                    return IGNORED;
+                }
+                return RESET_SPAN;
+            }
+            if (action != MotionEvent.ACTION_MOVE || pointerCount != 2) {
+                return active ? ACTIVE : PENDING;
+            }
+            float span = (float) Math.hypot(x1 - x0, y1 - y0);
+            float mx = (x0 + x1) / 2f, my = (y0 + y1) / 2f;
+            if (!active) {
+                if (!remote.shouldStartZoom(downSpan, downMx, downMy, span, mx, my)) return PENDING;
+                active = true;
+                remote.suppressGesture(timeNs, touchSink, keySink);
+            }
+            return ACTIVE;
+        }
+    }
+
     private final int slop;
     private final int twoFingerSlop;
     private final int homeFingerSlop;

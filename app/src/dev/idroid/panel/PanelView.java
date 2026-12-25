@@ -130,9 +130,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private float zoom = 1f;           // guarded by lock
     private float zoomX = 0.5f, zoomY = 0.5f;  // guarded by lock: the point of the panel (0..1) at the view's middle
     private boolean zooming;          // main thread: the gesture under way is the view's
-    private boolean zoomActive;       // main thread (TV): pinch/pan crossed slop and took exclusive ownership
+    private final TvRemote.ZoomArbitrator tvZoom = new TvRemote.ZoomArbitrator();
     private float zoomFrom, zoomSpan, zoomAtX, zoomAtY;  // main thread: the panel point between the fingers
-    private float zoomDownMx, zoomDownMy;  // main thread (TV): initial midpoint for slop check
     private final TvRemote.PhysicalKeys tvPhysicalKeys = new TvRemote.PhysicalKeys();
     private Runnable onLayout;
     private final android.graphics.Path outline = new android.graphics.Path();  // guarded by lock
@@ -535,6 +534,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     private void cancelTvRemote(boolean notifyGuest) {
         if (remote == null) return;
+        tvZoom.reset();
         removeCallbacks(tvHold);
         tvHoldStage = TvRemote.HOLD_NONE;
         long now = SystemClock.uptimeMillis() * 1_000_000L;
@@ -884,6 +884,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (routingChanged) {
                 cancelTouches();
                 zooming = false;
+                tvZoom.reset();
                 touchMode = currentTouchMode();
             }
             if (targetChanged) {
@@ -1510,7 +1511,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private void applyZoomTakes(boolean takes) {
         if (zoomTakes == takes) return;
         zoomTakes = takes;
-        if (!takes) zooming = false;  // a gesture the view held ends: the next is the guest's
+        if (!takes) {  // a gesture the view held ends: the next is the guest's
+            zooming = false;
+            tvZoom.reset();
+        }
         if (zoomButton != null) {
             zoomButton.setContentDescription(getContext().getString(zoomAction(takes)));
             zoomButton.invalidate();
@@ -1525,51 +1529,53 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private boolean zoomTouch(MotionEvent e) {
         int action = e.getActionMasked();
         if (!zoomTakes) return false;
-        if (!zooming) {
-            if (action != MotionEvent.ACTION_POINTER_DOWN
-                    || (remote != null ? e.getPointerCount() != 2 : e.getPointerCount() < 2)) return false;
-            cancelTouches(true);  // the first finger's touch was iOS's until now: it ends there
-            zooming = true;
-            zoomActive = remote == null;
-            zoomSpan = 0;  // measured at the first move
-            if (remote != null) {
-                float x0 = e.getX(0), y0 = e.getY(0), x1 = e.getX(1), y1 = e.getY(1);
-                zoomSpan = Math.max(1f, (float) Math.hypot(x1 - x0, y1 - y0));
-                zoomDownMx = (x0 + x1) / 2;
-                zoomDownMy = (y0 + y1) / 2;
-                synchronized (lock) {
-                    zoomFrom = zoom;
-                    if (!screen.isEmpty()) {
-                        zoomAtX = (zoomDownMx - screen.left) / Math.max(1f, screen.width());
-                        zoomAtY = (zoomDownMy - screen.top) / Math.max(1f, screen.height());
+        if (remote != null) {
+            boolean wasTracking = tvZoom.tracking;
+            boolean hasTwo = e.getPointerCount() >= 2;
+            float x0 = hasTwo ? e.getX(0) : 0f, y0 = hasTwo ? e.getY(0) : 0f;
+            float x1 = hasTwo ? e.getX(1) : 0f, y1 = hasTwo ? e.getY(1) : 0f;
+            int state = tvZoom.onTouch(action, e.getPointerCount(), x0, y0, x1, y1,
+                    timeOf(e), remote, this::sendTvTouch, this::tvKey);
+            if (state == TvRemote.ZoomArbitrator.IGNORED) return false;
+            if (state == TvRemote.ZoomArbitrator.PENDING) {
+                if (!wasTracking) {
+                    cancelTouches(true);
+                    zoomSpan = tvZoom.downSpan;
+                    synchronized (lock) {
+                        zoomFrom = zoom;
+                        if (!screen.isEmpty()) {
+                            zoomAtX = (tvZoom.downMx - screen.left) / Math.max(1f, screen.width());
+                            zoomAtY = (tvZoom.downMy - screen.top) / Math.max(1f, screen.height());
+                        }
                     }
                 }
+                return true;
             }
-        }
-        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            zooming = false;
-            zoomActive = false;
-            return true;
-        }
-        if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_POINTER_DOWN) {
-            if (remote != null && !zoomActive) {
-                // Additional finger before zoom took over belongs to 3-/4-finger remote gestures.
+            if (state == TvRemote.ZoomArbitrator.RESET_SPAN) {
+                zoomSpan = 0;
+                return true;
+            }
+            if (action != MotionEvent.ACTION_MOVE || e.getPointerCount() != 2) return true;
+            syncTvHold();
+        } else {
+            if (!zooming) {
+                if (action != MotionEvent.ACTION_POINTER_DOWN || e.getPointerCount() < 2) return false;
+                cancelTouches(true);  // the first finger's touch was iOS's until now: it ends there
+                zooming = true;
+                zoomSpan = 0;  // measured at the first move
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 zooming = false;
-                return false;
+                return true;
             }
-            zoomSpan = 0;  // other fingers: the gesture goes on from where they are
-            return true;
+            if (action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_POINTER_DOWN) {
+                zoomSpan = 0;  // other fingers: the gesture goes on from where they are
+                return true;
+            }
+            if (action != MotionEvent.ACTION_MOVE || e.getPointerCount() < 2) return true;
         }
-        if (action != MotionEvent.ACTION_MOVE
-                || (remote != null ? e.getPointerCount() != 2 : e.getPointerCount() < 2)) return true;
         float x0 = e.getX(0), y0 = e.getY(0), x1 = e.getX(1), y1 = e.getY(1);
         float span = (float) Math.hypot(x1 - x0, y1 - y0), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
-        if (remote != null && !zoomActive) {
-            if (!remote.shouldStartZoom(zoomSpan, zoomDownMx, zoomDownMy, span, mx, my)) return true;
-            zoomActive = true;
-            remote.suppressGesture(timeOf(e), this::sendTvTouch, this::tvKey);
-            syncTvHold();
-        }
         int width = getWidth(), height = getHeight();
         boolean reset = false;
         synchronized (lock) {
@@ -2738,10 +2744,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) { elsewhere = externalHolder != null; }
             if (!elsewhere) {
                 if (remote.isHoldingKey()) {
-                    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                        zooming = false;
-                        zoomActive = false;
-                    }
+                    tvZoom.reset();
                 } else {
                     zoomTouch(e);
                 }

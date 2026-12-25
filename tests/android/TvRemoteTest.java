@@ -256,24 +256,108 @@ public final class TvRemoteTest {
         check(remote.touch(MotionEvent.ACTION_UP, 100, 0, 1, 100, 100, 1500, 500, sink, keySink), 0);
         check(keys.size(), 0);
 
-        // Small but effective pinch (span 100 -> 132, each finger moving 16 px > slop 8):
-        // shouldStartZoom triggers exclusive zoom ownership, suppresses remote holds and Back,
-        // and stays suppressed until all fingers lift.
+        // End-to-end zoom arbitration sequence (DOWN -> POINTER_DOWN -> MOVE -> POINTER_UP -> UP):
+        // initial two-finger POINTER_DOWN must stay pending (never cancel itself), a small pinch
+        // from span 100 -> 132 (16 px per finger > slop 8) must activate zoom, change the zoom
+        // scale, suppress Back/Home until all fingers lift, and leave normal gestures working after.
+        TvRemote.ZoomArbitrator zoomArb = new TvRemote.ZoomArbitrator();
         samples.clear();
         keys.clear();
-        remote.touch(MotionEvent.ACTION_DOWN, 110, 0, 1, 100, 100, 0, 500, sink, keySink);
-        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 111, 1, 2, 200, 100, 10, 500, sink, keySink);
-        checkBool(remote.shouldStartZoom(100f, 150f, 100f, 104f, 150f, 100f), false);
-        checkBool(remote.shouldStartZoom(100f, 150f, 100f, 132f, 150f, 100f), true);
-        remote.suppressGesture(112, sink, keySink);
+        float zoomScale = 1f;
+        int k;
+        k = remote.touch(MotionEvent.ACTION_DOWN, 110, 0, 1, 100, 100, 0, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_DOWN, 1, 100, 100, 0, 0, 110, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.IGNORED);
+        k = remote.touch(MotionEvent.ACTION_POINTER_DOWN, 111, 1, 2, 200, 100, 10, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_POINTER_DOWN, 2, 100, 100, 200, 100, 111, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.PENDING);
+        checkBool(zoomArb.tracking, true);
+        checkBool(zoomArb.active, false);
+        checkNear(zoomArb.downSpan, 100f);
+        // Sub-slop jitter stays pending without changing zoom or suppressing remote.
+        remote.trackPointer(0, 98, 100);
+        remote.trackPointer(1, 202, 100);
+        k = remote.touch(MotionEvent.ACTION_MOVE, 112, 0, 2, 98, 100, 25, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_MOVE, 2, 98, 100, 202, 100, 112, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.PENDING);
+        checkBool(zoomArb.active, false);
+        // Pinch 100 -> 132 crosses slop: ZoomArbitrator activates, suppresses remote, scales view.
+        remote.trackPointer(0, 84, 100);
+        remote.trackPointer(1, 216, 100);
+        k = remote.touch(MotionEvent.ACTION_MOVE, 113, 0, 2, 84, 100, 45, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_MOVE, 2, 84, 100, 216, 100, 113, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.ACTIVE);
+        checkBool(zoomArb.active, true);
+        zoomScale = zoomScale * 132f / zoomArb.downSpan;
+        checkNear(zoomScale, 1.32f);
         check(remote.holdStage(), TvRemote.HOLD_NONE);
-        check(remote.onHoldTimeout(113, sink, keySink), TvRemote.HOLD_NONE);
-        check(remote.touch(MotionEvent.ACTION_POINTER_UP, 114, 1, 2, 216, 100, 80, 500, sink, keySink), 0);
-        check(remote.touch(MotionEvent.ACTION_UP, 115, 0, 1, 84, 100, 100, 500, sink, keySink), 0);
+        check(remote.onHoldTimeout(114, sink, keySink), TvRemote.HOLD_NONE);
+        // Lifting both fingers resets zoom tracking without emitting Back or Home.
+        k = remote.touch(MotionEvent.ACTION_POINTER_UP, 115, 1, 2, 216, 100, 80, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_POINTER_UP, 2, 84, 100, 216, 100, 115, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.RESET_SPAN);
+        k = remote.touch(MotionEvent.ACTION_UP, 116, 0, 1, 84, 100, 100, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_UP, 1, 84, 100, 0, 0, 116, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.ACTIVE);
+        checkBool(zoomArb.tracking, false);
+        checkBool(zoomArb.active, false);
         check(keys.size(), 0);
+
+        // Two-finger pan (same span, midpoint moves by 24 px > slop) also activates zoom/pan
+        // without sending Back or Home.
+        k = remote.touch(MotionEvent.ACTION_DOWN, 117, 0, 1, 100, 100, 0, 500, sink, keySink);
+        check(k, 0);
+        zoomArb.onTouch(MotionEvent.ACTION_DOWN, 1, 100, 100, 0, 0, 117, remote, sink, keySink);
+        k = remote.touch(MotionEvent.ACTION_POINTER_DOWN, 118, 1, 2, 200, 100, 10, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_POINTER_DOWN, 2, 100, 100, 200, 100, 118, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.PENDING);
+        remote.trackPointer(0, 124, 100);
+        remote.trackPointer(1, 224, 100);
+        k = remote.touch(MotionEvent.ACTION_MOVE, 119, 0, 2, 124, 100, 40, 500, sink, keySink);
+        check(k, 0);
+        check(zoomArb.onTouch(MotionEvent.ACTION_MOVE, 2, 124, 100, 224, 100, 119, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.ACTIVE);
+        check(remote.touch(MotionEvent.ACTION_POINTER_UP, 120, 1, 2, 224, 100, 70, 500, sink, keySink), 0);
+        zoomArb.onTouch(MotionEvent.ACTION_POINTER_UP, 2, 124, 100, 224, 100, 120, remote, sink, keySink);
+        check(remote.touch(MotionEvent.ACTION_UP, 121, 0, 1, 124, 100, 90, 500, sink, keySink), 0);
+        zoomArb.onTouch(MotionEvent.ACTION_UP, 1, 124, 100, 0, 0, 121, remote, sink, keySink);
+        check(keys.size(), 0);
+
+        // Quick two-finger tap cancels pending zoom on POINTER_UP and still fires Back.
+        remote.touch(MotionEvent.ACTION_DOWN, 122, 0, 1, 100, 100, 0, 500, sink, keySink);
+        zoomArb.onTouch(MotionEvent.ACTION_DOWN, 1, 100, 100, 0, 0, 122, remote, sink, keySink);
+        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 123, 1, 2, 200, 100, 10, 500, sink, keySink);
+        check(zoomArb.onTouch(MotionEvent.ACTION_POINTER_DOWN, 2, 100, 100, 200, 100, 123, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.PENDING);
+        remote.touch(MotionEvent.ACTION_POINTER_UP, 124, 1, 2, 200, 100, 50, 500, sink, keySink);
+        check(zoomArb.onTouch(MotionEvent.ACTION_POINTER_UP, 2, 100, 100, 200, 100, 124, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.IGNORED);
+        checkBool(zoomArb.tracking, false);
+        check(remote.touch(MotionEvent.ACTION_UP, 125, 0, 1, 100, 100, 70, 500, sink, keySink), TvRemote.BACK);
+
+        // Third finger landing before zoom activates cancels pending zoom and allows 3-finger Home.
+        remote.touch(MotionEvent.ACTION_DOWN, 126, 0, 1, 100, 100, 0, 500, sink, keySink);
+        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 127, 1, 2, 200, 100, 10, 500, sink, keySink);
+        check(zoomArb.onTouch(MotionEvent.ACTION_POINTER_DOWN, 2, 100, 100, 200, 100, 127, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.PENDING);
+        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 128, 2, 3, 300, 100, 20, 500, sink, keySink);
+        check(zoomArb.onTouch(MotionEvent.ACTION_POINTER_DOWN, 3, 100, 100, 200, 100, 128, remote, sink, keySink),
+                TvRemote.ZoomArbitrator.IGNORED);
+        checkBool(zoomArb.tracking, false);
+        remote.touch(MotionEvent.ACTION_POINTER_UP, 129, 2, 3, 300, 100, 50, 500, sink, keySink);
+        remote.touch(MotionEvent.ACTION_POINTER_UP, 130, 1, 2, 200, 100, 60, 500, sink, keySink);
+        check(remote.touch(MotionEvent.ACTION_UP, 131, 0, 1, 100, 100, 80, 500, sink, keySink), TvRemote.HOME);
+
         // Next touch after full lift works normally again.
-        check(remote.touch(MotionEvent.ACTION_DOWN, 116, 0, 1, 50, 50, 0, 500, sink, keySink), 0);
-        check(remote.touch(MotionEvent.ACTION_UP, 117, 0, 1, 50, 50, 50, 500, sink, keySink), TvRemote.SELECT);
+        check(remote.touch(MotionEvent.ACTION_DOWN, 132, 0, 1, 50, 50, 0, 500, sink, keySink), 0);
+        check(remote.touch(MotionEvent.ACTION_UP, 133, 0, 1, 50, 50, 50, 500, sink, keySink), TvRemote.SELECT);
 
         // Physical TV key tracking: focus loss, device removal, late key-up when hidden, disconnect clear.
         TvRemote.PhysicalKeys phys = new TvRemote.PhysicalKeys();
