@@ -688,6 +688,16 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (tv) {
+            int code = e.getKeyCode();
+            // Apple TV outputs fixed-level HDMI; let Android handle volume/mute keys from both
+            // the device rocker and external keyboards before forwarding keyboard events to tvOS.
+            if (code == KeyEvent.KEYCODE_VOLUME_UP
+                    || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                    || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+                return super.dispatchKeyEvent(e);
+            }
+        }
         if (tv && panel != null && panel.showsIos()) {
             int key = TvRemote.key(e.getKeyCode());
             if (key != 0) {
@@ -723,7 +733,6 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
                 if (watch) { usage = 0; break; }  // the Digital Crown, below
-                if (tv) return super.dispatchKeyEvent(e);  // Apple TV outputs fixed-level HDMI; Android adjusts volume
                 if (e.getRepeatCount() == 0 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP))
                     volumeKeys.handle(e.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP,
                             e.getAction() == KeyEvent.ACTION_DOWN, e.isCanceled(), !mac);

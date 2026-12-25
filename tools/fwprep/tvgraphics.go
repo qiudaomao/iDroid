@@ -208,7 +208,7 @@ func resign(b, sig []byte, changed int, info []byte) error {
 			return fmt.Errorf("signature of hash type %d", cd[37])
 		}
 		n := changed / page
-		if limit > len(b) || n >= code || size > h.Size() || hashes+code*size > len(cd) {
+		if limit > len(b) || n >= code || size > h.Size() || hashes < 44 || hashes+code*size > len(cd) {
 			return bad
 		}
 		if info != nil && (special < csInfoSlot || hashes-csInfoSlot*size < 44) {

@@ -159,4 +159,33 @@ func TestTVBinary(t *testing.T) {
 	if err := tvBinary(from, to); err == nil {
 		t.Error("non-iOS binary was accepted")
 	}
+
+	// Malformed CodeDirectory with hashOffset inside the 44-byte header must be rejected
+	// without touching the existing target; a subsequent valid upgrade must replace it.
+	badBin := makeBin(platformIOS)
+	const sigOff = 2 * 4096
+	const cdOff = sigOff + 28
+	binary.BigEndian.PutUint32(badBin[cdOff+16:], 20) // hashes < 44
+	if err := os.WriteFile(from, badBin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tvBinary(from, to); err == nil {
+		t.Error("malformed hashOffset < 44 was accepted")
+	}
+	if b, _ := os.ReadFile(to); !bytes.Equal(b, makeBin(platformTVOS)) {
+		t.Error("failed conversion modified existing target")
+	}
+	upgraded := makeBin(platformIOS)
+	upgraded[4096] = 0x42
+	h1 := sha256.Sum256(upgraded[4096 : 2*4096])
+	copy(upgraded[cdOff+44+32:], h1[:])
+	if err := os.WriteFile(from, upgraded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tvBinary(from, to); err != nil {
+		t.Fatalf("retry after failed upgrade: %v", err)
+	}
+	if b, _ := os.ReadFile(to); len(b) <= 4096 || b[4096] != 0x42 {
+		t.Error("retry did not install upgraded binary")
+	}
 }
