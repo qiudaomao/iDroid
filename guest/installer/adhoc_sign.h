@@ -1909,10 +1909,48 @@ static inline enum AdhocSignResult adhoc_sign_file_info(const char* path, const 
   return ok ? ADHOC_SIGN_SIGNED : ADHOC_SIGN_ERROR;
 }
 
-// Checks whether a thin 64-bit arm64 Mach-O header + load commands buffer loads a dylib
-// whose install name contains `needle` (e.g. "/CloudKit.framework/").
-static inline bool adhoc_slice_links_dylib(const uint8_t* hdr, size_t len, const char* needle) {
-  if (!hdr || !needle || !needle[0] || len < 32u) return false;
+typedef struct AdhocDylibList {
+  char** names;
+  size_t count;
+  size_t cap;
+} AdhocDylibList;
+
+static inline void adhoc_dylib_list_free(AdhocDylibList* list) {
+  if (!list) return;
+  for (size_t i = 0; i < list->count; ++i) free(list->names[i]);
+  free(list->names);
+  list->names = NULL;
+  list->count = 0;
+  list->cap = 0;
+}
+
+static inline bool adhoc_dylib_list_push(AdhocDylibList* list, const char* s, size_t len) {
+  if (!list || !s || len == 0) return true;
+  if (list->count == list->cap) {
+    size_t ncap = list->cap ? list->cap * 2u : 16u;
+    char** nnames = (char**)realloc(list->names, ncap * sizeof(char*));
+    if (!nnames) return false;
+    list->names = nnames;
+    list->cap = ncap;
+  }
+  char* copy = (char*)malloc(len + 1u);
+  if (!copy) return false;
+  memcpy(copy, s, len);
+  copy[len] = '\0';
+  list->names[list->count++] = copy;
+  return true;
+}
+
+static inline bool adhoc_dylib_list_contains(const AdhocDylibList* list, const char* needle) {
+  if (!list || !needle || !needle[0]) return false;
+  for (size_t i = 0; i < list->count; ++i) {
+    if (list->names[i] && strstr(list->names[i], needle) != NULL) return true;
+  }
+  return false;
+}
+
+static inline bool adhoc_slice_collect_dylibs(const uint8_t* hdr, size_t len, AdhocDylibList* out) {
+  if (!hdr || !out || len < 32u) return false;
   if (adhoc_le32(hdr) != ADHOC_MH_MAGIC_64 || adhoc_le32(hdr + 4) != ADHOC_CPU_TYPE_ARM64) {
     return false;
   }
@@ -1920,7 +1958,6 @@ static inline bool adhoc_slice_links_dylib(const uint8_t* hdr, size_t len, const
   uint32_t sizeofcmds = adhoc_le32(hdr + 20);
   uint64_t cmds_end = 32u + (uint64_t)sizeofcmds;
   if (cmds_end > len) return false;
-  size_t needle_len = strlen(needle);
   uint64_t off = 32u;
   for (uint32_t i = 0; i < ncmds; ++i) {
     if (off + 8u > cmds_end) return false;
@@ -1937,21 +1974,17 @@ static inline bool adhoc_slice_links_dylib(const uint8_t* hdr, size_t len, const
           size_t avail = (size_t)(cmdsize - name_off);
           const char* nul = (const char*)memchr(s, '\0', avail);
           size_t slen = nul ? (size_t)(nul - s) : avail;
-          if (slen >= needle_len) {
-            for (size_t j = 0; j + needle_len <= slen; ++j) {
-              if (memcmp(s + j, needle, needle_len) == 0) return true;
-            }
-          }
+          if (slen > 0 && !adhoc_dylib_list_push(out, s, slen)) return false;
         }
       }
     }
     off += cmdsize;
   }
-  return false;
+  return true;
 }
 
-static inline bool adhoc_fd_slice_links_dylib(int fd, uint64_t slice_off, uint64_t slice_len,
-                                              const char* needle) {
+static inline bool adhoc_fd_slice_collect_dylibs(int fd, uint64_t slice_off, uint64_t slice_len,
+                                                 AdhocDylibList* out) {
   if (slice_len < 32u) return false;
   uint8_t mh[32];
   if (pread(fd, mh, sizeof mh, (off_t)slice_off) != (ssize_t)sizeof mh) return false;
@@ -1964,7 +1997,6 @@ static inline bool adhoc_fd_slice_links_dylib(int fd, uint64_t slice_off, uint64
   uint8_t* buf = (uint8_t*)malloc((size_t)total);
   if (!buf) return false;
   memcpy(buf, mh, sizeof mh);
-  bool found = false;
   size_t done = 0;
   while (done < sizeofcmds) {
     ssize_t n = pread(fd, buf + 32u + done, sizeofcmds - done, (off_t)(slice_off + 32u + done));
@@ -1979,38 +2011,42 @@ static inline bool adhoc_fd_slice_links_dylib(int fd, uint64_t slice_off, uint64
     }
     done += (size_t)n;
   }
-  found = adhoc_slice_links_dylib(buf, (size_t)total, needle);
+  bool ok = adhoc_slice_collect_dylibs(buf, (size_t)total, out);
   free(buf);
-  return found;
+  return ok;
 }
 
-// Inspects the Mach-O load commands of `path` (thin or fat arm64) without reading the full
-// binary and returns true if any arm64 slice loads a dylib matching `needle`.
-static inline bool adhoc_macho_links_dylib(const char* path, const char* needle) {
-  if (!path || !needle || !needle[0]) return false;
+// Reads the arm64 load-command dylib install names of `path` (thin or fat) in a single pass.
+// Non-Mach-O files are rejected after inspecting the first 8 bytes and return false.
+static inline bool adhoc_macho_read_dylibs(const char* path, AdhocDylibList* out) {
+  if (!out) return false;
+  out->names = NULL;
+  out->count = 0;
+  out->cap = 0;
+  if (!path) return false;
   struct stat st;
   if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) return false;
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   uint8_t head[8];
-  bool found = false;
+  bool ok = false;
   if (pread(fd, head, sizeof head, 0) == (ssize_t)sizeof head) {
     uint64_t fsize = (uint64_t)st.st_size;
     if (adhoc_le32(head) == ADHOC_MH_MAGIC_64) {
-      found = adhoc_fd_slice_links_dylib(fd, 0, fsize, needle);
+      ok = adhoc_fd_slice_collect_dylibs(fd, 0, fsize, out);
     } else if (adhoc_be32(head) == ADHOC_FAT_MAGIC_BE) {
       uint32_t nfat = adhoc_be32(head + 4);
       if (nfat > 0 && nfat <= 32u && 8u + (uint64_t)nfat * 20u <= fsize) {
         uint8_t archs[32 * 20];
         size_t alen = (size_t)nfat * 20u;
         if (pread(fd, archs, alen, 8) == (ssize_t)alen) {
-          for (uint32_t i = 0; i < nfat && !found; ++i) {
+          for (uint32_t i = 0; i < nfat; ++i) {
             const uint8_t* a = archs + (size_t)i * 20u;
             uint32_t cputype = adhoc_be32(a + 0);
             uint32_t soff = adhoc_be32(a + 8);
             uint32_t ssz = adhoc_be32(a + 12);
             if (cputype == ADHOC_CPU_TYPE_ARM64 && soff <= fsize && ssz <= fsize - soff) {
-              found = adhoc_fd_slice_links_dylib(fd, soff, ssz, needle);
+              if (adhoc_fd_slice_collect_dylibs(fd, soff, ssz, out)) ok = true;
             }
           }
         }
@@ -2018,56 +2054,219 @@ static inline bool adhoc_macho_links_dylib(const char* path, const char* needle)
     }
   }
   close(fd);
+  if (!ok) adhoc_dylib_list_free(out);
+  return ok;
+}
+
+// Inspects the Mach-O load commands of `path` (thin or fat arm64) without reading the full
+// binary and returns true if any arm64 slice loads a dylib matching `needle`.
+static inline bool adhoc_macho_links_dylib(const char* path, const char* needle) {
+  if (!path || !needle || !needle[0]) return false;
+  AdhocDylibList dylibs;
+  if (!adhoc_macho_read_dylibs(path, &dylibs)) return false;
+  bool found = adhoc_dylib_list_contains(&dylibs, needle);
+  adhoc_dylib_list_free(&dylibs);
   return found;
+}
+
+typedef struct AdhocFrameworkEntry {
+  char* needle;
+  AdhocDylibList dylibs;
+  bool links_cloudkit;
+} AdhocFrameworkEntry;
+
+typedef struct AdhocFrameworkScan {
+  AdhocFrameworkEntry* items;
+  size_t count;
+  size_t cap;
+} AdhocFrameworkScan;
+
+static inline void adhoc_fw_scan_free(AdhocFrameworkScan* scan) {
+  if (!scan) return;
+  for (size_t i = 0; i < scan->count; ++i) {
+    free(scan->items[i].needle);
+    adhoc_dylib_list_free(&scan->items[i].dylibs);
+  }
+  free(scan->items);
+  scan->items = NULL;
+  scan->count = 0;
+  scan->cap = 0;
+}
+
+static inline bool adhoc_fw_scan_push(AdhocFrameworkScan* scan, const char* needle,
+                                      AdhocDylibList* dylibs, bool links_cloudkit) {
+  if (!scan) return false;
+  if (scan->count == scan->cap) {
+    size_t ncap = scan->cap ? scan->cap * 2u : 16u;
+    AdhocFrameworkEntry* nitems =
+        (AdhocFrameworkEntry*)realloc(scan->items, ncap * sizeof(AdhocFrameworkEntry));
+    if (!nitems) return false;
+    scan->items = nitems;
+    scan->cap = ncap;
+  }
+  char* ncopy = NULL;
+  if (needle && needle[0]) {
+    size_t nlen = strlen(needle);
+    ncopy = (char*)malloc(nlen + 1u);
+    if (!ncopy) return false;
+    memcpy(ncopy, needle, nlen + 1u);
+  }
+  AdhocFrameworkEntry* e = &scan->items[scan->count++];
+  e->needle = ncopy;
+  e->dylibs = *dylibs;
+  e->links_cloudkit = links_cloudkit;
+  dylibs->names = NULL;
+  dylibs->count = 0;
+  dylibs->cap = 0;
+  return true;
+}
+
+// Reads `path` once and appends it to `scan` if it is an arm64 Mach-O. Non-Mach-O resource
+// files are discarded immediately and return false.
+static inline bool adhoc_fw_scan_add(AdhocFrameworkScan* scan, const char* path,
+                                     const char* needle) {
+  if (!scan || !path) return false;
+  AdhocDylibList dylibs;
+  if (!adhoc_macho_read_dylibs(path, &dylibs)) return false;
+  bool ck = adhoc_dylib_list_contains(&dylibs, "/CloudKit.framework/");
+  if (!adhoc_fw_scan_push(scan, needle, &dylibs, ck)) {
+    adhoc_dylib_list_free(&dylibs);
+    return false;
+  }
+  return true;
+}
+
+static inline bool adhoc_binary_needs_cloudkit_scans(const AdhocDylibList* exe_dylibs,
+                                                     const AdhocFrameworkScan* shared_scan,
+                                                     const AdhocFrameworkScan* local_scan) {
+  size_t shared_n = shared_scan ? shared_scan->count : 0;
+  size_t local_n = local_scan ? local_scan->count : 0;
+  size_t total = shared_n + local_n;
+  if (!exe_dylibs || total == 0) return false;
+  bool* ck = (bool*)calloc(total, sizeof(bool));
+  size_t* queue = (size_t*)malloc(total * sizeof(size_t));
+  if (!ck || !queue) {
+    free(ck);
+    free(queue);
+    return false;
+  }
+  size_t qhead = 0, qtail = 0;
+  bool result = false;
+  for (size_t i = 0; i < total; ++i) {
+    const AdhocFrameworkEntry* e =
+        i < shared_n ? &shared_scan->items[i] : &local_scan->items[i - shared_n];
+    if (!e->links_cloudkit) continue;
+    if (i >= shared_n || (e->needle && adhoc_dylib_list_contains(exe_dylibs, e->needle))) {
+      result = true;
+      break;
+    }
+    ck[i] = true;
+    queue[qtail++] = i;
+  }
+  while (!result && qhead < qtail) {
+    size_t u = queue[qhead++];
+    const AdhocFrameworkEntry* ue =
+        u < shared_n ? &shared_scan->items[u] : &local_scan->items[u - shared_n];
+    if (!ue->needle || !ue->needle[0]) continue;
+    for (size_t v = 0; v < total; ++v) {
+      if (ck[v]) continue;
+      const AdhocFrameworkEntry* ve =
+          v < shared_n ? &shared_scan->items[v] : &local_scan->items[v - shared_n];
+      if (!adhoc_dylib_list_contains(&ve->dylibs, ue->needle)) continue;
+      if (v >= shared_n || (ve->needle && adhoc_dylib_list_contains(exe_dylibs, ve->needle))) {
+        result = true;
+        break;
+      }
+      ck[v] = true;
+      queue[qtail++] = v;
+    }
+  }
+  free(ck);
+  free(queue);
+  return result;
+}
+
+// Cached CloudKit check for an app extension (or app) reusing an already-parsed
+// `shared_scan` of the containing app's Frameworks/ directory.
+static inline bool adhoc_binary_needs_cloudkit_cached(const char* exe_path,
+                                                      const AdhocFrameworkScan* shared_scan,
+                                                      const char* const* local_paths,
+                                                      const char* const* local_needles,
+                                                      size_t local_count) {
+  if (!exe_path) return false;
+  AdhocDylibList exe_dylibs;
+  if (!adhoc_macho_read_dylibs(exe_path, &exe_dylibs)) return false;
+  if (adhoc_dylib_list_contains(&exe_dylibs, "/CloudKit.framework/")) {
+    adhoc_dylib_list_free(&exe_dylibs);
+    return true;
+  }
+  AdhocFrameworkScan local_scan = {NULL, 0, 0};
+  if (local_paths && local_needles) {
+    for (size_t i = 0; i < local_count; ++i) {
+      if (!local_paths[i]) continue;
+      AdhocDylibList dylibs;
+      if (!adhoc_macho_read_dylibs(local_paths[i], &dylibs)) continue;
+      if (adhoc_dylib_list_contains(&dylibs, "/CloudKit.framework/")) {
+        adhoc_dylib_list_free(&dylibs);
+        adhoc_fw_scan_free(&local_scan);
+        adhoc_dylib_list_free(&exe_dylibs);
+        return true;
+      }
+      if (!adhoc_fw_scan_push(&local_scan, local_needles[i], &dylibs, false)) {
+        adhoc_dylib_list_free(&dylibs);
+      }
+    }
+  }
+  bool result = adhoc_binary_needs_cloudkit_scans(&exe_dylibs, shared_scan, &local_scan);
+  adhoc_fw_scan_free(&local_scan);
+  adhoc_dylib_list_free(&exe_dylibs);
+  return result;
 }
 
 // Determines whether an app or extension executable `exe_path` needs CloudKit entitlements,
 // accounting for direct CloudKit linkage, embedded frameworks inside its own bundle
 // (`fw_local[i] == true`), and shared frameworks loaded from the containing app
 // (`fw_local[i] == false`), including transitive framework-to-framework dependencies.
+// Each Mach-O candidate is read at most once, non-Mach-O resources are discarded on their
+// header bytes, and direct local-framework CloudKit linkage returns immediately.
 static inline bool adhoc_binary_needs_cloudkit(const char* exe_path, const char* const* fw_paths,
                                                const char* const* fw_needles, const bool* fw_local,
                                                size_t fw_count) {
   if (!exe_path) return false;
-  if (adhoc_macho_links_dylib(exe_path, "/CloudKit.framework/")) return true;
-  if (!fw_paths || !fw_needles || !fw_local || fw_count == 0) return false;
-  bool* ck = (bool*)calloc(fw_count, sizeof(bool));
-  if (!ck) return false;
-  bool any_ck = false;
+  AdhocDylibList exe_dylibs;
+  if (!adhoc_macho_read_dylibs(exe_path, &exe_dylibs)) return false;
+  if (adhoc_dylib_list_contains(&exe_dylibs, "/CloudKit.framework/")) {
+    adhoc_dylib_list_free(&exe_dylibs);
+    return true;
+  }
+  if (!fw_paths || !fw_needles || !fw_local || fw_count == 0) {
+    adhoc_dylib_list_free(&exe_dylibs);
+    return false;
+  }
+  AdhocFrameworkScan local_scan = {NULL, 0, 0};
   for (size_t i = 0; i < fw_count; ++i) {
-    if (fw_paths[i] && adhoc_macho_links_dylib(fw_paths[i], "/CloudKit.framework/")) {
-      ck[i] = true;
-      any_ck = true;
+    if (!fw_local[i] || !fw_paths[i]) continue;
+    AdhocDylibList dylibs;
+    if (!adhoc_macho_read_dylibs(fw_paths[i], &dylibs)) continue;
+    if (adhoc_dylib_list_contains(&dylibs, "/CloudKit.framework/")) {
+      adhoc_dylib_list_free(&dylibs);
+      adhoc_fw_scan_free(&local_scan);
+      adhoc_dylib_list_free(&exe_dylibs);
+      return true;
+    }
+    if (!adhoc_fw_scan_push(&local_scan, fw_needles[i], &dylibs, false)) {
+      adhoc_dylib_list_free(&dylibs);
     }
   }
-  bool changed = any_ck;
-  while (changed) {
-    changed = false;
-    for (size_t i = 0; i < fw_count; ++i) {
-      if (ck[i] || !fw_paths[i]) continue;
-      for (size_t j = 0; j < fw_count; ++j) {
-        if (!ck[j] || !fw_needles[j] || !fw_needles[j][0]) continue;
-        if (adhoc_macho_links_dylib(fw_paths[i], fw_needles[j])) {
-          ck[i] = true;
-          changed = true;
-          break;
-        }
-      }
-    }
-  }
-  bool result = false;
+  AdhocFrameworkScan shared_scan = {NULL, 0, 0};
   for (size_t i = 0; i < fw_count; ++i) {
-    if (!ck[i]) continue;
-    if (fw_local[i]) {
-      result = true;
-      break;
-    }
-    if (fw_needles[i] && fw_needles[i][0] && adhoc_macho_links_dylib(exe_path, fw_needles[i])) {
-      result = true;
-      break;
-    }
+    if (fw_local[i] || !fw_paths[i]) continue;
+    adhoc_fw_scan_add(&shared_scan, fw_paths[i], fw_needles[i]);
   }
-  free(ck);
+  bool result = adhoc_binary_needs_cloudkit_scans(&exe_dylibs, &shared_scan, &local_scan);
+  adhoc_fw_scan_free(&shared_scan);
+  adhoc_fw_scan_free(&local_scan);
+  adhoc_dylib_list_free(&exe_dylibs);
   return result;
 }
 

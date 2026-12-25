@@ -378,57 +378,69 @@ static NSString* frameworkNeedleForRel(NSString* relUnderFrameworks) {
   return nil;
 }
 
-static BOOL binaryNeedsCloudKit(NSString* exePath, NSString* bundleDir, BOOL isAppex,
-                                NSString* appDir, NSArray<NSString*>* appEntries) {
-  if (adhoc_macho_links_dylib(exePath.fileSystemRepresentation, "/CloudKit.framework/")) return YES;
-  if (!appDir || !appEntries.count) return NO;
-  NSString* bundlePrefix = @"";
-  if (isAppex) {
-    NSString* appSlash = [appDir hasSuffix:@"/"] ? appDir : [appDir stringByAppendingString:@"/"];
-    if ([bundleDir hasPrefix:appSlash]) {
-      bundlePrefix = [[bundleDir substringFromIndex:appSlash.length] stringByAppendingString:@"/"];
-    }
-  }
-  NSString* localFwPrefix = [bundlePrefix stringByAppendingString:@"Frameworks/"];
-  NSMutableArray<NSString*>* paths = [NSMutableArray array];
-  NSMutableArray<NSString*>* needles = [NSMutableArray array];
-  NSMutableArray<NSNumber*>* locals = [NSMutableArray array];
+static void ensureSharedFwScan(NSString* appDir, NSArray<NSString*>* appEntries,
+                               AdhocFrameworkScan* sharedScan, BOOL* sharedScanned) {
+  if (!sharedScan || !sharedScanned || *sharedScanned) return;
+  *sharedScanned = YES;
+  if (!appDir || !appEntries.count) return;
   for (NSString* rel in appEntries) {
-    BOOL isLocal = [rel hasPrefix:localFwPrefix];
-    BOOL isShared = isAppex && !isLocal && [rel hasPrefix:@"Frameworks/"];
-    if (!isLocal && !isShared) continue;
-    NSString* sub = isLocal ? [rel substringFromIndex:localFwPrefix.length]
-                            : [rel substringFromIndex:11 /* strlen("Frameworks/") */];
+    if (![rel hasPrefix:@"Frameworks/"]) continue;
+    NSString* sub = [rel substringFromIndex:11 /* strlen("Frameworks/") */];
     NSString* needle = frameworkNeedleForRel(sub);
     if (!needle) continue;
     NSString* full = [appDir stringByAppendingPathComponent:rel];
-    struct stat st;
-    if (lstat(full.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-    [paths addObject:full];
-    [needles addObject:needle];
-    [locals addObject:@(isLocal)];
+    adhoc_fw_scan_add(sharedScan, full.fileSystemRepresentation, needle.UTF8String);
+  }
+}
+
+static BOOL binaryNeedsCloudKit(NSString* exePath, NSString* bundleDir, BOOL isAppex,
+                                NSString* appDir, NSArray<NSString*>* appEntries,
+                                AdhocFrameworkScan* sharedScan, BOOL* sharedScanned) {
+  if (adhoc_macho_links_dylib(exePath.fileSystemRepresentation, "/CloudKit.framework/")) return YES;
+  if (!appDir || !appEntries.count) return NO;
+  ensureSharedFwScan(appDir, appEntries, sharedScan, sharedScanned);
+  if (!isAppex) {
+    if (!sharedScan) return NO;
+    for (size_t i = 0; i < sharedScan->count; ++i) {
+      if (sharedScan->items[i].links_cloudkit) return YES;
+    }
+    return NO;
+  }
+  NSString* appSlash = [appDir hasSuffix:@"/"] ? appDir : [appDir stringByAppendingString:@"/"];
+  NSString* localFwPrefix = nil;
+  if ([bundleDir hasPrefix:appSlash]) {
+    localFwPrefix =
+        [[[bundleDir substringFromIndex:appSlash.length] stringByAppendingString:@"/"]
+            stringByAppendingString:@"Frameworks/"];
+  }
+  NSMutableArray<NSString*>* paths = [NSMutableArray array];
+  NSMutableArray<NSString*>* needles = [NSMutableArray array];
+  if (localFwPrefix) {
+    for (NSString* rel in appEntries) {
+      if (![rel hasPrefix:localFwPrefix]) continue;
+      NSString* sub = [rel substringFromIndex:localFwPrefix.length];
+      NSString* needle = frameworkNeedleForRel(sub);
+      if (!needle) continue;
+      [paths addObject:[appDir stringByAppendingPathComponent:rel]];
+      [needles addObject:needle];
+    }
   }
   NSUInteger count = paths.count;
-  if (count == 0) return NO;
-  const char** cPaths = calloc(count, sizeof(const char*));
-  const char** cNeedles = calloc(count, sizeof(const char*));
-  bool* cLocals = calloc(count, sizeof(bool));
-  if (!cPaths || !cNeedles || !cLocals) {
+  const char** cPaths = count ? calloc(count, sizeof(const char*)) : NULL;
+  const char** cNeedles = count ? calloc(count, sizeof(const char*)) : NULL;
+  if (count && (!cPaths || !cNeedles)) {
     free(cPaths);
     free(cNeedles);
-    free(cLocals);
     return NO;
   }
   for (NSUInteger i = 0; i < count; ++i) {
     cPaths[i] = paths[i].fileSystemRepresentation;
     cNeedles[i] = needles[i].UTF8String;
-    cLocals[i] = locals[i].boolValue;
   }
-  BOOL needed = adhoc_binary_needs_cloudkit(exePath.fileSystemRepresentation, cPaths, cNeedles,
-                                            cLocals, count);
+  BOOL needed = adhoc_binary_needs_cloudkit_cached(exePath.fileSystemRepresentation, sharedScan,
+                                                   cPaths, cNeedles, count);
   free(cPaths);
   free(cNeedles);
-  free(cLocals);
   return needed;
 }
 
@@ -440,7 +452,8 @@ static BOOL binaryNeedsCloudKit(NSString* exePath, NSString* bundleDir, BOOL isA
 // frameworks link CloudKit.framework, which otherwise aborts unsigned apps on launch).
 static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSString*, id>* cache,
                                        BOOL allowResign, NSString* appDir,
-                                       NSArray<NSString*>* appEntries) {
+                                       NSArray<NSString*>* appEntries,
+                                       AdhocFrameworkScan* sharedScan, BOOL* sharedScanned) {
   NSString* dir = path.stringByDeletingLastPathComponent;
   NSDictionary* info = bundleInfo(dir, cache);
   NSString* ident = info ? info[@"CFBundleIdentifier"] : path.lastPathComponent;
@@ -450,7 +463,8 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   BOOL main = [exe isKindOfClass:NSString.class] && [exe isEqualToString:path.lastPathComponent] &&
               (isApp || isAppex);
   BOOL cloudkit = main && allowResign &&
-                  binaryNeedsCloudKit(path, dir, isAppex, appDir, appEntries);
+                  binaryNeedsCloudKit(path, dir, isAppex, appDir, appEntries,
+                                      sharedScan, sharedScanned);
   struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign};
   uint8_t *xml = NULL, *der = NULL;
   if (main && !adhoc_app_entitlements_full(kSideloadTeam, ident.UTF8String, NULL, cloudkit,
@@ -674,11 +688,14 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
   // kernel/bsd.cpp's folder_provider() and GuestFiles.differs() compare the bundled Assistant's
   // binaries byte-for-byte with the APK copy, so keep existing signatures intact for it.
   BOOL allowResign = ![bundleID isEqual:@"dev.idroid.install"];
+  AdhocFrameworkScan sharedFwScan = {NULL, 0, 0};
+  BOOL sharedFwScanned = NO;
   for (NSString* rel in entries) {
     @autoreleasepool {
       NSString* full = [app stringByAppendingPathComponent:rel];
       chmod(full.fileSystemRepresentation, 0755);
-      enum AdhocSignResult sr = signBinary(full, infoCache, allowResign, app, entries);
+      enum AdhocSignResult sr =
+          signBinary(full, infoCache, allowResign, app, entries, &sharedFwScan, &sharedFwScanned);
       if (sr == ADHOC_SIGN_SIGNED) {
         ++signedCount;
       } else if (sr == ADHOC_SIGN_ERROR) {
@@ -688,6 +705,7 @@ static NSString* installEntry(NSString* entry, NSString** name, NSString** insta
       }
     }
   }
+  adhoc_fw_scan_free(&sharedFwScan);
   if (signError) return signError;
   if (signedCount > 0) NSLog(@"%@: ad-hoc signed %u unsigned Mach-O binaries", bundleID, signedCount);
 
@@ -728,7 +746,7 @@ static void ensureManagedHelpers(void) {
   if (!realDirectory(@"/private/var/jb")) return;
   NSMutableDictionary<NSString*, id>* cache = [NSMutableDictionary dictionary];
   JBSignBinary signFn = ^enum AdhocSignResult(NSString* p, NSMutableDictionary<NSString*, id>* c) {
-    return signBinary(p, c, NO, nil, nil);
+    return signBinary(p, c, NO, nil, nil, NULL, NULL);
   };
   static NSString* const kHelpers[] = {
       @"/private/var/jb/usr/bin/sbreload",
@@ -777,7 +795,7 @@ static void registerJBApps(void) {
         return b;
       },
       ^enum AdhocSignResult(NSString* binaryPath, NSMutableDictionary<NSString*, id>* infoCache) {
-        return signBinary(binaryPath, infoCache, NO, nil, nil);
+        return signBinary(binaryPath, infoCache, NO, nil, nil, NULL, NULL);
       },
       rebuildRegistration,
       ^BOOL(NSString* bundleID, NSString* expectedPath, NSDictionary* info) {

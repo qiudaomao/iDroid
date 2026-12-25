@@ -1258,6 +1258,41 @@ int main() {
     check(adhoc_binary_needs_cloudkit(ext_unrelated.c_str(), local_paths, local_needles, local_locals, 1),
           "7: extension with CloudKit framework inside its own appex Frameworks/ detected");
 
+    // Non-Mach-O resources in Frameworks/ are discarded immediately by adhoc_fw_scan_add, and
+    // a single cached shared scan serves multiple extensions without re-reading disk.
+    std::string res_file = std::string(dir) + "/Info.plist";
+    static const char kPlistRes[] = "<?xml version=\"1.0\"?><plist><dict/></plist>\n";
+    check(write_file(res_file, reinterpret_cast<const uint8_t*>(kPlistRes), strlen(kPlistRes)),
+          "7: write non-Mach-O resource file");
+    AdhocFrameworkScan cached_shared = {nullptr, 0, 0};
+    check(!adhoc_fw_scan_add(&cached_shared, res_file.c_str(), "/FatCloudKit.framework/"),
+          "7: non-Mach-O resource discarded from framework scan");
+    check(cached_shared.count == 0, "7: scan holds zero entries after non-Mach-O resource");
+    check(adhoc_fw_scan_add(&cached_shared, fat_ck.c_str(), "/FatCloudKit.framework/"),
+          "7: Mach-O CloudKit framework added to scan");
+    check(adhoc_fw_scan_add(&cached_shared, shared_fw.c_str(), "/SharedWrapper.framework/"),
+          "7: transitive Mach-O framework added to scan");
+    check(cached_shared.count == 2, "7: scan holds only the 2 Mach-O frameworks");
+
+    // Local framework inside an appex that transitively links a shared CloudKit framework.
+    std::string local_wrap = std::string(dir) + "/LocalWrap";
+    auto raw_local_wrap = make_macho(ADHOC_CPU_TYPE_ARM64, ADHOC_MH_DYLIB, 0x8000, 0x100);
+    append_load_dylib(&raw_local_wrap, ADHOC_LC_LOAD_DYLIB, "@rpath/SharedWrapper.framework/SharedWrapper");
+    check(write_file(local_wrap, raw_local_wrap.data(), raw_local_wrap.size()),
+          "7: write local wrapper linking shared transitive CloudKit framework");
+
+    check(adhoc_binary_needs_cloudkit_cached(ext_via_shared.c_str(), &cached_shared, nullptr, nullptr, 0),
+          "7: cached shared scan detects extension via transitive shared CloudKit framework");
+    check(!adhoc_binary_needs_cloudkit_cached(ext_unrelated.c_str(), &cached_shared, nullptr, nullptr, 0),
+          "7: cached shared scan keeps unrelated extension free of CloudKit");
+    const char* lw_paths[] = {res_file.c_str(), local_wrap.c_str()};
+    const char* lw_needles[] = {"/Info.plist", "/LocalWrap.framework/"};
+    check(adhoc_binary_needs_cloudkit_cached(ext_unrelated.c_str(), &cached_shared, lw_paths, lw_needles, 2),
+          "7: cached scan detects appex local framework transitively linking shared CloudKit");
+    adhoc_fw_scan_free(&cached_shared);
+
+    unlink(local_wrap.c_str());
+    unlink(res_file.c_str());
     unlink(ext_unrelated.c_str());
     unlink(ext_via_shared.c_str());
     unlink(shared_fw.c_str());
