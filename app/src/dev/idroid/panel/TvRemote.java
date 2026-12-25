@@ -273,8 +273,9 @@ final class TvRemote {
             case MotionEvent.ACTION_MOVE:
                 if (heldKey != 0 || homeArmed) break;
                 if (tracking) {
-                    updatePosition(px, py);
-                    if (touchSink != null) touchSink.onTouch(timeNs, MOVE_PHASE, curX, curY);
+                    if (updatePosition(px, py) && touchSink != null) {
+                        touchSink.onTouch(timeNs, MOVE_PHASE, curX, curY);
+                    }
                 } else if (maxPointers >= 2) {
                     checkMultiMove(pointerId, px, py);
                 }
@@ -319,9 +320,20 @@ final class TvRemote {
                     maxPointers = 0;
                     multiLifting = false;
                     downCount = 0;
-                    updatePosition(px, py);
-                    if (touchSink != null) touchSink.onTouch(timeNs, UP_PHASE, curX, curY);
-                    if (!moved) return SELECT;
+                    if (!moved) {
+                        // Only treat as a swipe/flick if the lift itself crossed slop; otherwise
+                        // cancel the stationary contact at (0.5, 0.5) so fingertip peel-off
+                        // jitter on lift never imparts upward flick velocity before Select.
+                        if (updatePosition(px, py)) {
+                            if (touchSink != null) touchSink.onTouch(timeNs, UP_PHASE, curX, curY);
+                        } else {
+                            if (touchSink != null) touchSink.onTouch(timeNs, CANCEL_PHASE, 0.5f, 0.5f);
+                            return SELECT;
+                        }
+                    } else {
+                        // Release at the last MOVE position to ignore capacitive peel-off spikes on UP.
+                        if (touchSink != null) touchSink.onTouch(timeNs, UP_PHASE, curX, curY);
+                    }
                 } else if (maxPointers >= 2) {
                     checkMultiMove(pointerId, px, py);
                     int fingers = maxPointers;
@@ -403,11 +415,16 @@ final class TvRemote {
         }
     }
 
-    private void updatePosition(float px, float py) {
+    /** Updates position once movement exceeds touch slop; returns true once dragging is active. */
+    private boolean updatePosition(float px, float py) {
         float dx = px - downX, dy = py - downY;
-        if (Math.max(Math.abs(dx), Math.abs(dy)) > slop) moved = true;
+        if (!moved) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) <= slop) return false;
+            moved = true;
+        }
         curX = clamp(0.5f + dx / spanPx);
         curY = clamp(0.5f + dy / spanPx);
+        return true;
     }
 
     private static float clamp(float v) {

@@ -182,12 +182,18 @@ public final class TvRemoteTest {
             check(samples.get(1).phase, TvRemote.CANCEL_PHASE);
         }
 
-        // Short single-finger tap within slop sends UP + Select pulse.
+        // Short single-finger tap with sub-slop lift jitter suppresses MOVE, cancels the touch at
+        // (0.5, 0.5) so no flick velocity is imparted on lift, and sends Select.
         samples.clear();
         keys.clear();
         remote.touch(MotionEvent.ACTION_DOWN, 60, 0, 1, 12, 12, 0, 500, sink, keySink);
-        check(remote.touch(MotionEvent.ACTION_UP, 61, 0, 1, 20, 12, 120, 500, sink, keySink), TvRemote.SELECT);
-        check(samples.get(1).phase, TvRemote.UP_PHASE);
+        check(remote.touch(MotionEvent.ACTION_MOVE, 60_500_000L, 0, 1, 12, 6, 50, 500, sink, keySink), 0);
+        check(samples.size(), 1);
+        check(remote.touch(MotionEvent.ACTION_UP, 61, 0, 1, 12, 4, 120, 500, sink, keySink), TvRemote.SELECT);
+        check(samples.size(), 2);
+        check(samples.get(1).phase, TvRemote.CANCEL_PHASE);
+        checkNear(samples.get(1).x, 0.5f);
+        checkNear(samples.get(1).y, 0.5f);
         check(keys.size(), 0);
 
         // Single-finger hold engages continuous Select down (cancelling touch) and releases on UP.
