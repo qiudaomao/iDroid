@@ -534,25 +534,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private int displayQuarterTurns(int width, int height) {
-        int q = 0;
-        if (!watch && !mac && !homeView && remote == null && !portraitLocked) {
-            Display d = getDisplay();
-            int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
-            q = rot & 3;
-            boolean naturalLandscape = false;
-            if (d != null) {
-                Display.Mode mode = d.getMode();
-                if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
-                    naturalLandscape = mode.getPhysicalWidth() > mode.getPhysicalHeight();
-                } else if (width > 0 && height > 0) {
-                    naturalLandscape = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
-                            ? (width > height)
-                            : (height > width);
-                }
-            }
-            if (naturalLandscape) q = (q + 1) & 3;
-        }
-        return q;
+        if (watch || mac || homeView || remote != null || portraitLocked) return 0;
+        Display d = getDisplay();
+        int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
+        Display.Mode mode = d != null ? d.getMode() : null;
+        int physW = mode != null ? mode.getPhysicalWidth() : 0;
+        int physH = mode != null ? mode.getPhysicalHeight() : 0;
+        return PhoneDisplay.displayQuarterTurns(rot, physW, physH, width, height, false);
     }
 
     // ---- drawing ----

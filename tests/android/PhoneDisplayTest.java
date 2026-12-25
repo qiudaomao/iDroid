@@ -5,6 +5,7 @@ public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
         cameraHole();
         navigationBar();
+        displayQuarterTurns();
         // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
         // With a portrait surface those edges must both fit inside its 1080 pixels.
         float shortAxis = PhoneDisplay.surfaceScale(2400, 1080);
@@ -297,5 +298,46 @@ public final class PhoneDisplayTest {
                 || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1600, 2400, 764, 30, 836, 102) != null
                 || PhoneDisplay.cameraHole(1170, 2532, 3, 0, 0, 1812, 2176, 870, 30, 942, 102) != null)
             throw new AssertionError("no camera hole to line up with");
+    }
+
+    private static void displayQuarterTurns() {
+        // Portrait-natural tablet (1680 x 2520) rotated to landscape: fullscreen follows rotation,
+        // while a portrait freeform/split window (961 x 1709) stays upright (0) instead of 90 deg.
+        if (PhoneDisplay.displayQuarterTurns(0, 1680, 2520, 1680, 2520, false) != 0
+                || PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 2520, 1680, false) != 1
+                || PhoneDisplay.displayQuarterTurns(2, 1680, 2520, 1680, 2520, false) != 2
+                || PhoneDisplay.displayQuarterTurns(3, 1680, 2520, 2520, 1680, false) != 3)
+            throw new AssertionError("portrait-natural fullscreen turns");
+        if (PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 961, 1709, false) != 0
+                || PhoneDisplay.displayQuarterTurns(3, 1680, 2520, 961, 1709, false) != 0
+                || PhoneDisplay.displayQuarterTurns(2, 1680, 2520, 961, 1709, false) != 2
+                || PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 1600, 960, false) != 1)
+            throw new AssertionError("portrait-natural multi-window turns");
+
+        // Landscape-natural tablet (2560 x 1600): fullscreen adjusts by +1, while a portrait
+        // floating/split window stays upright (0) when the display itself is landscape.
+        if (PhoneDisplay.displayQuarterTurns(0, 2560, 1600, 2560, 1600, false) != 1
+                || PhoneDisplay.displayQuarterTurns(2, 2560, 1600, 2560, 1600, false) != 3
+                || PhoneDisplay.displayQuarterTurns(3, 2560, 1600, 1600, 2560, false) != 0
+                || PhoneDisplay.displayQuarterTurns(1, 2560, 1600, 1600, 2560, false) != 2)
+            throw new AssertionError("landscape-natural fullscreen turns");
+        if (PhoneDisplay.displayQuarterTurns(0, 2560, 1600, 961, 1709, false) != 0
+                || PhoneDisplay.displayQuarterTurns(2, 2560, 1600, 961, 1709, false) != 0
+                || PhoneDisplay.displayQuarterTurns(0, 2560, 1600, 1600, 960, false) != 1)
+            throw new AssertionError("landscape-natural multi-window turns");
+
+        // Missing Display.Mode physical size fallback: portrait floating window at ROTATION_90/270
+        // must stay upright (0), not invert to 180 deg.
+        if (PhoneDisplay.displayQuarterTurns(1, 0, 0, 961, 1709, false) != 0
+                || PhoneDisplay.displayQuarterTurns(3, 0, 0, 961, 1709, false) != 0
+                || PhoneDisplay.displayQuarterTurns(2, 0, 0, 961, 1709, false) != 2
+                || PhoneDisplay.displayQuarterTurns(1, 0, 0, 2520, 1680, false) != 1
+                || PhoneDisplay.displayQuarterTurns(0, 0, 0, 2560, 1600, false) != 1)
+            throw new AssertionError("fallback display turns");
+
+        // Portrait lock always stays upright regardless of display/window shape.
+        if (PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 2520, 1680, true) != 0
+                || PhoneDisplay.displayQuarterTurns(0, 2560, 1600, 2560, 1600, true) != 0)
+            throw new AssertionError("portraitLocked turns");
     }
 }

@@ -155,6 +155,44 @@ final class PhoneDisplay {
         return view > 0 && surface > 0 && view != surface ? (float) surface / view : 1f;
     }
 
+    /**
+     * Quarter-turns (0..3) to rotate the guest panel relative to the Android view.
+     *
+     * <p>Follows the physical display's rotation (adjusted by +1 on landscape-natural displays)
+     * unless portrait-locked. When a multi-window, freeform, or portrait-letterboxed view is
+     * taller than wide (`viewWidth < viewHeight`) on a display rotated to landscape, returns 0
+     * (upright portrait) instead of turning the guest 90 degrees sideways inside the portrait
+     * window.
+     */
+    static int displayQuarterTurns(int displayRotation, int physicalWidth, int physicalHeight,
+                                   int viewWidth, int viewHeight, boolean portraitLocked) {
+        if (portraitLocked) return 0;
+        int rot = displayRotation & 3;
+        boolean hasPhysical = physicalWidth > 0 && physicalHeight > 0;
+        if (viewWidth > 0 && viewHeight > 0 && viewWidth < viewHeight) {
+            if (hasPhysical) {
+                boolean naturalLandscape = physicalWidth > physicalHeight;
+                int q = naturalLandscape ? ((rot + 1) & 3) : rot;
+                return (q & 1) != 0 ? 0 : q;
+            }
+            // Without physical dimensions we cannot distinguish a landscape-natural screen at
+            // 90/270 deg from a portrait floating window on a landscape-rotated screen; keep
+            // 180-deg upside-down portrait and stay upright otherwise.
+            return rot == 2 ? 2 : 0;
+        }
+        int q = rot;
+        boolean naturalLandscape = false;
+        if (hasPhysical) {
+            naturalLandscape = physicalWidth > physicalHeight;
+        } else if (viewWidth > 0 && viewHeight > 0) {
+            naturalLandscape = (rot == 0 || rot == 2)
+                    ? (viewWidth > viewHeight)
+                    : (viewHeight > viewWidth);
+        }
+        if (naturalLandscape) q = (q + 1) & 3;
+        return q;
+    }
+
     /** Snap an initial contact at the host rim to the corresponding edge of a 1:1 frame. */
     static float snapToHostRim(float y, int hostHeight, float top, float bottom, float band) {
         if (y >= hostHeight - band) return bottom;
