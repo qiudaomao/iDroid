@@ -1296,7 +1296,31 @@ static inline enum AdhocEntsPrep adhoc_prepare_resign_entitlements(
 
   for (size_t i = 0; i < caller_dict->u.dict.count; ++i) {
     const char* key = caller_dict->u.dict.entries[i].key;
-    if (strncmp(key, "com.apple.developer.icloud-", 27) == 0 && adhoc_plist_dict_find(base, key)) {
+    struct AdhocPlistVal* existing = (struct AdhocPlistVal*)adhoc_plist_dict_find(base, key);
+    if (strcmp(key, "com.apple.developer.icloud-services") == 0 && existing &&
+        existing->kind == ADHOC_PLIST_ARRAY) {
+      bool has_ck = false;
+      for (size_t j = 0; j < existing->u.arr.count; ++j) {
+        const struct AdhocPlistVal* item = existing->u.arr.items[j];
+        if (item && item->kind == ADHOC_PLIST_STRING && item->u.s &&
+            (strcmp(item->u.s, "CloudKit") == 0 ||
+             strcmp(item->u.s, "CloudKit-Anonymous") == 0)) {
+          has_ck = true;
+          break;
+        }
+      }
+      if (!has_ck) {
+        struct AdhocPlistVal* ck = adhoc_plist_new(ADHOC_PLIST_STRING, NULL);
+        if (!ck || !(ck->u.s = adhoc_strdup_len("CloudKit", 8)) ||
+            !adhoc_plist_arr_push(existing, ck)) {
+          adhoc_plist_free(ck);
+          res = ADHOC_ENTS_ERROR;
+          goto done;
+        }
+      }
+      continue;
+    }
+    if (strncmp(key, "com.apple.developer.icloud-", 27) == 0 && existing) {
       continue;
     }
     struct AdhocPlistVal* clone = adhoc_plist_clone(caller_dict->u.dict.entries[i].val);
@@ -1995,6 +2019,56 @@ static inline bool adhoc_macho_links_dylib(const char* path, const char* needle)
   }
   close(fd);
   return found;
+}
+
+// Determines whether an app or extension executable `exe_path` needs CloudKit entitlements,
+// accounting for direct CloudKit linkage, embedded frameworks inside its own bundle
+// (`fw_local[i] == true`), and shared frameworks loaded from the containing app
+// (`fw_local[i] == false`), including transitive framework-to-framework dependencies.
+static inline bool adhoc_binary_needs_cloudkit(const char* exe_path, const char* const* fw_paths,
+                                               const char* const* fw_needles, const bool* fw_local,
+                                               size_t fw_count) {
+  if (!exe_path) return false;
+  if (adhoc_macho_links_dylib(exe_path, "/CloudKit.framework/")) return true;
+  if (!fw_paths || !fw_needles || !fw_local || fw_count == 0) return false;
+  bool* ck = (bool*)calloc(fw_count, sizeof(bool));
+  if (!ck) return false;
+  bool any_ck = false;
+  for (size_t i = 0; i < fw_count; ++i) {
+    if (fw_paths[i] && adhoc_macho_links_dylib(fw_paths[i], "/CloudKit.framework/")) {
+      ck[i] = true;
+      any_ck = true;
+    }
+  }
+  bool changed = any_ck;
+  while (changed) {
+    changed = false;
+    for (size_t i = 0; i < fw_count; ++i) {
+      if (ck[i] || !fw_paths[i]) continue;
+      for (size_t j = 0; j < fw_count; ++j) {
+        if (!ck[j] || !fw_needles[j] || !fw_needles[j][0]) continue;
+        if (adhoc_macho_links_dylib(fw_paths[i], fw_needles[j])) {
+          ck[i] = true;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  bool result = false;
+  for (size_t i = 0; i < fw_count; ++i) {
+    if (!ck[i]) continue;
+    if (fw_local[i]) {
+      result = true;
+      break;
+    }
+    if (fw_needles[i] && fw_needles[i][0] && adhoc_macho_links_dylib(exe_path, fw_needles[i])) {
+      result = true;
+      break;
+    }
+  }
+  free(ck);
+  return result;
 }
 
 // ---- An app's entitlements ------------------------------------------------------------------
