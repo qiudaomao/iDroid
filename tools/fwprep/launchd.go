@@ -1056,6 +1056,9 @@ func jobCmd(args []string) (result error) {
 			return err
 		}
 		// Best-effort recovery: a scan error must not block the remaining boot jobs.
+		if err := disableTVEnhanceDialogue(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
+		}
 		if err := quarantineZeroedContainerDBs(*root); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot check container databases: %v\n", err)
 		}

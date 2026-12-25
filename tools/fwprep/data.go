@@ -102,6 +102,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 				return err
 			}
 		}
+		if err := disableTVEnhanceDialogue(root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot disable TV EnhanceDialogue DSP: %v\n", err)
+		}
 	} else if !isWatch(root) {
 		seedScreenRecording(root)
 	}
@@ -1012,4 +1015,64 @@ func seedWatchRestore(root string) error {
 		return err
 	}
 	return writeFileAtomic(path, b)
+}
+
+const tvAudioTuningsDir = "Library/Audio/Tunings"
+
+// disableTVEnhanceDialogue removes board EnhanceDialogue DSP graphs on tvOS.
+// On AppleTV14,1 (J255), VirtualAudio loads J255/EnhanceDialogue/enhance_dialogue.dspg
+// (SoundIsolation -> vi-nnet-high-quality-voice.mil via BNNS) onto the real-time HDMI
+// IO thread at playback start even when Enhance Dialogue is off. Without Apple's AMX
+// coprocessor, BNNS CPU fallback takes ~18-27 ms per 21.3 ms IO cycle, causing ~20
+// consecutive CoreAudio IO overloads and audible popping for the first ~2.3 s until
+// AudioDSP auto-bypasses the graph. Without the graph directory, VirtualAudio skips
+// the EnhanceDialogue chain cleanly.
+func disableTVEnhanceDialogue(root string) error {
+	if !isTV(root) {
+		return nil
+	}
+	guest, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer guest.Close()
+	info, err := guest.Lstat(tvAudioTuningsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	dir, err := guest.Open(tvAudioTuningsDir)
+	if err != nil {
+		return err
+	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		target := filepath.Join(tvAudioTuningsDir, entry.Name(), "EnhanceDialogue")
+		ti, err := guest.Lstat(target)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if ti.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unexpected symlink at %s", target)
+		}
+		if err := guest.RemoveAll(target); err != nil {
+			return err
+		}
+	}
+	return nil
 }
