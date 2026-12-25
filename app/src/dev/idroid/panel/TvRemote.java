@@ -4,6 +4,12 @@ package dev.idroid.panel;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+
 /**
  * Siri Remote surface and button mapping for tvOS.
  *
@@ -46,6 +52,81 @@ final class TvRemote {
         void onKey(int key, boolean down);
     }
 
+    /**
+     * Tracks physical keyboard / D-pad / controller TV keys by (deviceId, keyCode) so held
+     * usages are always released on window focus loss, pause, input device removal, or late
+     * key-up after the panel stops showing tvOS.
+     */
+    static final class PhysicalKeys {
+        private final Map<Long, Integer> held = new HashMap<>();
+
+        private static long id(int deviceId, int keyCode) {
+            return (((long) deviceId) << 32) | (keyCode & 0xffffffffL);
+        }
+
+        private int usageCount(int usage) {
+            int n = 0;
+            for (int v : held.values()) if (v == usage) n++;
+            return n;
+        }
+
+        boolean onKey(int deviceId, int keyCode, int action, int repeatCount,
+                      boolean visible, KeySink sink) {
+            int usage = key(keyCode);
+            if (usage == 0) return false;
+            long k = id(deviceId, keyCode);
+            if (action == KeyEvent.ACTION_DOWN) {
+                if (!visible) return false;
+                if (repeatCount == 0 && !held.containsKey(k)) {
+                    boolean first = usageCount(usage) == 0;
+                    held.put(k, usage);
+                    if (first && sink != null) sink.onKey(usage, true);
+                }
+                return true;
+            }
+            if (action == KeyEvent.ACTION_UP) {
+                Integer tracked = held.remove(k);
+                if (tracked != null) {
+                    if (usageCount(tracked) == 0 && sink != null) sink.onKey(tracked, false);
+                    return true;
+                }
+                return visible;
+            }
+            return visible;
+        }
+
+        void releaseDevice(int deviceId, KeySink sink) {
+            if (held.isEmpty()) return;
+            List<Integer> removed = new ArrayList<>();
+            for (Iterator<Map.Entry<Long, Integer>> it = held.entrySet().iterator(); it.hasNext(); ) {
+                Map.Entry<Long, Integer> e = it.next();
+                if ((int) (e.getKey() >>> 32) == deviceId) {
+                    removed.add(e.getValue());
+                    it.remove();
+                }
+            }
+            for (int usage : removed) {
+                if (usageCount(usage) == 0 && sink != null) sink.onKey(usage, false);
+            }
+        }
+
+        void releaseAll(KeySink sink) {
+            if (held.isEmpty()) return;
+            List<Integer> usages = new ArrayList<>();
+            for (int usage : held.values()) {
+                if (!usages.contains(usage)) usages.add(usage);
+            }
+            held.clear();
+            if (sink != null) {
+                for (int usage : usages) sink.onKey(usage, false);
+            }
+        }
+
+        void clear() {
+            held.clear();
+        }
+    }
+
     private final int slop;
     private final int twoFingerSlop;
     private final int homeFingerSlop;
@@ -56,7 +137,9 @@ final class TvRemote {
     private int maxPointers;
     private float maxMultiTravel;
     private boolean multiExceeded;
-    private boolean homeArmed, homeLifting;
+    private boolean multiLifting;
+    private boolean suppressed;
+    private boolean homeArmed;
     private int heldKey;
     private final int[] downIds = new int[MAX_TRACKED];
     private final float[] downXs = new float[MAX_TRACKED];
@@ -89,9 +172,10 @@ final class TvRemote {
 
     /** Returns the next hold stage to schedule, or HOLD_NONE when no timer should run. */
     int holdStage() {
-        if (heldKey != 0) return HOLD_NONE;
+        if (heldKey != 0 || suppressed) return HOLD_NONE;
         if (tracking && !moved && maxPointers == 1) return HOLD_SELECT;
-        if (homeArmed) return homeLifting ? HOLD_NONE : HOLD_LONG_HOME;
+        if (multiLifting) return HOLD_NONE;
+        if (homeArmed) return HOLD_LONG_HOME;
         if (maxPointers == 2 && !multiMovedFor(2)) return HOLD_ARM_HOME;
         if ((maxPointers == 3 || maxPointers == 4) && !multiMovedFor(maxPointers)) return HOLD_LONG_HOME;
         return HOLD_NONE;
@@ -112,6 +196,23 @@ final class TvRemote {
         return heldKey != 0 || homeArmed;
     }
 
+    /**
+     * Shared movement threshold for transitioning a two-finger touch into panel zoom/pan.
+     * Once crossed, {@link PanelView} takes exclusive ownership of the gesture and calls
+     * {@link #suppressGesture} so the remote neither fires Back/Home nor arms holds.
+     */
+    boolean shouldStartZoom(float downSpan, float downMx, float downMy,
+                            float curSpan, float curMx, float curMy) {
+        return Math.abs(curSpan - downSpan) > slop
+                || Math.hypot(curMx - downMx, curMy - downMy) > slop;
+    }
+
+    /** Hands exclusive ownership of the current gesture to view zoom until all fingers lift. */
+    void suppressGesture(long timeNs, TouchSink touchSink, KeySink keySink) {
+        cancel(timeNs, touchSink, keySink);
+        suppressed = true;
+    }
+
     /** Advances the current hold stage when its timer fires; returns the stage triggered or HOLD_NONE. */
     int onHoldTimeout(long timeNs, TouchSink touchSink, KeySink keySink) {
         int stage = holdStage();
@@ -123,7 +224,7 @@ final class TvRemote {
         int key = stage == HOLD_SELECT ? SELECT : HOME;
         if (key == SELECT) cancelTouch(timeNs, touchSink);
         homeArmed = false;
-        homeLifting = false;
+        multiLifting = false;
         heldKey = key;
         if (keySink != null) keySink.onKey(key, true);
         return stage;
@@ -131,6 +232,12 @@ final class TvRemote {
 
     int touch(int action, long timeNs, int pointerId, int pointerCount, float px, float py,
               long elapsed, int longPress, TouchSink touchSink, KeySink keySink) {
+        if (suppressed && action != MotionEvent.ACTION_DOWN) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                suppressed = false;
+            }
+            return 0;
+        }
         switch (action) {
             case MotionEvent.ACTION_DOWN:
                 if (heldKey != 0) {
@@ -143,8 +250,9 @@ final class TvRemote {
                 maxPointers = 1;
                 maxMultiTravel = 0f;
                 multiExceeded = false;
+                multiLifting = false;
+                suppressed = false;
                 homeArmed = false;
-                homeLifting = false;
                 downCount = 0;
                 recordDown(pointerId, px, py);
                 downX = px;
@@ -173,10 +281,8 @@ final class TvRemote {
                 break;
             case MotionEvent.ACTION_POINTER_UP:
                 if (heldKey != 0) break;
-                if (homeArmed) {
-                    homeLifting = true;
-                    break;
-                }
+                multiLifting = true;
+                if (homeArmed) break;
                 if (maxPointers >= 2) checkMultiMove(pointerId, px, py);
                 break;
             case MotionEvent.ACTION_CANCEL:
@@ -191,8 +297,8 @@ final class TvRemote {
                     maxPointers = 0;
                     maxMultiTravel = 0f;
                     multiExceeded = false;
+                    multiLifting = false;
                     homeArmed = false;
-                    homeLifting = false;
                     downCount = 0;
                     if (keySink != null) keySink.onKey(key, false);
                     break;
@@ -203,14 +309,15 @@ final class TvRemote {
                     maxPointers = 0;
                     maxMultiTravel = 0f;
                     multiExceeded = false;
+                    multiLifting = false;
                     homeArmed = false;
-                    homeLifting = false;
                     downCount = 0;
                     return HOME;
                 }
                 if (tracking) {
                     tracking = false;
                     maxPointers = 0;
+                    multiLifting = false;
                     downCount = 0;
                     updatePosition(px, py);
                     if (touchSink != null) touchSink.onTouch(timeNs, UP_PHASE, curX, curY);
@@ -222,9 +329,10 @@ final class TvRemote {
                     maxPointers = 0;
                     maxMultiTravel = 0f;
                     multiExceeded = false;
+                    multiLifting = false;
                     downCount = 0;
-                    if (stayed) {
-                        if (fingers == 2 && elapsed < longPress) return BACK;
+                    if (stayed && elapsed < longPress) {
+                        if (fingers == 2) return BACK;
                         if (fingers == 3 || fingers == 4) return HOME;
                     }
                 }
@@ -235,7 +343,7 @@ final class TvRemote {
 
     /** Tracks movement of any active pointer during a multi-finger gesture (e.g. pinch/pan). */
     void trackPointer(int pointerId, float px, float py) {
-        if (heldKey == 0 && !homeArmed && maxPointers >= 2) checkMultiMove(pointerId, px, py);
+        if (!suppressed && heldKey == 0 && !homeArmed && maxPointers >= 2) checkMultiMove(pointerId, px, py);
     }
 
     /** Ends only the active indirect touchpad contact, preserving multi-finger tap/hold state. */
@@ -257,8 +365,9 @@ final class TvRemote {
         maxPointers = 0;
         maxMultiTravel = 0f;
         multiExceeded = false;
+        multiLifting = false;
+        suppressed = false;
         homeArmed = false;
-        homeLifting = false;
         downCount = 0;
     }
 

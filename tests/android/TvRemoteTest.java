@@ -220,6 +220,89 @@ public final class TvRemoteTest {
         check(keys.get(1).key, TvRemote.SELECT);
         checkBool(keys.get(1).down, false);
 
+        // Early finger lift before Home is armed cancels pending hold timers (2- and 3-finger),
+        // so leaving one finger resting beyond both hold thresholds never arms Home or opens
+        // Control Center, while quick staggered lifts still fire Back / Home taps.
+        samples.clear();
+        keys.clear();
+        remote.touch(MotionEvent.ACTION_DOWN, 90, 0, 1, 100, 100, 0, 500, sink, keySink);
+        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 91, 1, 2, 200, 100, 10, 500, sink, keySink);
+        check(remote.holdStage(), TvRemote.HOLD_ARM_HOME);
+        check(remote.touch(MotionEvent.ACTION_POINTER_UP, 92, 1, 2, 200, 100, 100, 500, sink, keySink), 0);
+        check(remote.holdStage(), TvRemote.HOLD_NONE);
+        check(remote.onHoldTimeout(93, sink, keySink), TvRemote.HOLD_NONE);
+        checkBool(remote.isHoldingKey(), false);
+        check(keys.size(), 0);
+        // Resting remaining finger past longPress sends neither Back nor Home.
+        check(remote.touch(MotionEvent.ACTION_UP, 94, 0, 1, 100, 100, 1500, 500, sink, keySink), 0);
+        check(keys.size(), 0);
+
+        samples.clear();
+        keys.clear();
+        remote.touch(MotionEvent.ACTION_DOWN, 95, 0, 1, 100, 100, 0, 500, sink, keySink);
+        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 96, 1, 2, 200, 100, 10, 500, sink, keySink);
+        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 97, 2, 3, 300, 100, 20, 500, sink, keySink);
+        check(remote.holdStage(), TvRemote.HOLD_LONG_HOME);
+        check(remote.touch(MotionEvent.ACTION_POINTER_UP, 98, 2, 3, 300, 100, 100, 500, sink, keySink), 0);
+        check(remote.holdStage(), TvRemote.HOLD_NONE);
+        check(remote.onHoldTimeout(99, sink, keySink), TvRemote.HOLD_NONE);
+        check(keys.size(), 0);
+        check(remote.touch(MotionEvent.ACTION_UP, 100, 0, 1, 100, 100, 1500, 500, sink, keySink), 0);
+        check(keys.size(), 0);
+
+        // Small but effective pinch (span 100 -> 132, each finger moving 16 px > slop 8):
+        // shouldStartZoom triggers exclusive zoom ownership, suppresses remote holds and Back,
+        // and stays suppressed until all fingers lift.
+        samples.clear();
+        keys.clear();
+        remote.touch(MotionEvent.ACTION_DOWN, 110, 0, 1, 100, 100, 0, 500, sink, keySink);
+        remote.touch(MotionEvent.ACTION_POINTER_DOWN, 111, 1, 2, 200, 100, 10, 500, sink, keySink);
+        checkBool(remote.shouldStartZoom(100f, 150f, 100f, 104f, 150f, 100f), false);
+        checkBool(remote.shouldStartZoom(100f, 150f, 100f, 132f, 150f, 100f), true);
+        remote.suppressGesture(112, sink, keySink);
+        check(remote.holdStage(), TvRemote.HOLD_NONE);
+        check(remote.onHoldTimeout(113, sink, keySink), TvRemote.HOLD_NONE);
+        check(remote.touch(MotionEvent.ACTION_POINTER_UP, 114, 1, 2, 216, 100, 80, 500, sink, keySink), 0);
+        check(remote.touch(MotionEvent.ACTION_UP, 115, 0, 1, 84, 100, 100, 500, sink, keySink), 0);
+        check(keys.size(), 0);
+        // Next touch after full lift works normally again.
+        check(remote.touch(MotionEvent.ACTION_DOWN, 116, 0, 1, 50, 50, 0, 500, sink, keySink), 0);
+        check(remote.touch(MotionEvent.ACTION_UP, 117, 0, 1, 50, 50, 50, 500, sink, keySink), TvRemote.SELECT);
+
+        // Physical TV key tracking: focus loss, device removal, late key-up when hidden, disconnect clear.
+        TvRemote.PhysicalKeys phys = new TvRemote.PhysicalKeys();
+        keys.clear();
+        checkBool(phys.onKey(1, KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_DOWN, 0, true, keySink), true);
+        checkBool(phys.onKey(1, KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_DOWN, 1, true, keySink), true); // repeat ignored
+        check(keys.size(), 1);
+        check(keys.get(0).key, TvRemote.SELECT);
+        checkBool(keys.get(0).down, true);
+        // Late key-up after panel stops showing tvOS still releases the tracked key.
+        checkBool(phys.onKey(1, KeyEvent.KEYCODE_ENTER, KeyEvent.ACTION_UP, 0, false, keySink), true);
+        check(keys.size(), 2);
+        checkBool(keys.get(1).down, false);
+
+        // Device removal releases keys from the departed device without touching other devices.
+        keys.clear();
+        phys.onKey(1, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.ACTION_DOWN, 0, true, keySink);
+        phys.onKey(2, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.ACTION_DOWN, 0, true, keySink);
+        check(keys.size(), 2);
+        phys.releaseDevice(1, keySink);
+        check(keys.size(), 3);
+        check(keys.get(2).key, 0x7004f);
+        checkBool(keys.get(2).down, false);
+        // Focus loss releases all remaining held keys.
+        phys.releaseAll(keySink);
+        check(keys.size(), 4);
+        check(keys.get(3).key, 0x70050);
+        checkBool(keys.get(3).down, false);
+        // Disconnect clears tracking without emitting releases.
+        keys.clear();
+        phys.onKey(1, KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.ACTION_DOWN, 0, true, keySink);
+        phys.clear();
+        phys.releaseAll(keySink);
+        check(keys.size(), 1);
+
         // Hardware D-pad and keyboard keys remain discrete HID keys.
         check(TvRemote.key(KeyEvent.KEYCODE_DPAD_RIGHT), 0x7004f);
         check(TvRemote.key(KeyEvent.KEYCODE_DPAD_LEFT), 0x70050);
