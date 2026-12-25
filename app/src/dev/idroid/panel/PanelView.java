@@ -3305,18 +3305,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                     e.getEventTime() - e.getDownTime(), ViewConfiguration.getLongPressTimeout(),
                     this::sendTvTouch, this::tvKey);
             syncTvHold();
-            // Let the remote see POINTER_DOWN first so it cancels the active indirect touch.
-            // Once zoom crosses the shared slop threshold, zoomTouch() suppresses remote taps/holds
-            // exclusively until all fingers lift.
-            boolean elsewhere;
-            synchronized (lock) { elsewhere = externalHolder != null; }
-            if (!elsewhere) {
-                if (remote.isHoldingKey()) {
-                    tvZoom.reset();
-                } else {
-                    zoomTouch(e);
-                }
-            }
             if (key != 0 && showsIos()) tvPress(key);
             return true;
         }
