@@ -110,6 +110,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private View visionHint;
     private long visionFirstFrame, visionChromeAt;
     private final Runnable visionCheck = this::checkVisionScene;
+    private final boolean phone;
     /** What the pen means here: an Apple Pencil on an iPad, a mouse on an iPhone or a Mac (PenState). */
     private final PenState pen;
     /** pen.mouse() and pen.pencil(), read on every sample. */
@@ -416,6 +417,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 postDelayed(action, ms);
             }
         }) : null;
+        phone = device == Device.PHONE;
         // The iPad takes an Apple Pencil; the iPhone and the Mac take none, so a mouse.
         pen = new PenState(device == Device.PAD ? PenState.Target.PENCIL
                 : device == Device.PHONE || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
@@ -716,7 +718,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private int displayQuarterTurns(int width, int height) {
-        if (watch || mac || homeView || vision != null || remote != null || portraitLocked) return 0;
+        if (phone || watch || mac || homeView || vision != null || remote != null || portraitLocked) return 0;
         // A desktop window (DesktopWindow.onDesktop: Samsung DeX, or Android's desktop on a
         // monitor) never turns with the display: its window is shaped to the device, which
         // is held upright, not as a phone turned on its side because the monitor is wide.

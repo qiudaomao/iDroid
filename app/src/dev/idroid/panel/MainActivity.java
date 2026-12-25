@@ -551,7 +551,7 @@ public class MainActivity extends Activity {
         lastDensityDpi = getResources().getConfiguration().densityDpi;
         if (mac) {
             syncGuestDisplay();
-        } else if (device == Device.HOMEVIEW) {
+        } else if (device == Device.HOMEVIEW || phone) {
             // Rotate the host window with Android, respecting the user's rotation lock.
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER);
         } else if (tv || vision) {
