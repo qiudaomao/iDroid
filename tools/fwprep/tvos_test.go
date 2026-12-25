@@ -14,7 +14,7 @@ func TestTVRegistry(t *testing.T) {
 	dt := &dtNode{props: []dtProp{{name: "name", value: []byte("device-tree")}, {name: "model", value: []byte("AppleTV14,1")}},
 		children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("arm-io")}},
 			children: []*dtNode{{props: []dtProp{{name: "name", value: []byte("dispext0")}}}}}}}
-	var frames, keys, pads int
+	var frames, keys, pads, buttons int
 	var visit func(*regNode)
 	visit = func(n *regNode) {
 		switch n.name {
@@ -36,8 +36,35 @@ func TestTVRegistry(t *testing.T) {
 			if v, _ := n.props.get("DisplayIntegrated"); v != vBool(false) {
 				t.Errorf("touchpad DisplayIntegrated = %v", v)
 			}
-			if v, _ := n.props.get("Built-In"); v != vBool(false) {
-				t.Errorf("touchpad Built-In = %v", v)
+			for key, want := range map[string]value{
+				"Built-In":               vBool(false),
+				"VendorID":               vNum(0x004C),
+				"ProductID":              vNum(0x0314),
+				"Transport":              vStr("BluetoothLowEnergy"),
+				"PhysicalDeviceUniqueID": vStr("IDROID-SIRI-REMOTE-001"),
+			} {
+				if v, _ := n.props.get(key); v != want {
+					t.Errorf("touchpad %s = %v, want %v", key, v, want)
+				}
+			}
+		case "buttons":
+			buttons++
+			if v, _ := n.props.get("PrimaryUsagePage"); v != vNum(0x0C) {
+				t.Errorf("buttons usage page = %v", v)
+			}
+			if v, _ := n.props.get("PrimaryUsage"); v != vNum(0x01) {
+				t.Errorf("buttons usage = %v", v)
+			}
+			for key, want := range map[string]value{
+				"Built-In":               vBool(false),
+				"VendorID":               vNum(0x004C),
+				"ProductID":              vNum(0x0314),
+				"Transport":              vStr("BluetoothLowEnergy"),
+				"PhysicalDeviceUniqueID": vStr("IDROID-SIRI-REMOTE-001"),
+			} {
+				if v, _ := n.props.get(key); v != want {
+					t.Errorf("buttons %s = %v, want %v", key, v, want)
+				}
 			}
 		}
 		if n.class == "IOMobileFramebufferShim" {
@@ -56,8 +83,8 @@ func TestTVRegistry(t *testing.T) {
 		}
 	}
 	visit(buildRegistry(dt, false))
-	if frames != 1 || keys != 1 || pads != 1 {
-		t.Fatalf("got %d displays, %d keyboards and %d touchpads", frames, keys, pads)
+	if frames != 1 || keys != 1 || pads != 1 || buttons != 1 {
+		t.Fatalf("got %d displays, %d keyboards, %d touchpads and %d buttons", frames, keys, pads, buttons)
 	}
 }
 
