@@ -290,6 +290,43 @@ int main() {
     check(!wheel && !torn, "a membership read during setgroups sees one whole list");
   }
 
+  // cred_snapshot under concurrent setgroups: never captures an odd groups_seq (which would
+  // spin group_list forever) and always sees one whole group list; also preserves assumed
+  // thread-local identities.
+  {
+    proc::cred() = {0, 0, 0, 20, 20, 20, false};
+    const uint32_t three[] = {20, 80, 12}, one[] = {20};
+    proc::set_groups(three, 3);
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 100000; ++i) proc::set_groups(i & 1 ? one : three, i & 1 ? 1 : 3);
+      stop = true;
+    });
+    bool odd_seq = false, torn = false;
+    while (!stop.load()) {
+      proc::Cred snap = proc::cred_snapshot();
+      odd_seq |= (snap.groups_seq & 1u) != 0;
+      uint32_t list[16];
+      const uint32_t n = proc::group_list(snap, list);
+      const bool is_one = n == 1 && list[0] == 20;
+      const bool is_three = n == 3 && list[0] == 20 && list[1] == 80 && list[2] == 12;
+      torn |= !(is_one || is_three);
+    }
+    writer.join();
+    check(!odd_seq && !torn, "cred_snapshot during concurrent setgroups completes and sees whole lists");
+
+    proc::cred() = root;
+    check(proc::assume_identity(700, 800) == 0, "assume identity before cred_snapshot");
+    proc::Cred assumed_snap = proc::cred_snapshot();
+    check(assumed_snap.euid == 700 && assumed_snap.egid == 800 && assumed_snap.groups_seq == 0,
+          "cred_snapshot preserves thread-assumed identity");
+    check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0,
+          "clear assumed identity after cred_snapshot");
+    proc::Cred proc_snap = proc::cred_snapshot();
+    check(same(proc_snap, root) && proc_snap.groups_seq == 0,
+          "cred_snapshot returns process credential after clearing assumed identity");
+  }
+
   // Sixteen groups besides the egid: getgroups and membership both keep the egid and the
   // first fifteen; after the egid changes to one of them, it is listed once.
   {

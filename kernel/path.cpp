@@ -600,21 +600,81 @@ bool staged_socket_publish_link(const char* src, const char* dst) {
 // Android SELinux denies sock_file:link on app_data_file (EACCES), which breaks OpenSSH's
 // muxserver_listen() idiom of binding `<control_path>.<random>` and publishing it via
 // link(src, dst) + unlink(src). A listening Unix socket cannot be copied without losing its
-// kernel socket inode, so atomically move it into place with RENAME_NOREPLACE (preserving
-// EEXIST) and recreate `src` as a same-directory relative symlink to `dst` so immediate
-// unlink(src) succeeds while the live socket remains at `dst`. If symlink creation fails,
-// restore `dst` back to `src` with RENAME_NOREPLACE (never clobbering a concurrent entry)
-// and propagate the error.
+// kernel socket inode, so prepare the relative symlink under a private sibling name first,
+// atomically swap it into `src` via RENAME_EXCHANGE, and then publish the socket to `dst`
+// via RENAME_NOREPLACE (preserving EEXIST). Because alias creation happens before `dst`
+// becomes visible, no fallible step remains after publication, and any failure leaves `dst`
+// untouched and preserves concurrent entries at `src`.
 int publish_socket_link(const char* src, const char* dst, const struct stat& st, int fallback_error) {
   if (!S_ISSOCK(st.st_mode) || st.st_nlink != 1) return fallback_error;
   const char* dst_base = strrchr(dst, '/');
   if (!dst_base || !dst_base[1]) return fallback_error;
+  struct stat cur_dst{};
+  if (lstat(dst, &cur_dst) == 0) return EEXIST;
+  if (errno != ENOENT) return errno;
+
+  static std::atomic<uint64_t> seq{0};
+  const size_t dir_len = static_cast<size_t>(dst_base - dst);
+  char tmp[kMax];
+  int tn = snprintf(tmp, sizeof tmp, "%.*s/.idroid-socklink.%d.%llu",
+                    static_cast<int>(dir_len), dst, static_cast<int>(getpid()),
+                    static_cast<unsigned long long>(seq.fetch_add(1, std::memory_order_relaxed) + 1));
+  if (tn <= 0 || static_cast<size_t>(tn) >= sizeof tmp) return ENAMETOOLONG;
+  if (symlink(dst_base + 1, tmp) != 0) return errno;
+
+  struct stat link_st{};
+  if (lstat(tmp, &link_st) != 0) {
+    int e = errno;
+    unlink(tmp);
+    return e;
+  }
+
+  if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, tmp, 2u /*RENAME_EXCHANGE*/) == 0) {
+    struct stat moved_st{};
+    if (lstat(tmp, &moved_st) != 0 || moved_st.st_dev != st.st_dev || moved_st.st_ino != st.st_ino) {
+      // `src` changed concurrently before the exchange: swap back and abort without touching `dst`.
+      (void)syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, src, 2u /*RENAME_EXCHANGE*/);
+      unlink(tmp);
+      return EEXIST;
+    }
+    if (syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) == 0) {
+      return 0;
+    }
+    int e = errno;
+    // Publication failed (`dst` was never owned by this attempt). Restore `src` only if it
+    // still holds our symlink or disappeared; never clobber a concurrent entry at `src`.
+    struct stat cur_src{};
+    if (lstat(src, &cur_src) == 0 && cur_src.st_dev == link_st.st_dev && cur_src.st_ino == link_st.st_ino) {
+      (void)syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, src, 2u /*RENAME_EXCHANGE*/);
+      unlink(tmp);
+    } else if (lstat(src, &cur_src) != 0 && errno == ENOENT) {
+      if (syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, src, 1u /*RENAME_NOREPLACE*/) != 0) {
+        unlink(tmp);
+      }
+    } else {
+      unlink(tmp);
+    }
+    return e;
+  }
+
+  int ex_err = errno;
+  unlink(tmp);
+  if (ex_err != EINVAL && ex_err != ENOSYS && ex_err != EOPNOTSUPP) return ex_err;
+
+  // Fallback for filesystems without RENAME_EXCHANGE: if alias recreation fails and `src`
+  // cannot be restored, unlink `dst` if it is still our socket so no stale control socket
+  // remains published on error.
   if (syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) != 0) {
     return errno;
   }
   if (symlink(dst_base + 1, src) != 0) {
     int e = errno;
-    (void)syscall(SYS_renameat2, AT_FDCWD, dst, AT_FDCWD, src, 1u /*RENAME_NOREPLACE*/);
+    if (syscall(SYS_renameat2, AT_FDCWD, dst, AT_FDCWD, src, 1u /*RENAME_NOREPLACE*/) != 0) {
+      struct stat check_dst{};
+      if (lstat(dst, &check_dst) == 0 && check_dst.st_dev == st.st_dev && check_dst.st_ino == st.st_ino) {
+        unlink(dst);
+      }
+    }
     return e;
   }
   return 0;

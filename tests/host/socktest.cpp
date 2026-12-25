@@ -190,8 +190,9 @@ namespace path {
 const char* root() { return test_root.c_str(); }
 const char* shm_dir() { return test_root == "/" ? "/unused" : test_root.c_str(); }
 size_t root_len() { return 1; }
-int resolve(const char* guest, bool, char* host_out, char*, const char*, bool) {
-  snprintf(host_out, kMax, "%s", guest);
+int resolve(const char* guest, bool, char* host_out, char* guest_out, const char*, bool) {
+  if (host_out) snprintf(host_out, kMax, "%s", guest);
+  if (guest_out) snprintf(guest_out, kMax, "%s", guest);
   return 0;
 }
 }  // namespace path
@@ -259,13 +260,20 @@ void* shared_slot(const char* name, size_t size) {
   static void* slot = mmap(nullptr, sizeof(shm::Lock), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   // NECP clients handed to another process (none here).
   static void* offers = mmap(nullptr, 72 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  static void* unix_peers = mmap(nullptr, 16 * 1024, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (!strcmp(name, "necp-offers") && offers != MAP_FAILED && size <= 72 * 1024) return offers;
+  if (!strcmp(name, "unix-peer-creds") && unix_peers != MAP_FAILED && size <= 16 * 1024) return unix_peers;
   if (slot == MAP_FAILED || strcmp(name, "loopback") || size != sizeof(shm::Lock)) abort();
   return slot;
 }
 Cred& cred() {
   static Cred c{};
   return c;
+}
+Cred cred_snapshot() {
+  Cred out = cred();
+  out.groups_seq = 0;
+  return out;
 }
 int32_t self_pid() { return 10; }
 // Configurable peer lookup overrides for LOCAL_PEERCRED / LOCAL_PEERPID / LOCAL_PEEREPID tests.
@@ -3850,6 +3858,94 @@ int main() {
       trap::net_fd_closed(sp1);
       close(sp0);
       close(sp1);
+    }
+
+    // 3b. Connect-time snapshot for AF_UNIX stream connect() -> accept(): changing the
+    // client's UID/groups while queued before accept() must still report the original
+    // connect-time credentials (including FIFO ordering across multiple queued connections).
+    {
+      const char* base = getenv("TMPDIR");
+      if (!base || !*base) base = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+      char udir[128];
+      snprintf(udir, sizeof udir, "%s/socktest-ux-XXXXXX", base);
+      if (mkdtemp(udir)) {
+        std::string upath = std::string(udir) + "/srv.sock";
+        int srv_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        sockaddr_un su{};
+        su.sun_family = AF_UNIX;
+        snprintf(su.sun_path, sizeof su.sun_path, "%s", upath.c_str());
+        if (srv_fd >= 0 && bind(srv_fd, reinterpret_cast<sockaddr*>(&su), sizeof su) == 0 && listen(srv_fd, 4) == 0) {
+          struct DarwinSun {
+            uint8_t sun_len;
+            uint8_t sun_family;
+            char sun_path[104];
+          };
+          DarwinSun dsu{};
+          dsu.sun_family = 1 /*AF_UNIX*/;
+          snprintf(dsu.sun_path, sizeof dsu.sun_path, "%s", upath.c_str());
+          dsu.sun_len = static_cast<uint8_t>(2 + strlen(dsu.sun_path) + 1);
+          memcpy(gmem + kAddr, &dsu, dsu.sun_len);
+
+          // Queue connection #1 with euid=503, egid=40, groups=[40, 80].
+          proc::g_peer_override = false;
+          proc::cred() = proc::Cred{};
+          proc::cred().euid = 503;
+          proc::cred().egid = 40;
+          proc::cred().ngroups = 2;
+          proc::cred().groups[0] = 40;
+          proc::cred().groups[1] = 80;
+          int c1 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+          auto r_c1 = call(B_connect, {uint64_t(c1), G(kAddr), dsu.sun_len});
+
+          // Change credentials BEFORE queuing connection #2 (euid=504, egid=50, groups=[50]).
+          proc::cred() = proc::Cred{};
+          proc::cred().euid = 504;
+          proc::cred().egid = 50;
+          proc::cred().ngroups = 1;
+          proc::cred().groups[0] = 50;
+          int c2 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+          auto r_c2 = call(B_connect, {uint64_t(c2), G(kAddr), dsu.sun_len});
+
+          // Change credentials again to root (euid=0, egid=0) BEFORE the server calls accept().
+          proc::cred() = proc::Cred{};
+          trap::Sys r_a1 = !r_c1.err ? call(B_accept, {uint64_t(srv_fd), 0, 0}) : trap::Sys::fail(r_c1.err);
+          trap::Sys r_a2 = !r_c2.err ? call(B_accept, {uint64_t(srv_fd), 0, 0}) : trap::Sys::fail(r_c2.err);
+          check("AF_UNIX connect+accept before cred change succeeds",
+                !r_c1.err && !r_c2.err && !r_a1.err && !r_a2.err);
+          if (!r_a1.err && !r_a2.err) {
+            int a1 = static_cast<int>(r_a1.v0), a2 = static_cast<int>(r_a2.v0);
+            *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+            auto g1 = call(B_getsockopt, {uint64_t(a1), 0, 1, G(kXu), G(kLen2)});
+            DarwinXucred xu1{};
+            memcpy(&xu1, gmem + kXu, sizeof xu1);
+            check("accept #1 LOCAL_PEERCRED preserves connect-time cred across pre-accept cred change",
+                  !g1.err && *P<uint32_t>(kLen2) == sizeof(DarwinXucred) &&
+                      xu1.cr_uid == 503 && xu1.cr_ngroups == 2 &&
+                      xu1.cr_groups[0] == 40 && xu1.cr_groups[1] == 80);
+
+            *P<uint32_t>(kLen2) = sizeof(DarwinXucred);
+            auto g2 = call(B_getsockopt, {uint64_t(a2), 0, 1, G(kXu), G(kLen2)});
+            DarwinXucred xu2{};
+            memcpy(&xu2, gmem + kXu, sizeof xu2);
+            check("accept #2 LOCAL_PEERCRED preserves second connect-time cred in FIFO order",
+                  !g2.err && *P<uint32_t>(kLen2) == sizeof(DarwinXucred) &&
+                      xu2.cr_uid == 504 && xu2.cr_ngroups == 1 && xu2.cr_groups[0] == 50);
+
+            trap::net_fd_closed(a1);
+            trap::net_fd_closed(a2);
+            close(a1);
+            close(a2);
+          }
+          if (c1 >= 0) { trap::net_fd_closed(c1); close(c1); }
+          if (c2 >= 0) { trap::net_fd_closed(c2); close(c2); }
+          unlink(upath.c_str());
+        } else {
+          check("AF_UNIX connect+accept test (skipped only on host SELinux EACCES)",
+                errno == EACCES || errno == EPERM);
+        }
+        if (srv_fd >= 0) close(srv_fd);
+        rmdir(udir);
+      }
     }
 
     // 4. Unconnected and listening AF_UNIX sockets return ENOTCONN.

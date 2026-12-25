@@ -263,7 +263,7 @@ struct SocketMeta {
   std::atomic<int32_t> buf_size[2]{};
   // SO_SNDLOWAT, SO_RCVLOWAT as XNU keeps them (0: never set; socket_lowat).
   std::atomic<int32_t> lowat[2]{};
-  // Connection-time guest peer identity snapshotted on AF_UNIX socketpair() / accept()
+  // Connection-time guest peer identity snapshotted on AF_UNIX socketpair() / connect() / accept()
   // so LOCAL_PEERCRED / LOCAL_PEERPID remain stable if the peer later changes UID or exits.
   std::atomic<bool> has_peer_cred{false};
   int32_t peer_pid = 0;
@@ -271,6 +271,136 @@ struct SocketMeta {
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
   std::unique_ptr<IcmpState> icmp;
 };
+
+// Shared-memory queue of connecting clients' effective credentials for AF_UNIX stream/seqpacket
+// sockets so accept() records the peer identity as it was at connect() time (matching XNU
+// unp_connect), even if the client changes credentials or exits before accept() runs.
+struct UnixPendingPeer {
+  bool used;
+  uint64_t seq;
+  int32_t host_pid;
+  int32_t guest_pid;
+  uint64_t dst_dev;
+  uint64_t dst_ino;
+  proc::Cred cred;
+};
+
+struct UnixPeerCredTable {
+  static constexpr size_t kCap = 96;
+  shm::Lock lock;
+  uint64_t next_seq;
+  UnixPendingPeer entries[kCap];
+};
+static_assert(sizeof(UnixPeerCredTable) <= 16 * 1024);
+
+UnixPeerCredTable* unix_peer_cred_table() {
+  return static_cast<UnixPeerCredTable*>(proc::shared_slot("unix-peer-creds", sizeof(UnixPeerCredTable)));
+}
+
+bool unix_socket_key(const sockaddr* sa, socklen_t len, uint64_t* dev, uint64_t* ino) {
+  *dev = 0;
+  *ino = 0;
+  if (!sa || sa->sa_family != AF_UNIX || len <= offsetof(sockaddr_un, sun_path)) return false;
+  const auto* su = reinterpret_cast<const sockaddr_un*>(sa);
+  const size_t path_len = len - offsetof(sockaddr_un, sun_path);
+  if (su->sun_path[0] == '\0') {
+    if (path_len <= 1) return false;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < path_len; ++i) {
+      h ^= static_cast<unsigned char>(su->sun_path[i]);
+      h *= 1099511628211ULL;
+    }
+    *dev = UINT64_MAX;
+    *ino = h | 1u;
+    return true;
+  }
+  char p[sizeof su->sun_path + 1]{};
+  const size_t n = std::min(path_len, sizeof su->sun_path);
+  memcpy(p, su->sun_path, n);
+  p[n] = '\0';
+  struct stat st{};
+  if (stat(p, &st) != 0) return false;
+  *dev = static_cast<uint64_t>(st.st_dev);
+  *ino = static_cast<uint64_t>(st.st_ino);
+  return true;
+}
+
+uint64_t unix_peer_push(int32_t host_pid, int32_t guest_pid, uint64_t dst_dev, uint64_t dst_ino,
+                        const proc::Cred& cr) {
+  auto* t = unix_peer_cred_table();
+  if (!t) return 0;
+  shm::Hold hold(t->lock);
+  size_t slot = UnixPeerCredTable::kCap;
+  uint64_t oldest = UINT64_MAX;
+  size_t oldest_idx = 0;
+  for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
+    if (!t->entries[i].used) {
+      slot = i;
+      break;
+    }
+    if (t->entries[i].seq < oldest) {
+      oldest = t->entries[i].seq;
+      oldest_idx = i;
+    }
+  }
+  if (slot == UnixPeerCredTable::kCap) slot = oldest_idx;
+  const uint64_t seq = ++t->next_seq;
+  auto& e = t->entries[slot];
+  e.used = true;
+  e.seq = seq;
+  e.host_pid = host_pid;
+  e.guest_pid = guest_pid;
+  e.dst_dev = dst_dev;
+  e.dst_ino = dst_ino;
+  e.cred = cr;
+  e.cred.groups_seq = 0;
+  return seq;
+}
+
+void unix_peer_cancel(uint64_t seq) {
+  if (!seq) return;
+  auto* t = unix_peer_cred_table();
+  if (!t) return;
+  shm::Hold hold(t->lock);
+  for (auto& e : t->entries) {
+    if (e.used && e.seq == seq) {
+      e.used = false;
+      return;
+    }
+  }
+}
+
+bool unix_peer_take(int32_t host_pid, uint64_t listen_dev, uint64_t listen_ino, int32_t* guest_pid,
+                    proc::Cred* cr) {
+  auto* t = unix_peer_cred_table();
+  if (!t || host_pid <= 0) return false;
+  shm::Hold hold(t->lock);
+  auto find_oldest = [&](bool match_dst) -> size_t {
+    size_t best = UnixPeerCredTable::kCap;
+    uint64_t best_seq = UINT64_MAX;
+    for (size_t i = 0; i < UnixPeerCredTable::kCap; ++i) {
+      const auto& e = t->entries[i];
+      if (!e.used || e.host_pid != host_pid) continue;
+      if (match_dst && (e.dst_dev != listen_dev || e.dst_ino != listen_ino)) continue;
+      if (e.seq < best_seq) {
+        best_seq = e.seq;
+        best = i;
+      }
+    }
+    return best;
+  };
+  size_t idx = listen_ino ? find_oldest(true) : UnixPeerCredTable::kCap;
+  // Listeners published via rename+unlink (e.g. OpenSSH muxserver_listen) keep the unlinked
+  // staging path in getsockname(), so listen_ino is 0; match the oldest pending connect by host PID.
+  if (idx == UnixPeerCredTable::kCap && !listen_ino) idx = find_oldest(false);
+  if (idx == UnixPeerCredTable::kCap) return false;
+  auto& e = t->entries[idx];
+  *guest_pid = e.guest_pid;
+  *cr = e.cred;
+  cr->groups_seq = 0;
+  e.used = false;
+  return true;
+}
 
 std::mutex g_meta_lock;
 std::vector<std::shared_ptr<SocketMeta>> g_fd_meta;
@@ -3448,9 +3578,20 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     ucred u{};
     socklen_t ulen = sizeof u;
     if (getsockopt(conn, SOL_SOCKET, SO_PEERCRED, &u, &ulen) == 0 && u.pid > 0) {
-      int32_t gpid = proc::guest_pid_of(u.pid);
+      sockaddr_storage bound{};
+      socklen_t blen = sizeof bound;
+      uint64_t listen_dev = 0, listen_ino = 0;
+      if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0)
+        unix_socket_key(reinterpret_cast<const sockaddr*>(&bound), blen, &listen_dev, &listen_ino);
+      int32_t gpid = -1;
       proc::Cred cr{};
-      if (gpid > 0 && proc::cred_of_pid(gpid, &cr)) {
+      bool ok = unix_peer_take(u.pid, listen_dev, listen_ino, &gpid, &cr);
+      if (!ok) {
+        gpid = proc::guest_pid_of(u.pid);
+        ok = gpid > 0 && proc::cred_of_pid(gpid, &cr);
+      }
+      if (ok && gpid > 0) {
+        cr.groups_seq = 0;
         accepted->peer_pid = gpid;
         accepted->peer_cred = cr;
         accepted->has_peer_cred.store(true, std::memory_order_release);
@@ -3516,15 +3657,46 @@ Sys connect_socket(int fd, Address& dst) {
     kevent::socket_ready(fd);
     return Sys::fail(d::err(ENETUNREACH));
   }
+  uint64_t pending_unix_seq = 0;
+  const bool unix_connect = dst.storage.ss_family == AF_UNIX && lo_bound_port(fd) < 0;
+  if (unix_connect) {
+    int stype = 0;
+    socklen_t slen = sizeof stype;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &slen) == 0 &&
+        (stype == SOCK_STREAM || stype == SOCK_SEQPACKET)) {
+      uint64_t dst_dev = 0, dst_ino = 0;
+      unix_socket_key(dst.ptr(), dst.len, &dst_dev, &dst_ino);
+      pending_unix_seq = unix_peer_push(getpid(), proc::self_pid(), dst_dev, dst_ino, proc::cred_snapshot());
+    }
+  }
   Sys result;
   {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));
   }
   if (!result.err || result.err == d::EINPROGRESS_) {
+    if (!result.err && unix_connect) {
+      ucred u{};
+      socklen_t ulen = sizeof u;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &ulen) == 0 && u.pid > 0) {
+        int32_t gpid = proc::guest_pid_of(u.pid);
+        proc::Cred cr{};
+        if (gpid > 0 && proc::cred_of_pid(gpid, &cr)) {
+          if (auto m = socket_meta(fd, true)) {
+            cr.groups_seq = 0;
+            m->peer_pid = gpid;
+            m->peer_cred = cr;
+            m->has_peer_cred.store(true, std::memory_order_release);
+          }
+        }
+      }
+    }
     tcp_endpoints::connected(fd);
     kevent::socket_connecting(fd);
-  } else kevent::socket_ready(fd);
+  } else {
+    unix_peer_cancel(pending_unix_seq);
+    kevent::socket_ready(fd);
+  }
   return result;
 }
 
@@ -5784,7 +5956,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         set_local_dgram(pair[1], is_udgram);
         if (domain == AF_UNIX) {
           const int32_t pid = proc::self_pid();
-          const proc::Cred cr = proc::cred();
+          const proc::Cred cr = proc::cred_snapshot();
           for (int pfd : pair) {
             if (auto m = meta_install_fresh(pfd, true)) {
               m->peer_pid = pid;

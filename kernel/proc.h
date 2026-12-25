@@ -419,6 +419,9 @@ inline bool in_group(const Cred& cr, uint32_t gid, uint32_t primary) {
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+// Process-lock-protected snapshot of the calling thread's effective credentials
+// (preserving assumed identities, with groups_seq cleared so readers never spin).
+Cred cred_snapshot();
 // setgroups/initgroups: root's list replaces the groups, each kept once, under the process
 // lock (as set_ids), so fork and spawn copy the old list or the new one whole, and
 // groups_seq around the change, so group_list reads one or the other. 0 or an errno.
