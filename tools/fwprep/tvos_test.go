@@ -166,6 +166,22 @@ func TestTVInstallerJob(t *testing.T) {
 	if ownJobs(root, lds) {
 		t.Fatal("second ownJobs call should be a no-op")
 	}
+	// Staging idroid-dns hands com.apple.dnssd.service from mDNSResponder to dev.idroid.dns.
+	mdnsServices := map[string]any{"com.apple.dnssd.service": true, "com.apple.mDNSResponder.control": true}
+	lds[mdnsJobKey] = map[string]any{"Label": "com.apple.mDNSResponder", "MachServices": mdnsServices}
+	dnsBin := filepath.Join(root, "usr/libexec/idroid-dns")
+	if err := os.WriteFile(dnsBin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !ownJobs(root, lds) {
+		t.Fatal("tvOS root with idroid-dns should add dns job")
+	}
+	if _, ok := lds[dnsJobKey]; !ok {
+		t.Fatal("dns job missing when idroid-dns exists")
+	}
+	if mdnsServices["com.apple.dnssd.service"] != nil {
+		t.Fatal("mDNSResponder still owns com.apple.dnssd.service")
+	}
 }
 
 func TestDisableTVEnhanceDialogue(t *testing.T) {
