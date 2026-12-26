@@ -1576,6 +1576,7 @@ Sys do_fcntl(const uint64_t* a) {
       return host(r);
     }
     case 3: {
+      shm::Hold hold(*g_status_lock);
       int r = fcntl(fd, F_GETFL);
       return r < 0 ? host(r) : Sys::ok(fcntl_flags_from_linux(r));
     }
@@ -2813,6 +2814,8 @@ void init_status_lock() {
   g_status_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
   g_open_mode_lock = new (shm::alloc(sizeof(shm::Lock))) shm::Lock();
 }
+
+shm::Lock* status_lock() { return g_status_lock; }
 
 void reset_sync_after_fork() {
   bsd_aio::reset();

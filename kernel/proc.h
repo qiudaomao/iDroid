@@ -28,6 +28,8 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
+// Shared-memory slot capacity for the AF_UNIX connect-time peer credential table.
+inline constexpr size_t kUnixPeerCredSlotBytes = 48 * 1024;
 // The owner of a pseudo-terminal's far end (/dev/ttysNNN, the host's /dev/pts/N): XNU's
 // grantpt (TIOCPTYGRANT) gives it to the caller's real user, with the group tty. Terminals
 // numbered kMaxPtys and above, and one not granted, are the caller's own.
@@ -419,6 +421,9 @@ inline bool in_group(const Cred& cr, uint32_t gid, uint32_t primary) {
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+// Process-lock-protected snapshot of the calling thread's effective credentials
+// (preserving assumed identities, with groups_seq cleared so readers never spin).
+Cred cred_snapshot();
 // setgroups/initgroups: root's list replaces the groups, each kept once, under the process
 // lock (as set_ids), so fork and spawn copy the old list or the new one whole, and
 // groups_seq around the change, so group_list reads one or the other. 0 or an errno.
@@ -482,10 +487,8 @@ bool self_container(char* out, size_t cap);
 // Lock-free check for whether the calling process currently has a non-empty container.
 bool has_container();
 // Whether that container is one the process was given, not one only guessed from HOME or
-// CFFIXED_USER_HOME at spawn: what Sandbox call 0x43 answers. No for the bootstrap's tools.
+// CFFIXED_USER_HOME at spawn: what Sandbox call 0x43 answers.
 bool container_expected();
-// Whether `path`, canonical, is one of the rootless bootstrap's programs and not one of its apps.
-bool is_bootstrap_tool(const char* path);
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);

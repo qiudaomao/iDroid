@@ -797,7 +797,8 @@ int linux_signal_to_darwin(int sig) {
 }
 
 namespace {
-const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers", "fsevents"};
+const char* const kSlotNames[8] = {"personas", "audit", "loopback", "ptys", "necp-offers", "fsevents",
+                                   "unix-peer-creds"};
 }
 
 void* shared_slot(const char* name, size_t size) {
@@ -878,6 +879,7 @@ void init_first(int32_t pid) {
   shared_slot("loopback", sizeof(shm::Lock));
   shared_slot("ptys", sizeof(uint32_t) * kMaxPtys);
   shared_slot("necp-offers", 72 * 1024);
+  shared_slot("unix-peer-creds", kUnixPeerCredSlotBytes);
   Proc& p = g->procs[0];
   p.used = true;
   p.pid = pid;
@@ -3248,6 +3250,13 @@ static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
 
+Cred cred_snapshot() {
+  shm::Hold h(g->lock);
+  Cred out = cred();
+  out.groups_seq = 0;
+  return out;
+}
+
 int set_groups(const uint32_t* gids, uint32_t n) {
   uint32_t kept[16];
   uint32_t k = 0;
@@ -3389,15 +3398,8 @@ bool consume_container(const char* path) {
 
 bool has_container() { return g && self().has_container.load(std::memory_order_acquire); }
 
-bool is_bootstrap_tool(const char* path) {
-  return strncmp(path, "/private/var/jb/", 16) == 0 && strncmp(path + 16, "Applications/", 13) != 0;
-}
-
 bool container_expected() {
   if (!has_container()) return false;
-  // Sileo or a terminal spawns the bootstrap's tools itself (jb_spawn), and they inherit its
-  // container. They have none of their own: told to expect one, _container_init aborts them.
-  if (is_bootstrap_tool(self().path)) return false;
   shm::Hold ch(self().container_lock);
   return self().container[0] && !self().container_from_env;
 }
@@ -3466,6 +3468,7 @@ bool cred_of_pid(int32_t pid, Cred* out) {
   Proc* p = by_pid(pid);
   if (!p) return false;
   *out = p->cred;
+  out->groups_seq = 0;
   return true;
 }
 
