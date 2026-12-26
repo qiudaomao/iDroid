@@ -159,14 +159,23 @@ final class PhoneDisplay {
      * Quarter-turns (0..3) to rotate the guest panel relative to the Android view.
      *
      * <p>Follows the physical display's rotation (adjusted by +1 on landscape-natural displays)
-     * unless portrait-locked. When a multi-window, freeform, or portrait-letterboxed view is
-     * taller than wide (`viewWidth < viewHeight`) on a display rotated to landscape, returns 0
-     * (upright portrait) instead of turning the guest 90 degrees sideways inside the portrait
-     * window.
+     * unless portrait-locked or locked to a specific quarter-turn ({@code lockedQuarterTurns >= 0},
+     * as on rotation-locked iPadOS). When unlocked and a multi-window, freeform, or
+     * portrait-letterboxed view is taller than wide ({@code viewWidth < viewHeight}) on a display
+     * rotated to landscape, returns 0 (upright portrait) instead of turning the guest 90 degrees
+     * sideways inside the portrait window.
      */
     static int displayQuarterTurns(int displayRotation, int physicalWidth, int physicalHeight,
                                    int viewWidth, int viewHeight, boolean portraitLocked) {
+        return displayQuarterTurns(displayRotation, physicalWidth, physicalHeight,
+                viewWidth, viewHeight, portraitLocked, -1);
+    }
+
+    static int displayQuarterTurns(int displayRotation, int physicalWidth, int physicalHeight,
+                                   int viewWidth, int viewHeight, boolean portraitLocked,
+                                   int lockedQuarterTurns) {
         if (portraitLocked) return 0;
+        if (lockedQuarterTurns >= 0) return lockedQuarterTurns & 3;
         int rot = displayRotation & 3;
         boolean hasPhysical = physicalWidth > 0 && physicalHeight > 0;
         if (viewWidth > 0 && viewHeight > 0 && viewWidth < viewHeight) {

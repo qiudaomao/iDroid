@@ -185,6 +185,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
+    private boolean currentOrientationLocked;  // UI thread: iPadOS SCREEN_ORIENTATION_LOCKED
+    private int lockedQuarterTurns = -1;       // UI thread: active quarter-turn held while locked (-1 = capture on layout)
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
@@ -525,11 +527,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     // Large displays can ignore the activity orientation request. Keep frames, touch
-    // coordinates and sensor reports in the same orientation even in a wide window.
-    void setPortraitLocked(boolean locked) {
-        if (portraitLocked == locked) return;
+    // coordinates and sensor reports in the same orientation even in a wide window, and
+    // preserve iPadOS's locked orientation across freeform/split-screen resizes until unlocked.
+    void setOrientationLock(boolean portrait, boolean current) {
+        if (portraitLocked == portrait && currentOrientationLocked == current) return;
         cancelTouches();
-        portraitLocked = locked;
+        portraitLocked = portrait;
+        if (current && !currentOrientationLocked) {
+            synchronized (lock) {
+                lockedQuarterTurns = layoutWidth > 0 && layoutHeight > 0 ? quarterTurns : -1;
+            }
+        } else if (!current) {
+            lockedQuarterTurns = -1;
+        }
+        currentOrientationLocked = current;
         syncRotation();
     }
 
@@ -540,7 +551,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         Display.Mode mode = d != null ? d.getMode() : null;
         int physW = mode != null ? mode.getPhysicalWidth() : 0;
         int physH = mode != null ? mode.getPhysicalHeight() : 0;
-        return PhoneDisplay.displayQuarterTurns(rot, physW, physH, width, height, false);
+        int locked = currentOrientationLocked ? lockedQuarterTurns : -1;
+        int q = PhoneDisplay.displayQuarterTurns(rot, physW, physH, width, height, false, locked);
+        if (currentOrientationLocked && lockedQuarterTurns < 0 && width > 0 && height > 0) {
+            lockedQuarterTurns = q;
+        }
+        return q;
     }
 
     // ---- drawing ----

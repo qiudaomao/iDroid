@@ -339,5 +339,19 @@ public final class PhoneDisplayTest {
         if (PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 2520, 1680, true) != 0
                 || PhoneDisplay.displayQuarterTurns(0, 2560, 1600, 2560, 1600, true) != 0)
             throw new AssertionError("portraitLocked turns");
+
+        // iPadOS current-orientation lock (SCREEN_ORIENTATION_LOCKED): locking in landscape
+        // preserves q=1/3 when resized into a portrait freeform window; unlocking recomputes
+        // upright portrait (0) from the portrait window bounds.
+        int lockedLeft = PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 2520, 1680, false, -1);
+        int lockedRight = PhoneDisplay.displayQuarterTurns(3, 1680, 2520, 2520, 1680, false, -1);
+        if (lockedLeft != 1 || lockedRight != 3)
+            throw new AssertionError("initial landscape turns before lock");
+        if (PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 961, 1709, false, lockedLeft) != 1
+                || PhoneDisplay.displayQuarterTurns(3, 1680, 2520, 961, 1709, false, lockedRight) != 3)
+            throw new AssertionError("locked landscape must hold across portrait resize");
+        if (PhoneDisplay.displayQuarterTurns(1, 1680, 2520, 961, 1709, false, -1) != 0
+                || PhoneDisplay.displayQuarterTurns(3, 1680, 2520, 961, 1709, false, -1) != 0)
+            throw new AssertionError("unlocking after portrait resize must return upright portrait");
     }
 }
