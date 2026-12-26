@@ -28,6 +28,7 @@
 #include "open_guard.h"
 
 namespace idroid::path {
+int (*g_test_rename_exchange)(const char* a, const char* b) = nullptr;
 namespace {
 
 char g_root[kMax];
@@ -551,16 +552,119 @@ bool target_derived_tmp_name(std::string_view src_name, std::string_view dst_nam
   return false;
 }
 
-bool staged_tmp_publish_link(const char* src, const char* dst) {
+bool same_dir_in_root(const char* src, const char* dst, const char** src_base, const char** dst_base) {
   if (!in_guest_root(src) || !in_guest_root(dst)) return false;
-  if (webkit_cache_dir(src + g_root_len)) return false;
+  if (webkit_cache_dir(src + g_root_len) || webkit_cache_dir(dst + g_root_len)) return false;
   const char* src_slash = strrchr(src, '/');
   const char* dst_slash = strrchr(dst, '/');
   if (!src_slash || !dst_slash) return false;
   const size_t dir_len = static_cast<size_t>(src_slash - src);
   if (dir_len != static_cast<size_t>(dst_slash - dst) || memcmp(src, dst, dir_len) != 0)
     return false;
-  return target_derived_tmp_name(src_slash + 1, dst_slash + 1);
+  *src_base = src_slash + 1;
+  *dst_base = dst_slash + 1;
+  return true;
+}
+
+bool staged_tmp_publish_link(const char* src, const char* dst) {
+  const char *src_base = nullptr, *dst_base = nullptr;
+  if (!same_dir_in_root(src, dst, &src_base, &dst_base)) return false;
+  return target_derived_tmp_name(src_base, dst_base);
+}
+
+// Matches target-derived sibling staging socket names used for atomic no-clobber socket
+// publication (e.g. OpenSSH muxserver_listen: `<dst>.<random>` or `.<dst>.<random>` -> `<dst>`).
+bool target_derived_socket_stage_name(std::string_view src_name, std::string_view dst_name) {
+  if (dst_name.empty() || dst_name == "." || dst_name == "..") return false;
+  auto matches = [&](std::string_view candidate) {
+    if (candidate.size() <= dst_name.size() + 1) return false;
+    if (!candidate.starts_with(dst_name) || candidate[dst_name.size()] != '.') return false;
+    std::string_view suffix = candidate.substr(dst_name.size() + 1);
+    if (suffix.empty()) return false;
+    for (char ch : suffix) {
+      unsigned char c = static_cast<unsigned char>(ch);
+      const bool alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+      if (!alnum && ch != '_' && ch != '-') return false;
+    }
+    return true;
+  };
+  if (matches(src_name)) return true;
+  return dst_name.front() != '.' && src_name.starts_with('.') && matches(src_name.substr(1));
+}
+
+bool staged_socket_publish_link(const char* src, const char* dst) {
+  const char *src_base = nullptr, *dst_base = nullptr;
+  if (!same_dir_in_root(src, dst, &src_base, &dst_base)) return false;
+  return target_derived_socket_stage_name(src_base, dst_base);
+}
+
+// Android SELinux denies sock_file:link on app_data_file (EACCES), which breaks OpenSSH's
+// muxserver_listen() idiom of binding `<control_path>.<random>` and publishing it via
+// link(src, dst) + unlink(src). A listening Unix socket cannot be copied without losing its
+// kernel socket inode, so prepare the relative symlink under a private sibling name first,
+// atomically swap it into `src` via RENAME_EXCHANGE, and then publish the socket to `dst`
+// via RENAME_NOREPLACE (preserving EEXIST). Because alias creation happens before `dst`
+// becomes visible, no fallible step remains after publication, and any failure leaves `dst`
+// untouched and preserves concurrent entries at `src`.
+int publish_socket_link(const char* src, const char* dst, const struct stat& st, int fallback_error) {
+  if (!S_ISSOCK(st.st_mode) || st.st_nlink != 1) return fallback_error;
+  const char* dst_base = strrchr(dst, '/');
+  if (!dst_base || !dst_base[1]) return fallback_error;
+  struct stat cur_dst{};
+  if (lstat(dst, &cur_dst) == 0) return EEXIST;
+  if (errno != ENOENT) return errno;
+
+  static std::atomic<uint64_t> seq{0};
+  const size_t dir_len = static_cast<size_t>(dst_base - dst);
+  char tmp[kMax];
+  int tn = snprintf(tmp, sizeof tmp, "%.*s/.idroid-socklink.%d.%llu",
+                    static_cast<int>(dir_len), dst, static_cast<int>(getpid()),
+                    static_cast<unsigned long long>(seq.fetch_add(1, std::memory_order_relaxed) + 1));
+  if (tn <= 0 || static_cast<size_t>(tn) >= sizeof tmp) return ENAMETOOLONG;
+  if (symlink(dst_base + 1, tmp) != 0) return errno;
+
+  struct stat link_st{};
+  if (lstat(tmp, &link_st) != 0) {
+    int e = errno;
+    unlink(tmp);
+    return e;
+  }
+
+  if (g_test_rename_exchange ? g_test_rename_exchange(src, tmp) == 0
+                             : syscall(SYS_renameat2, AT_FDCWD, src, AT_FDCWD, tmp, 2u /*RENAME_EXCHANGE*/) == 0) {
+    struct stat moved_st{};
+    if (lstat(tmp, &moved_st) != 0 || moved_st.st_dev != st.st_dev || moved_st.st_ino != st.st_ino) {
+      // `src` changed concurrently before the exchange: swap back and abort without touching `dst`.
+      (void)syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, src, 2u /*RENAME_EXCHANGE*/);
+      unlink(tmp);
+      return EEXIST;
+    }
+    if (syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, dst, 1u /*RENAME_NOREPLACE*/) == 0) {
+      return 0;
+    }
+    int e = errno;
+    // Publication failed (`dst` was never owned by this attempt). Restore `src` only if it
+    // still holds our symlink or disappeared; never clobber a concurrent entry at `src`.
+    struct stat cur_src{};
+    if (lstat(src, &cur_src) == 0 && cur_src.st_dev == link_st.st_dev && cur_src.st_ino == link_st.st_ino) {
+      (void)syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, src, 2u /*RENAME_EXCHANGE*/);
+      unlink(tmp);
+    } else if (lstat(src, &cur_src) != 0 && errno == ENOENT) {
+      if (syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, src, 1u /*RENAME_NOREPLACE*/) != 0) {
+        unlink(tmp);
+      }
+    } else {
+      unlink(tmp);
+    }
+    return e;
+  }
+
+  int ex_err = errno;
+  unlink(tmp);
+  // Without RENAME_EXCHANGE, we cannot verify that `src` was not concurrently replaced
+  // before moving it to `dst`, so decline the fallback cleanly and preserve the original error.
+  if (ex_err == EINVAL || ex_err == ENOSYS || ex_err == EOPNOTSUPP) return fallback_error;
+  return ex_err;
 }
 
 // On macOS, BOMCopier (installd / ditto) stages framework symlinks (.BC.D_*) and payload
@@ -819,6 +923,12 @@ int link_fallback(const char* src, const char* dst, int error) {
     error = flock(fd, LOCK_EX) ? errno : publish_blob(fd, src, dst);
     close(fd);
     return error;
+  }
+  if (staged_socket_publish_link(src, dst)) {
+    struct stat st;
+    if (lstat(src, &st) == 0 && S_ISSOCK(st.st_mode)) {
+      return publish_socket_link(src, dst, st, error);
+    }
   }
   if (jb_rootless_path(src) && jb_rootless_path(dst)) {
     return copy_file_link(src, dst, /*allow_symlink=*/true, /*single_link_only=*/false, error);

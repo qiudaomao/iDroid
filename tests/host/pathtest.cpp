@@ -4,6 +4,7 @@
 // looked up inside a directory, as XNU's namei does, so a path prefix that is a file is
 // ENOTDIR and one that is not there ENOENT; symbolic links are resolved before them.
 //   scripts/test-host.sh
+#include <dirent.h>
 #include <fcntl.h>
 #include <atomic>
 #include <cerrno>
@@ -12,7 +13,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/xattr.h>
 #include <thread>
 #include <unistd.h>
@@ -21,6 +24,40 @@
 #include "../../kernel/darwin.h"
 #include "../../kernel/open_guard.h"
 #include "../../kernel/path.h"
+
+namespace {
+int g_fail_symlink_errno = 0;
+std::string g_symlink_replace_src;
+std::string g_symlink_create_dst;
+}  // namespace
+
+extern "C" int __real_symlink(const char* target, const char* linkpath);
+extern "C" int __wrap_symlink(const char* target, const char* linkpath) {
+  if (!g_symlink_replace_src.empty()) {
+    unlink(g_symlink_replace_src.c_str());
+    int fd = open(g_symlink_replace_src.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+      (void)write(fd, "r", 1);
+      close(fd);
+    }
+    g_symlink_replace_src.clear();
+  }
+  if (!g_symlink_create_dst.empty()) {
+    int fd = open(g_symlink_create_dst.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+      (void)write(fd, "d", 1);
+      close(fd);
+    }
+    g_symlink_create_dst.clear();
+  }
+  if (g_fail_symlink_errno) {
+    int e = g_fail_symlink_errno;
+    g_fail_symlink_errno = 0;
+    errno = e;
+    return -1;
+  }
+  return __real_symlink(target, linkpath);
+}
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -1039,6 +1076,199 @@ int main() {
     unlink(reg_dst); unlink(bc_reg);
     unlink(dst); unlink(bc);
     rmdir(tmpdir); rmdir(appdir);
+  }
+
+  // Same-directory target-derived Unix domain socket publication (OpenSSH muxserver_listen):
+  // link(tmp_sock, dst_sock) + unlink(tmp_sock) must move the live listening socket to dst_sock,
+  // reject collisions with EEXIST, reject unrelated/reverse/cross-dir socket names without
+  // disturbing the original listener, and recover cleanly if symlink recreation fails.
+  {
+    std::string sock_dir = std::string(root) + "/mux";
+    bool ok_sock = mkdir(sock_dir.c_str(), 0700) == 0;
+    std::string tmp_sock = sock_dir + "/mux.0glQCTlSwa2ZTqKU";
+    std::string dst_sock = sock_dir + "/mux";
+    std::string tmp_sock2 = sock_dir + "/mux.second";
+    std::string svc_sock = sock_dir + "/svc";
+    std::string fail_dst = sock_dir + "/failmux";
+    std::string fail_src = fail_dst + ".stage1";
+    std::string race_dst = sock_dir + "/racemux";
+    std::string race_src = race_dst + ".stage1";
+    std::string race2_dst = sock_dir + "/race2mux";
+    std::string race2_src = race2_dst + ".stage1";
+    std::string noex_dst = sock_dir + "/noexmux";
+    std::string noex_src = noex_dst + ".stage1";
+    int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv2 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv_svc = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv_fail = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv_race = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv_race2 = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int srv_noex = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    auto has_temp_socklink = [&]() -> bool {
+      DIR* d = opendir(sock_dir.c_str());
+      if (!d) return true;
+      bool found = false;
+      while (dirent* de = readdir(d)) {
+        if (strncmp(de->d_name, ".idroid-socklink.", 17) == 0) found = true;
+      }
+      closedir(d);
+      return found;
+    };
+    sockaddr_un su{};
+    su.sun_family = AF_UNIX;
+    int step = 0, err = 0;
+    bool skipped = false;
+    auto bind_listen = [&](int s, const std::string& path_str) -> bool {
+      if (path_str.size() >= sizeof su.sun_path) return false;
+      memset(&su, 0, sizeof su);
+      su.sun_family = AF_UNIX;
+      snprintf(su.sun_path, sizeof su.sun_path, "%s", path_str.c_str());
+      if (bind(s, reinterpret_cast<sockaddr*>(&su), sizeof su) != 0) return false;
+      return listen(s, 4) == 0;
+    };
+    auto connect_accept = [&](int listener, const std::string& path_str) -> bool {
+      int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (c < 0) return false;
+      memset(&su, 0, sizeof su);
+      su.sun_family = AF_UNIX;
+      snprintf(su.sun_path, sizeof su.sun_path, "%s", path_str.c_str());
+      bool ok = connect(c, reinterpret_cast<sockaddr*>(&su), sizeof su) == 0;
+      int acc = ok ? accept4(listener, nullptr, nullptr, SOCK_CLOEXEC) : -1;
+      ok = ok && acc >= 0;
+      if (acc >= 0) close(acc);
+      close(c);
+      return ok;
+    };
+    if (ok_sock && srv >= 0 && srv2 >= 0 && srv_svc >= 0 && srv_fail >= 0 && srv_race >= 0 && srv_race2 >= 0 && srv_noex >= 0) {
+      if (!bind_listen(srv, tmp_sock)) {
+        if (errno == EACCES || errno == EPERM) skipped = true;
+        else { step = 1; err = errno; ok_sock = false; }
+      }
+      if (ok_sock && !skipped && !bind_listen(srv2, tmp_sock2)) { step = 2; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped && !bind_listen(srv_svc, svc_sock)) { step = 3; err = errno; ok_sock = false; }
+      struct stat st_dst{}, st_src{};
+      // 1. Happy path: target-derived staged socket moves to dst, leaves symlink at src, survives unlink(src).
+      int r1 = (ok_sock && !skipped) ? path::link_fallback(tmp_sock.c_str(), dst_sock.c_str(), EACCES) : 0;
+      if (ok_sock && !skipped && r1 != 0) { step = 4; err = r1; ok_sock = false; }
+      if (ok_sock && !skipped && (lstat(dst_sock.c_str(), &st_dst) != 0 || !S_ISSOCK(st_dst.st_mode))) { step = 5; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped && (lstat(tmp_sock.c_str(), &st_src) != 0 || !S_ISLNK(st_src.st_mode))) { step = 6; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped && unlink(tmp_sock.c_str()) != 0) { step = 7; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped && !connect_accept(srv, dst_sock)) { step = 8; err = errno; ok_sock = false; }
+
+      // 2. Collision returns EEXIST and leaves tmp_sock2 intact.
+      int r2 = (ok_sock && !skipped) ? path::link_fallback(tmp_sock2.c_str(), dst_sock.c_str(), EACCES) : EEXIST;
+      if (ok_sock && !skipped && r2 != EEXIST) { step = 9; err = r2; ok_sock = false; }
+      if (ok_sock && !skipped && (lstat(tmp_sock2.c_str(), &st_src) != 0 || !S_ISSOCK(st_src.st_mode))) { step = 10; err = errno; ok_sock = false; }
+
+      // 3. Unrelated, reverse-alias, and cross-directory socket links keep EACCES and leave original listener live.
+      std::string cross_sock = std::string(root) + "/other/mux";
+      if (ok_sock && !skipped &&
+          (path::link_fallback(svc_sock.c_str(), (sock_dir + "/alias").c_str(), EACCES) != EACCES ||
+           path::link_fallback(svc_sock.c_str(), (sock_dir + "/svc.alias").c_str(), EACCES) != EACCES ||
+           path::link_fallback(tmp_sock2.c_str(), cross_sock.c_str(), EACCES) != EACCES ||
+           lstat(svc_sock.c_str(), &st_src) != 0 || !S_ISSOCK(st_src.st_mode) ||
+           !connect_accept(srv_svc, svc_sock))) {
+        step = 11;
+        ok_sock = false;
+      }
+
+      // 4. symlink() failure restores original socket at src without leaving dst behind.
+      if (ok_sock && !skipped && !bind_listen(srv_fail, fail_src)) { step = 12; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped) {
+        g_fail_symlink_errno = ENOSPC;
+        int r_fail = path::link_fallback(fail_src.c_str(), fail_dst.c_str(), EACCES);
+        g_fail_symlink_errno = 0;
+        if (r_fail != ENOSPC || lstat(fail_dst.c_str(), &st_dst) == 0 || errno != ENOENT ||
+            lstat(fail_src.c_str(), &st_src) != 0 || !S_ISSOCK(st_src.st_mode) ||
+            !connect_accept(srv_fail, fail_src)) {
+          step = 13;
+          err = r_fail;
+          ok_sock = false;
+        }
+      }
+
+      // 5a. Concurrent replacement of src before publication aborts cleanly: preserves the
+      // replacement src entry, leaves no dst owned by this attempt, and leaves no temp symlinks.
+      if (ok_sock && !skipped && !bind_listen(srv_race, race_src)) { step = 14; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped) {
+        g_symlink_replace_src = race_src;
+        int r_race = path::link_fallback(race_src.c_str(), race_dst.c_str(), EACCES);
+        g_symlink_replace_src.clear();
+        if (r_race != EEXIST ||
+            lstat(race_src.c_str(), &st_src) != 0 || !S_ISREG(st_src.st_mode) ||
+            lstat(race_dst.c_str(), &st_dst) == 0 || errno != ENOENT ||
+            has_temp_socklink()) {
+          step = 15;
+          err = r_race;
+          ok_sock = false;
+        }
+      }
+
+      // 5b. Concurrent publication of dst after temp symlink creation returns EEXIST,
+      // preserves the concurrent dst, restores the original live socket at src, and leaves no temp symlinks.
+      if (ok_sock && !skipped && !bind_listen(srv_race2, race2_src)) { step = 16; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped) {
+        g_symlink_create_dst = race2_dst;
+        int r_race2 = path::link_fallback(race2_src.c_str(), race2_dst.c_str(), EACCES);
+        g_symlink_create_dst.clear();
+        if (r_race2 != EEXIST ||
+            lstat(race2_dst.c_str(), &st_dst) != 0 || !S_ISREG(st_dst.st_mode) ||
+            lstat(race2_src.c_str(), &st_src) != 0 || !S_ISSOCK(st_src.st_mode) ||
+            !connect_accept(srv_race2, race2_src) ||
+            has_temp_socklink()) {
+          step = 17;
+          err = r_race2;
+          ok_sock = false;
+        }
+      }
+      // 5c. When RENAME_EXCHANGE returns EOPNOTSUPP and src is concurrently replaced with a
+      // regular file, publication declines the fallback (preserving EACCES), leaves the
+      // replacement file intact at src, creates no dst, and leaves no temp symlinks.
+      if (ok_sock && !skipped && !bind_listen(srv_noex, noex_src)) { step = 18; err = errno; ok_sock = false; }
+      if (ok_sock && !skipped) {
+        g_symlink_replace_src = noex_src;
+        path::g_test_rename_exchange = [](const char*, const char*) -> int {
+          errno = EOPNOTSUPP;
+          return -1;
+        };
+        int r_noex = path::link_fallback(noex_src.c_str(), noex_dst.c_str(), EACCES);
+        path::g_test_rename_exchange = nullptr;
+        g_symlink_replace_src.clear();
+        if (r_noex != EACCES ||
+            lstat(noex_src.c_str(), &st_src) != 0 || !S_ISREG(st_src.st_mode) ||
+            lstat(noex_dst.c_str(), &st_dst) == 0 || errno != ENOENT ||
+            has_temp_socklink()) {
+          step = 19;
+          err = r_noex;
+          ok_sock = false;
+        }
+      }
+    } else {
+      step = 99;
+      ok_sock = false;
+    }
+    if (srv_noex >= 0) close(srv_noex);
+    if (srv_race2 >= 0) close(srv_race2);
+    if (srv_race >= 0) close(srv_race);
+    if (srv_fail >= 0) close(srv_fail);
+    if (srv_svc >= 0) close(srv_svc);
+    if (srv2 >= 0) close(srv2);
+    if (srv >= 0) close(srv);
+    unlink(noex_dst.c_str()); unlink(noex_src.c_str());
+    unlink(race2_dst.c_str()); unlink(race2_src.c_str());
+    unlink(race_dst.c_str()); unlink(race_src.c_str());
+    unlink(fail_dst.c_str()); unlink(fail_src.c_str());
+    unlink(svc_sock.c_str());
+    unlink(tmp_sock.c_str()); unlink(tmp_sock2.c_str()); unlink(dst_sock.c_str());
+    rmdir(sock_dir.c_str());
+    if (!ok_sock) {
+      fprintf(stderr, "FAIL socket link_fallback checks (step=%d err=%d)\n", step, err);
+      ++failures;
+    } else if (skipped) {
+      printf("ok socket link_fallback checks (skipped: host SELinux denies AF_UNIX bind in TMPDIR)\n");
+    } else {
+      printf("ok socket link_fallback checks\n");
+    }
   }
 
   {
