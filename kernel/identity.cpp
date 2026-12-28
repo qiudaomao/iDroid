@@ -97,7 +97,8 @@ bool configure_device_model(const char* model) {
 
 bool model_overridden() { return g_model_overridden; }
 
-bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, bool dynamic_island) {
+bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height,
+                             bool dynamic_island, bool panel_overridden) {
   if (!root || !ios()) return false;
   std::string d(root);
   while (d.size() > 1 && d.back() == '/') d.pop_back();
@@ -117,9 +118,9 @@ bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, 
     fclose(f);
   }
 
-  // Ordinary iPad boots have no display-mode marker: leave their cache untouched unless an
-  // override is active or an earlier override marker must be cleared.
-  if (!phone() && !model_overridden()) {
+  // Ordinary iPad boots have no display-mode marker: leave their cache untouched unless a
+  // --device-model or --panel override is active or an earlier override marker must be cleared.
+  if (!phone() && !model_overridden() && !panel_overridden) {
     if (!had_marker) return false;
     if (unlink(cache.c_str()) == 0 || errno == ENOENT) {
       unlink(marker.c_str());

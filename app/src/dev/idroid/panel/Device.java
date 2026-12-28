@@ -411,6 +411,34 @@ enum Device {
         return displayMetrics(c, disp);
     }
 
+    /**
+     * Built-in portrait panel geometry {width, height, ppi} for iPad Pro (iPad16,3):
+     * matches the host display's physical size (even pixels for @2x logical points) on
+     * tablet/foldable screens (short side >= 1200 px, long side <= 4096 px, aspect <= 1.85),
+     * falling back to stock 11-inch iPad Pro (1668x2420@264) on narrow/tall phones.
+     */
+    static int[] padProPanelGeometry(int rawW, int rawH) {
+        int shortSide = Math.min(rawW, rawH) & ~1;
+        int longSide = Math.max(rawW, rawH) & ~1;
+        if (shortSide >= 1200 && longSide <= 4096 && (long) longSide * 100 <= (long) shortSide * 185) {
+            return new int[] {shortSide, longSide, 264};
+        }
+        return new int[] {1668, 2420, 264};
+    }
+
+    static int[] padProPanelGeometry(Context c) {
+        int[] dm = macLocalDisplayMetrics(c);
+        return padProPanelGeometry(dm[0], dm[1]);
+    }
+
+    static String padProPanelSpec(int[] geom) {
+        return geom[0] + "x" + geom[1] + "@" + geom[2];
+    }
+
+    static String padProPanelSpec(Context c) {
+        return padProPanelSpec(padProPanelGeometry(c));
+    }
+
     /** Optional max width cap for the local macOS display (0 = Auto / up to 2560 px). */
     enum MacResolutionCap {
         AUTO(0),

@@ -282,6 +282,12 @@ final class Gpu {
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (device == Device.PAD_PRO) {
+                    int[] parsed = BootStats.parsePanelSpec(
+                            BootStats.resolvePanelSpec(Device.padProPanelSpec(c),
+                                    Kernel.lines(new File(home, "ikernel.args"))));
+                    int[] geom = parsed != null ? parsed : Device.padProPanelGeometry(c);
+                    Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {
@@ -334,7 +340,7 @@ final class Gpu {
     }
 
     static boolean needsIdentityPanel(Device device, PhoneDisplay display) {
-        return device != Device.MAC && device != Device.WATCH && display == null;
+        return device != Device.MAC && device != Device.PAD_PRO && device != Device.WATCH && display == null;
     }
 
     private static boolean hasCameraProvider(File home) {

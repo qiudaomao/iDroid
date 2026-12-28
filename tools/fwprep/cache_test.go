@@ -1029,10 +1029,30 @@ func TestPhoneAndPadCachePatches(t *testing.T) {
 		if found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == 0x1A88B49DC }); found != (uuid != unknown) {
 			t.Errorf("cache %s selected snapshot gamut patch: %t", uuid, found)
 		}
-		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168, layeredIconPC, fullScreenPC, 0x222CE8D14, 0x222CE8D5C, 0x222CE8D74, 0x1A5F10D10} {
+		for _, addr := range []uint64{0x18BFF7CAC, 0x18C07A738, 0x227045778, 0x2270457B8, 0x1C5B15168, layeredIconPC, 0x222CE8D14, 0x222CE8D5C, 0x222CE8D74, 0x1A5F10D10} {
 			found := slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == addr })
 			if found != (uuid == phoneCacheUUID) {
 				t.Errorf("cache %s selected patch %#x: %t", uuid, addr, found)
+			}
+		}
+		var fullScreenMatches []codePatch
+		for _, p := range activePatches {
+			if p.addr == fullScreenPC {
+				fullScreenMatches = append(fullScreenMatches, p)
+			}
+		}
+		switch uuid {
+		case phoneCacheUUID:
+			if len(fullScreenMatches) != 1 || !slices.Equal(fullScreenMatches[0].words, fullScreenApps(0x40)) {
+				t.Errorf("phone cache fullScreenPC patches = %d, want 1 with type 0x40", len(fullScreenMatches))
+			}
+		case padProCacheUUID:
+			if len(fullScreenMatches) != 1 || !slices.Equal(fullScreenMatches[0].words, fullScreenApps(0x2)) {
+				t.Errorf("padPro cache fullScreenPC patches = %d, want 1 with type 0x2", len(fullScreenMatches))
+			}
+		default:
+			if len(fullScreenMatches) != 0 {
+				t.Errorf("cache %s unexpectedly selected fullScreenPC (%d matches)", uuid, len(fullScreenMatches))
 			}
 		}
 	}
@@ -1047,71 +1067,88 @@ func TestFullScreenApps(t *testing.T) {
 		screenSize = 0x226A192B8 // mov x19, #-1
 		garbage    = 0xDEAD0000DEAD
 	)
-	words := fullScreenApps()
-	if end := fullScreenPC + 4*uint64(len(words)); end != screenSize {
-		t.Fatalf("the patch ends at %#x, not at %#x", end, uint64(screenSize))
+	type testCase struct {
+		name       string
+		storyboard bool
+		screen     uint64
+		types      uint64
+		want       bool
 	}
-	fills := func(t *testing.T, storyboard bool, screenType, appTypes uint64) bool {
-		var x [32]uint64
-		for i := range x {
-			x[i] = garbage
+	runSuite := func(t *testing.T, appType uint32, cases []testCase) {
+		t.Helper()
+		words := fullScreenApps(appType)
+		if end := fullScreenPC + 4*uint64(len(words)); end != screenSize {
+			t.Fatalf("the patch ends at %#x, not at %#x", end, uint64(screenSize))
 		}
-		x[0], x[19] = app, app
-		pc := uint64(fullScreenPC)
-		for pc >= fullScreenPC && pc < screenSize {
-			w := words[(pc-fullScreenPC)/4]
-			next := pc + 4
-			switch {
-			case w == 0xF9405800: // ldr x0, [x0, #0xb0]
-				if x[0] != app {
-					t.Fatalf("%#x: loads from %#x", pc, x[0])
-				}
-				x[0] = info
-			case w&0xFFE0FFE0 == 0xAA0003E0: // mov xD, xM
-				x[w&31] = x[w>>16&31]
-			case w&0xFFE00000 == 0x52800000: // mov wD, #imm16
-				x[w&31] = uint64(w >> 5 & 0xFFFF)
-			case w&0x7E000000 == 0x34000000: // cbz and cbnz, w or x
-				v := x[w&31]
-				if w>>31 == 0 {
-					v = uint64(uint32(v))
-				}
-				if (v != 0) == (w>>24&1 == 1) {
-					next = pc + uint64(int64(int32(w<<8)>>13)*4)
-				}
-			case w>>26 == 0x25: // bl
-				receiver, arg := x[0], x[2]
-				for i := range 19 {
-					x[i] = garbage
-				}
-				is := func(v bool) uint64 {
-					if v {
-						return 1
-					}
-					return 0
-				}
-				switch to := pc + uint64(int64(int32(w<<6)>>6)*4); {
-				case to == 0x2281192D0 && receiver == info:
-					x[0] = is(storyboard)
-				case to == 0x2280C7630 && receiver == app:
-					x[0] = screenType
-				case to == 0x2280C7640 && receiver == app:
-					x[0] = is(appTypes&arg != 0)
-				default:
-					t.Fatalf("%#x: calls %#x of %#x", pc, to, receiver)
-				}
-			default:
-				t.Fatalf("%#x: instruction %#08x", pc, w)
+		fills := func(t *testing.T, storyboard bool, screenType, appTypes uint64) bool {
+			var x [32]uint64
+			for i := range x {
+				x[i] = garbage
 			}
-			pc = next
+			x[0], x[19] = app, app
+			pc := uint64(fullScreenPC)
+			for pc >= fullScreenPC && pc < screenSize {
+				w := words[(pc-fullScreenPC)/4]
+				next := pc + 4
+				switch {
+				case w == 0xF9405800: // ldr x0, [x0, #0xb0]
+					if x[0] != app {
+						t.Fatalf("%#x: loads from %#x", pc, x[0])
+					}
+					x[0] = info
+				case w&0xFFE0FFE0 == 0xAA0003E0: // mov xD, xM
+					x[w&31] = x[w>>16&31]
+				case w&0xFFE00000 == 0x52800000: // mov wD, #imm16
+					x[w&31] = uint64(w >> 5 & 0xFFFF)
+				case w&0x7E000000 == 0x34000000: // cbz and cbnz, w or x
+					v := x[w&31]
+					if w>>31 == 0 {
+						v = uint64(uint32(v))
+					}
+					if (v != 0) == (w>>24&1 == 1) {
+						next = pc + uint64(int64(int32(w<<8)>>13)*4)
+					}
+				case w>>26 == 0x25: // bl
+					receiver, arg := x[0], x[2]
+					for i := range 19 {
+						x[i] = garbage
+					}
+					is := func(v bool) uint64 {
+						if v {
+							return 1
+						}
+						return 0
+					}
+					switch to := pc + uint64(int64(int32(w<<6)>>6)*4); {
+					case to == 0x2281192D0 && receiver == info:
+						x[0] = is(storyboard)
+					case to == 0x2280C7630 && receiver == app:
+						x[0] = screenType
+					case to == 0x2280C7640 && receiver == app:
+						x[0] = is(appTypes&arg != 0)
+					default:
+						t.Fatalf("%#x: calls %#x of %#x", pc, to, receiver)
+					}
+				default:
+					t.Fatalf("%#x: instruction %#08x", pc, w)
+				}
+				pc = next
+			}
+			if pc != ownChoice && pc != screenSize {
+				t.Fatalf("left for %#x", pc)
+			}
+			if x[19] != app {
+				t.Fatalf("x19 is %#x", x[19])
+			}
+			return pc == screenSize
 		}
-		if pc != ownChoice && pc != screenSize {
-			t.Fatalf("left for %#x", pc)
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				if got := fills(t, c.storyboard, c.screen, c.types); got != c.want {
+					t.Errorf("fills the screen: %t, want %t", got, c.want)
+				}
+			})
 		}
-		if x[19] != app {
-			t.Fatalf("x19 is %#x", x[19])
-		}
-		return pc == screenSize
 	}
 
 	// The types SpringBoard gives an app, and its type for a screen (0: a size it does not know).
@@ -1121,29 +1158,28 @@ func TestFullScreenApps(t *testing.T) {
 		newIPhone = 0x7FFD    // a recent one
 		iPad      = 1<<32 | 2 // an iPad's alone
 	)
-	for _, c := range []struct {
-		name       string
-		storyboard bool
-		screen     uint64
-		types      uint64
-		want       bool
-	}{
-		{"recent app, unknown screen", true, 0, newIPhone, true},
-		{"iOS 11 app, unknown screen", true, 0, iPhone, true},
-		{"iPhone and iPad app, unknown screen", true, 0, newIPhone | iPad, true},
-		{"iOS 10 app, unknown screen", true, 0, oldIPhone, false},
-		{"iPad app, unknown screen", true, 0, iPad, false},
-		{"no launch storyboard, unknown screen", false, 0, newIPhone, false},
-		{"recent app, an iPhone's screen", true, 0x20, newIPhone, false},
-		{"iOS 11 app, an iPhone's screen", true, 0x20, iPhone, false},
-		{"recent app, an iPad's screen", true, 1 << 32, newIPhone, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			if got := fills(t, c.storyboard, c.screen, c.types); got != c.want {
-				t.Errorf("fills the screen: %t, want %t", got, c.want)
-			}
+	t.Run("iPhone", func(t *testing.T) {
+		runSuite(t, 0x40, []testCase{
+			{"recent app, unknown screen", true, 0, newIPhone, true},
+			{"iOS 11 app, unknown screen", true, 0, iPhone, true},
+			{"iPhone and iPad app, unknown screen", true, 0, newIPhone | iPad, true},
+			{"iOS 10 app, unknown screen", true, 0, oldIPhone, false},
+			{"iPad app, unknown screen", true, 0, iPad, false},
+			{"no launch storyboard, unknown screen", false, 0, newIPhone, false},
+			{"recent app, an iPhone's screen", true, 0x20, newIPhone, false},
+			{"iOS 11 app, an iPhone's screen", true, 0x20, iPhone, false},
+			{"recent app, an iPad's screen", true, 1 << 32, newIPhone, false},
 		})
-	}
+	})
+	t.Run("iPadPro", func(t *testing.T) {
+		runSuite(t, 0x2, []testCase{
+			{"iPad app, unknown screen", true, 0, iPad, true},
+			{"universal app, unknown screen", true, 0, newIPhone | iPad, true},
+			{"iPhone-only app, unknown screen", true, 0, newIPhone, false},
+			{"iPad app, no launch storyboard", false, 0, iPad, false},
+			{"iPad app, known iPad screen", true, 1 << 32, iPad, false},
+		})
+	})
 }
 
 func TestCPUOverlay(t *testing.T) {

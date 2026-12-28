@@ -440,6 +440,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
             int[] geom = Device.macPanelGeometry(context);
             defaultAspect = (float) geom[0] / geom[1];
+        } else if (device == Device.PAD_PRO) {
+            int[] geom = Device.padProPanelGeometry(context);
+            defaultAspect = (float) geom[0] / geom[1];
         } else {
             defaultAspect = device.aspect;
         }

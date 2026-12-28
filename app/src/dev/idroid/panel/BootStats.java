@@ -121,7 +121,7 @@ final class BootStats {
         return result;
     }
 
-    private static int[] parsePanelSpec(String spec) {
+    static int[] parsePanelSpec(String spec) {
         if (spec == null) return null;
         int n = spec.length();
         int i = 0;

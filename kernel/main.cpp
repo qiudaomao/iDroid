@@ -368,7 +368,8 @@ int main(int argc, char** argv) {
     const auto& phone = identity::get();
     const unsigned width = iokit::g_panel_width ? iokit::g_panel_width : phone.panel_width;
     const unsigned height = iokit::g_panel_height ? iokit::g_panel_height : phone.panel_height;
-    identity::sync_mobilegestalt_mode(root, width, height, iokit::g_dynamic_island);
+    const bool panel_overridden = width != phone.panel_width || height != phone.panel_height;
+    identity::sync_mobilegestalt_mode(root, width, height, iokit::g_dynamic_island, panel_overridden);
   }
   {
     // A boot starts with no POSIX shared memory objects.

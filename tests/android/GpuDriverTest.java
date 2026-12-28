@@ -711,8 +711,24 @@ public class GpuDriverTest {
             if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
             if (!Gpu.needsIdentityPanel(Device.PAD, null))
                 throw new AssertionError("iPad must wait for identity before GPU mode");
-            if (!Gpu.needsIdentityPanel(Device.PAD_PRO, null))
-                throw new AssertionError("iPad Pro must wait for identity before GPU mode");
+            if (Gpu.needsIdentityPanel(Device.PAD_PRO, null))
+                throw new AssertionError("iPad Pro does not read identity panel");
+            if (!Arrays.equals(Device.padProPanelGeometry(1680, 2520), new int[] {1680, 2520, 264}))
+                throw new AssertionError("padPro portrait physical size");
+            if (!Arrays.equals(Device.padProPanelGeometry(2520, 1680), new int[] {1680, 2520, 264}))
+                throw new AssertionError("padPro landscape physical size");
+            if (!"1680x2520@264".equals(Device.padProPanelSpec(Device.padProPanelGeometry(2520, 1680))))
+                throw new AssertionError("padPro spec");
+            if (!Arrays.equals(Device.padProPanelGeometry(1600, 2560), new int[] {1600, 2560, 264}))
+                throw new AssertionError("padPro 16:10 tablet");
+            if (!Arrays.equals(Device.padProPanelGeometry(1681, 2521), new int[] {1680, 2520, 264}))
+                throw new AssertionError("padPro even alignment");
+            if (!Arrays.equals(Device.padProPanelGeometry(1968, 2184), new int[] {1968, 2184, 264}))
+                throw new AssertionError("padPro foldable");
+            for (int[] small : new int[][] {{1080, 2400}, {1440, 3168}, {0, 0}, {2500, 5000}}) {
+                if (!Arrays.equals(Device.padProPanelGeometry(small[0], small[1]), new int[] {1668, 2420, 264}))
+                    throw new AssertionError("padPro fallback for " + small[0] + "x" + small[1]);
+            }
             if (!Gpu.needsIdentityPanel(Device.PHONE, null))
                 throw new AssertionError("phone without display must wait for identity");
             if (Gpu.needsIdentityPanel(Device.PHONE, new PhoneDisplay(390, 3)))

@@ -173,6 +173,60 @@ int main() {
         ++cfails;
       }
 
+      // 6. iPad --panel override clears cache and writes marker.
+      write_cache();
+      if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1680, 2520, false, true) ||
+          exists(mgcache) || !exists(marker)) {
+        fprintf(stderr, "FAIL iPad panel override cache invalidation\n");
+        ++cfails;
+      }
+      {
+        char buf[96] = {};
+        if (FILE* f = fopen(marker.c_str(), "r")) {
+          if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+          fclose(f);
+        }
+        if (strncmp(buf, "1680x2520@", 10) != 0) {
+          fprintf(stderr, "FAIL iPad panel override marker: %s\n", buf);
+          ++cfails;
+        }
+      }
+
+      // 7. Repeated iPad --panel override boot with same geometry keeps cache.
+      write_cache();
+      if (identity::sync_mobilegestalt_mode(proot.c_str(), 1680, 2520, false, true) ||
+          !exists(mgcache)) {
+        fprintf(stderr, "FAIL repeated iPad panel override boot cleared cache\n");
+        ++cfails;
+      }
+
+      // 8. Changing iPad --panel override geometry clears cache and updates marker.
+      write_cache();
+      if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1668, 2420, false, true) ||
+          exists(mgcache) || !exists(marker)) {
+        fprintf(stderr, "FAIL changed iPad panel override cache invalidation\n");
+        ++cfails;
+      }
+      {
+        char buf[96] = {};
+        if (FILE* f = fopen(marker.c_str(), "r")) {
+          if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+          fclose(f);
+        }
+        if (strncmp(buf, "1668x2420@", 10) != 0) {
+          fprintf(stderr, "FAIL changed iPad panel override marker: %s\n", buf);
+          ++cfails;
+        }
+      }
+
+      // 9. Reverting iPad --panel override clears cache and removes marker.
+      write_cache();
+      if (!identity::sync_mobilegestalt_mode(proot.c_str(), 1488, 2266, false, false) ||
+          exists(mgcache) || exists(marker)) {
+        fprintf(stderr, "FAIL revert iPad panel override boot\n");
+        ++cfails;
+      }
+
       std::filesystem::remove_all(pbase, ec);
       _exit(cfails ? 1 : 0);
     }

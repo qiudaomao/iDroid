@@ -29,9 +29,10 @@ struct Identity {
 bool configure_device_model(const char* model);
 bool model_overridden();
 // Drops MobileGestalt's cache when display geometry, Dynamic Island, or an active --device-model
-// override changes from the previous boot. Unmodified iPad boots are left untouched unless an
-// earlier override marker must be cleared. Returns true when the cache/marker was updated.
-bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height, bool dynamic_island);
+// or --panel override changes from the previous boot. Unmodified iPad boots are left untouched
+// unless an earlier override marker must be cleared. Returns true when the cache/marker was updated.
+bool sync_mobilegestalt_mode(const char* root, unsigned width, unsigned height,
+                             bool dynamic_island, bool panel_overridden = false);
 // Optional phone display for this boot. The dimensions are backing pixels.
 bool configure_display(const char* spec);
 unsigned display_scale();
