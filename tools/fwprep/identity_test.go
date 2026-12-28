@@ -83,6 +83,10 @@ func TestWriteIdentityDevices(t *testing.T) {
 			"hostname=iPad",
 			"panel_width=1488", "panel_height=2266", "panel_ppi=326",
 		}},
+		{"iPad16,3", "iPad16,3", "iPad16,3", []string{
+			"hostname=iPad",
+			"panel_width=1668", "panel_height=2420", "panel_ppi=264",
+		}},
 		// A model with no built-in panel on record gets no panel or hostname
 		// lines: ikernel's defaults stand for those.
 		{"iPhone15,2", "D73AP", "D73", nil},

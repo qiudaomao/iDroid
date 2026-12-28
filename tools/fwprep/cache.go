@@ -1057,7 +1057,7 @@ func selectCodePatches(dir string) {
 	id := fmt.Sprintf("%x", uuid)
 	if id == phoneCacheUUID {
 		activePatches = codePatches
-	} else if id == padCacheUUID {
+	} else if isPadCache(id) {
 		for _, p := range codePatches {
 			if p.phone && p.alsoPad {
 				activePatches = append(activePatches, p)
@@ -1214,8 +1214,13 @@ func saveRestoreFiles(dir string) error {
 // itself has Metal. Those can differ on the same boot.
 const phoneCacheUUID = "2031cc2ca338374fac86d04d7e4b2b5c"
 const padCacheUUID = "a9b5c49dec3a39079f126fb734da05a1"
+const padProCacheUUID = "261d99193a7b3da398aff3b1ad5f242e"
 const cpuFile = "idroid-cpu"
 const cpuAppsFile = "idroid-cpu-apps"
+
+func isPadCache(id string) bool {
+	return id == padCacheUUID || id == padProCacheUUID
+}
 
 // For what a system needs with a GPU as well: the patches ikernel makes in each process's own
 // copy of the cache on iOS, whatever draws the window server (kernel/loader.cpp).
@@ -1236,7 +1241,7 @@ func saveCPUOverlay(dir string) error {
 	_, err = f.ReadAt(uuid[:], 0x58)
 	f.Close()
 	id := hex.EncodeToString(uuid[:])
-	if err != nil || (id != phoneCacheUUID && id != padCacheUUID) {
+	if err != nil || (id != phoneCacheUUID && !isPadCache(id)) {
 		return nil
 	}
 	if id == phoneCacheUUID {
@@ -1262,7 +1267,7 @@ func saveCPUFile(main, dir, id, name string) error {
 	var out strings.Builder
 	fmt.Fprintf(&out, "uuid %s\n", id)
 	for _, p := range codePatches {
-		if p.cpuSubcache == "" || (id == padCacheUUID && !p.padCPU) || overlayFile(p) != name {
+		if p.cpuSubcache == "" || (isPadCache(id) && !p.padCPU) || overlayFile(p) != name {
 			continue
 		}
 		if err := checkCPUCode(main+p.cpuSubcache, p); err != nil {

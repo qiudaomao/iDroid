@@ -87,6 +87,12 @@ public class GpuDriverTest {
         if (adapted.size() != 3) throw new AssertionError("iPad with adapter");
         checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
         checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        List<Gpu.Attempt> padPro = Gpu.attempts(Device.PAD_PRO, system, false, false);
+        if (padPro.size() != 2) throw new AssertionError("iPad Pro without adapter");
+        checkAttempt(padPro.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(padPro.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        if (Gpu.Probe.SERVICES.message(Device.PAD_PRO, true) != R.string.gpu_pad_services)
+            throw new AssertionError("iPad Pro SERVICES message");
         checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
 
@@ -477,7 +483,7 @@ public class GpuDriverTest {
                 Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
         if (edrPinned != device.ios() || compOff != device.ios())
             throw new AssertionError("SDR HDR env for " + device + "/" + attempt.probe);
-        if (device == Device.PHONE) {
+        if (device.oledHdr()) {
             List<String> hdrOpts = new java.util.ArrayList<>();
             Gpu.addRenderingEnvironment(hdrOpts, device, attempt, true);
             boolean hdrEdrPinned = java.util.Collections.indexOfSubList(hdrOpts,
@@ -489,7 +495,7 @@ public class GpuDriverTest {
             boolean hdrNoRefl = java.util.Collections.indexOfSubList(hdrOpts,
                     Arrays.asList("--system-env", "CA_DISABLE_REFLECTION_COMPENSATION=1")) >= 0;
             if (hdrEdrPinned || !hdrCompOff || !hdrFp16 || !hdrNoRefl)
-                throw new AssertionError("phone HDR boot env mismatch");
+                throw new AssertionError("OLED HDR boot env mismatch for " + device);
             // Effective-probe and driver gating: Probe.APPS, Probe.SERVICES, and PanVK stay SDR;
             // an adapter attempt promoted to Probe.YES enables HDR.
             Gpu.Attempt sysYes = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
@@ -497,6 +503,7 @@ public class GpuDriverTest {
             Gpu.Attempt adaptApps = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, true, Gpu.Probe.APPS);
             Gpu.Attempt panvkYes = new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.YES);
             if (!Gpu.supportsGuestHdr(Device.PHONE, sysYes, Gpu.Probe.YES, true)
+                    || !Gpu.supportsGuestHdr(Device.PAD_PRO, sysYes, Gpu.Probe.YES, true)
                     || Gpu.supportsGuestHdr(Device.PHONE, sysApps, Gpu.Probe.APPS, true)
                     || !Gpu.supportsGuestHdr(Device.PHONE, adaptApps, Gpu.Probe.YES, true)
                     || Gpu.supportsGuestHdr(Device.PHONE, panvkYes, Gpu.Probe.YES, true)
@@ -504,6 +511,15 @@ public class GpuDriverTest {
                     || Gpu.supportsGuestHdr(Device.TV, sysYes, Gpu.Probe.YES, false)
                     || Gpu.supportsGuestHdr(Device.PAD, sysYes, Gpu.Probe.YES, true))
                 throw new AssertionError("supportsGuestHdr gating mismatch");
+        } else if (device == Device.PAD) {
+            List<String> hdrOpts = new java.util.ArrayList<>();
+            Gpu.addRenderingEnvironment(hdrOpts, device, attempt, true);
+            boolean hdrEdrPinned = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0")) >= 0;
+            boolean hdrFp16 = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_FORCE_FP16_FRAMEBUFFER=1")) >= 0;
+            if (!hdrEdrPinned || hdrFp16)
+                throw new AssertionError("LCD iPad must stay SDR even with hdrDisplay=true");
         }
     }
 
@@ -639,6 +655,7 @@ public class GpuDriverTest {
         Gpu.Attempt system = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkVibrancy(Device.PHONE, system, true);
         checkVibrancy(Device.PAD, new Gpu.Attempt(Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL), true);
+        checkVibrancy(Device.PAD_PRO, system, true);
         checkVibrancy(Device.PHONE, new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS), false);
         checkVibrancy(Device.MAC, system, false);
         checkVibrancy(Device.WATCH, system, false);
@@ -694,6 +711,8 @@ public class GpuDriverTest {
             if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
             if (!Gpu.needsIdentityPanel(Device.PAD, null))
                 throw new AssertionError("iPad must wait for identity before GPU mode");
+            if (!Gpu.needsIdentityPanel(Device.PAD_PRO, null))
+                throw new AssertionError("iPad Pro must wait for identity before GPU mode");
             if (!Gpu.needsIdentityPanel(Device.PHONE, null))
                 throw new AssertionError("phone without display must wait for identity");
             if (Gpu.needsIdentityPanel(Device.PHONE, new PhoneDisplay(390, 3)))

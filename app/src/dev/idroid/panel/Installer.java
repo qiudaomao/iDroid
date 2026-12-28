@@ -214,7 +214,7 @@ final class Installer {
                     return;
                 }
                 boolean newer = installed && bundled && GuestFiles.differs(activity, InstallJobs.HELPER, info.getParentFile());
-                int message = device == Device.PAD
+                int message = device.ipad()
                         ? (installed ? R.string.helper_remove_pad : R.string.helper_install_pad)
                         : (installed ? R.string.helper_remove_confirm : R.string.helper_install_confirm);
                 activity.runOnUiThread(() -> {

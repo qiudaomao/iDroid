@@ -270,6 +270,19 @@ var padFills = map[string][]byte{
 	"board-id":                u32(0x04),
 }
 
+// iPad Pro 11-inch (M4), Wi-Fi (iPad16,3, J717AP, M4 T8132, board 8): Tandem OLED
+// panel at @2x. Model numbers A2836 / MVV83 are the retail Wi-Fi identifiers; serials
+// are placeholders (each install generates its own device-identity).
+var padProFills = map[string][]byte{
+	"serial-number":           []byte("F2LXJ0NN0J71\x00"),
+	"mlb-serial-number":       []byte("C07J71700000000AB\x00"),
+	"region-info":             []byte("LL/A\x00"),
+	"model-number":            []byte("MVV83\x00"),
+	"regulatory-model-number": []byte("A2836\x00"),
+	"chip-id":                 u32(0x8132),
+	"board-id":                u32(0x08),
+}
+
 func doubleScaleAdded() map[string][]kv {
 	chosen := append([]kv{}, phoneAdded["chosen"]...)
 	return map[string][]kv{"chosen": append(chosen, kv{"display-scale", vData(u32(2))})}
@@ -462,6 +475,9 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	pad := strings.HasPrefix(cstr(m), "iPad")
 	if pad {
 		deviceFills, deviceAdded = padFills, doubleScaleAdded()
+		if cstr(m) == "iPad16,3" {
+			deviceFills = padProFills
+		}
 	}
 	homeView := cstr(m) == "HomeAccessory17,1"
 	if homeView {
@@ -766,10 +782,10 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		// No Apple Exclaves or hardware Secure Indicator Light exist on Android.
 		node.props.del("sil-enabled")
 		clampBacklightEDRHeadroom(&node.props)
-		// On the OLED phone the same interface is a virtual control, not a claim
+		// On OLED phones and iPads the same interface is a virtual control, not a claim
 		// about the physical panel. Without it CoreBrightness ignores slider changes.
 		// Only where the tree's backlight node has its marketing table (backlightTable).
-		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") && backlightTable(dt) {
+		if lcd(dt) || (strings.HasPrefix(cstr(m), "iPhone") && backlightTable(dt)) || strings.HasPrefix(cstr(m), "iPad") {
 			node.children = append(node.children, backlightService(node, id))
 		}
 	}

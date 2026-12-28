@@ -76,6 +76,8 @@ var firmwares = map[string]firmwareSet{
 	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j313ap.im4p", 43208, "", 0},
 	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
 	"iPad14,1": {11076975641, "141-10472-224.dmg.aea", 8053063680, "141-09336-234.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j310ap.im4p", 40079, "", 0},
+	// iPad Pro 11-inch (M4), Wi-Fi: iPadOS 27.2.1 (24B156), Tandem OLED, laid out as the phone's.
+	"iPad16,3": {12627277487, "141-09701-225.dmg.aea", 8724152320, "141-10366-234.dmg.aea", 2415919104, appCryptexImage, appCryptexSize, "DeviceTree.j717ap.im4p", 61226, "", 0},
 	// HomeView: 27.3 (24V669), laid out as the watch's.
 	"HomeAccessory17,1": {8534079936, "141-74088-081.dmg.aea", 7449083904, "", 0, "", 0, "DeviceTree.j490ap.im4p", 48817, "", 0},
 	// Apple TV 4K (3rd generation): tvOS 27.3 (24K312).

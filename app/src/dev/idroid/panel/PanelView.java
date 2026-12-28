@@ -419,7 +419,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }) : null;
         phone = device == Device.PHONE;
         // The iPad takes an Apple Pencil; the iPhone and the Mac take none, so a mouse.
-        pen = new PenState(device == Device.PAD ? PenState.Target.PENCIL
+        pen = new PenState(device.ipad() ? PenState.Target.PENCIL
                 : device == Device.PHONE || mac ? PenState.Target.MOUSE : PenState.Target.NONE);
         penMouse = pen.mouse();
         pencil = pen.pencil();
@@ -434,7 +434,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         phoneDisplayPrefs = device == Device.PHONE
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
-        padZoomPrefs = device == Device.PAD ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        padZoomPrefs = device.ipad() ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
@@ -445,7 +445,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
         saverOn = saverOnNow();
-        zoomButton = device == Device.PAD || homeView ? new ZoomButton(context) : null;
+        zoomButton = device.ipad() || homeView ? new ZoomButton(context) : null;
         if (device.ios()) setPointerIcon(android.view.PointerIcon.getSystemIcon(context, android.view.PointerIcon.TYPE_NULL));
         if (padZoomPrefs != null)
             zoomTakes = padZoomPrefs.getBoolean(PAD_ZOOM, true);

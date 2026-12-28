@@ -47,7 +47,7 @@ public class MainActivity extends Activity {
     };
 
     private void registerOplusStylusReceiver() {
-        if (oplusStylusRegistered || Device.current(this) != Device.PAD) return;
+        if (oplusStylusRegistered || !Device.current(this).ipad()) return;
         android.content.IntentFilter filter = new android.content.IntentFilter();
         filter.addAction(ACTION_OPLUS_PENCIL_DOUBLE_CLICK);
         filter.addAction(ACTION_OPLUS_PENCIL_SINGLE_CLICK);
@@ -611,7 +611,7 @@ public class MainActivity extends Activity {
         } else {
             // Physical keys must reach dispatchKeyEvent before an Android IME.
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
-            if (device == Device.PAD || device == Device.HOMEVIEW) content = panel.withZoomButton();
+            if (device.ipad() || device == Device.HOMEVIEW) content = panel.withZoomButton();
             else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
             if (tv) content = withTvControls(panel, content);
         }

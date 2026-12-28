@@ -1015,7 +1015,7 @@ func TestPhoneAndPadCachePatches(t *testing.T) {
 	defer func() { activePatches = old }()
 	dir := t.TempDir()
 	const unknown = "00000000000000000000000000000000"
-	for _, uuid := range []string{phoneCacheUUID, padCacheUUID, unknown} {
+	for _, uuid := range []string{phoneCacheUUID, padCacheUUID, padProCacheUUID, unknown} {
 		header := make([]byte, 0x68)
 		id, err := hex.DecodeString(uuid)
 		if err != nil {
@@ -1261,6 +1261,21 @@ func TestCPUOverlay(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(dir, alwaysFile)); err != nil || string(got) != "uuid "+padCacheUUID+"\n10040 44440000\nend\n" {
 		t.Fatalf("pad must get the always patches verified for it: %q, %v", got, err)
+	}
+	id, _ = hex.DecodeString(padProCacheUUID)
+	copy(header[0x58:], id)
+	write(main, header)
+	if err := saveCPUOverlay(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "uuid "+padProCacheUUID+"\n30040 22220000\nend\n" {
+		t.Fatalf("pad pro must only get shared targets: %q, %v", got, err)
+	}
+	if _, err := os.Stat(apps); !os.IsNotExist(err) {
+		t.Fatal("app overlay written for pad pro UUID")
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, alwaysFile)); err != nil || string(got) != "uuid "+padProCacheUUID+"\n10040 44440000\nend\n" {
+		t.Fatalf("pad pro must get the always patches verified for it: %q, %v", got, err)
 	}
 	le.PutUint64(b[0x40:], 0x30000)
 	write(main+".17", b)

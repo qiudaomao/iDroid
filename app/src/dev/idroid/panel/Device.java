@@ -11,8 +11,8 @@ import java.nio.file.Files;
 
 /**
  * Each device has its own firmware. tools/fwprep/install.go lists the downloadable ones.
- * The iPhone uses files/ itself. Apple Watch, iPad, Mac, Apple TV, HomeView and Vision Pro use
- * files/watch/, files/pad/, files/mac/, files/tv/, files/homeview/ and files/vision/. The welcome screen or
+ * The iPhone uses files/ itself. Apple Watch, iPad, iPad Pro, Mac, Apple TV, HomeView and Vision Pro use
+ * files/watch/, files/pad/, files/pad-pro/, files/mac/, files/tv/, files/homeview/ and files/vision/. The welcome screen or
  * Settings selects one device at a time and records its model in files/device, absent for the
  * phone.
  */
@@ -71,6 +71,25 @@ enum Device {
             new long[] {40094L, 8965061L, 2415919104L, 8053063680L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1488f / 2266f, 1488),
+    /**
+     * iPad Pro 11-inch (M4), Wi-Fi (J717AP): Tandem OLED panel with EDR/HDR10 support,
+     * iPadOS 27.2.1 (24B156), laid out as the phone's with OS and App cryptexes.
+     */
+    PAD_PRO("iPad16,3", "iPad Pro 11-inch (M4)", "iPad", "iPadOS", "27.2.1", "24B156", "pad-pro",
+            "https://updates.cdn-apple.com/2026FallFCS/5b69d25c-7aa6-4d1a-8348-573b5d045d66/"
+                    + "iPad_Pro_M4_27.2.1_24B156_Restore.ipsw",
+            12627277487L,
+            new String[] {
+                    "Firmware/all_flash/DeviceTree.j717ap.im4p",
+                    "141-08824-252.dmg",
+                    "141-10366-234.dmg.aea",
+                    "141-09701-225.dmg.aea"
+            },
+            // The ZIP stores 61012 bytes for the tree. fwprep checks its 61226 bytes after inflation.
+            // The App cryptex is the phone's image, stored in 8965061 bytes here too.
+            new long[] {61012L, 8965061L, 2415919104L, 8724152320L},
+            new long[] {15_500_000_000L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            52_000_000_000L, 1668f / 2420f, 1668),
     /** MacBook Air (M1, J313AP). Universal macOS 27.2.1 (26B131) IPSW with OS and App cryptexes. */
     MAC("MacBookAir10,1", "MacBook Air", "Mac", "macOS", "27.2.1", "26B131", "mac",
             "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
@@ -159,12 +178,22 @@ enum Device {
         return n;
     }
 
+    /** Whether the device is an iPad (iPad mini or iPad Pro). */
+    boolean ipad() {
+        return this == PAD || this == PAD_PRO;
+    }
+
     /**
      * Whether the device's system is iOS, a phone's or an iPad's: with SpringBoard, the apps
      * of the App Store's kind, and room for iDroid's own daemons, which are built for it.
      */
     boolean ios() {
-        return this == PHONE || this == PAD;
+        return this == PHONE || ipad();
+    }
+
+    /** Whether the device has an OLED panel with EDR/HDR10 scanout support. */
+    boolean oledHdr() {
+        return this == PHONE || this == PAD_PRO;
     }
 
     /** Whether the device is an iPhone: the phone's own controls (quick actions, picture in picture). */
@@ -217,7 +246,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH, TV, HOMEVIEW, VISION};
+        return new Device[] {PHONE, PAD, PAD_PRO, MAC, WATCH, TV, HOMEVIEW, VISION};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */

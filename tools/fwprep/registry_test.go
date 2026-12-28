@@ -506,6 +506,9 @@ func TestBacklightControl(t *testing.T) {
 	if d := find(buildRegistry(tree("iPhone14,7", false), false)); d == nil {
 		t.Error("phone: missing virtual brightness control")
 	}
+	if d := find(buildRegistry(tree("iPad16,3", false), false)); d == nil {
+		t.Error("iPad Pro OLED: missing virtual brightness control")
+	}
 	if d := find(buildRegistry(tree("Watch6,1", false), false)); d != nil {
 		t.Error("watch: unexpected brightness control")
 	}
@@ -1705,6 +1708,7 @@ func TestFillZeroDeviceTreeProperties(t *testing.T) {
 	}{
 		{"iPhone14,7", false, "20\n", registryVersion, u32(0x8110), u32(0x0E), true},
 		{"iPad14,1", false, "pad-11\n", padRegistryVersion, u32(0x8110), u32(0x04), true},
+		{"iPad16,3", false, "pad-12\n", padRegistryVersion, u32(0x8132), u32(0x08), true},
 		{"Watch7,1", false, "3.6\n", watchRegistryVersion, u32(0x8310), u32(0x08), false},
 		{"MacBookAir10,1", true, "mac-10\n", macRegistryVersion, u32(0x8103), u32(0x22), true},
 	} {

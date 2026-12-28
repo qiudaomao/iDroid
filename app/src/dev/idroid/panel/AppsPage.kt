@@ -31,7 +31,7 @@ internal class AppsPage(a: SettingsActivity) : SettingsPage(a) {
                 link(R.string.clip_title, keywords = "copy paste 复制 粘贴 同步") { GuestClipboard.menu(a) }
                     .takeIf { device == Device.PHONE },
             ),
-            footer = text(if (device == Device.PAD) R.string.share_detail_pad else R.string.share_detail),
+            footer = text(if (device.ipad()) R.string.share_detail_pad else R.string.share_detail),
         ))
         add(Section(
             listOf(link(R.string.folder_title, keywords = "files directory 文件 目录") { AndroidFolder.choose(a, device) }),

@@ -992,7 +992,7 @@ void add_virtual_services() {
   }
 
   if (!is_apple_tv()) {
-    // On OLED phones with a host HDR display (--hdr-display), restore DeviceTree EDR headroom
+    // On OLED phones and iPads with a host HDR display (--hdr-display), restore DeviceTree EDR headroom
     // so libEDR / QuartzCore can drive extended dynamic range instead of clamping to 1.0.
     // LCD devices (e.g. iPad14,1, which carry milliAmps2DACTablePart1 and no EDR keys) stay SDR.
     if (g_hdr_display && !identity::mac()) {
@@ -8300,7 +8300,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2], delta);
           if (g_hdr_display && !identity::tv() && !identity::mac() &&
               inband.size() >= 0x386 + delta) {
-            // On OLED phones (iPhone14,7 / 24B156), SwapEnd carries per-frame DCP brightness
+            // On OLED phones and iPads (24B156), SwapEnd carries per-frame DCP brightness
             // updates at +0x354 (valid), +0x358 (flags; bit 16 = 0x10000 when EDR headroom > 1),
             // +0x35e (double NitsPhysical), and +0x37e (double inv_headroom = NitsSDR / NitsPhysical,
             // matching the 1/headroom factor QuartzCore applied to SDR layers in this swap).
