@@ -434,7 +434,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         phoneDisplayPrefs = device == Device.PHONE
                 ? context.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE) : null;
         macTouchPrefs = mac ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
-        padZoomPrefs = device.ipad() ? context.getSharedPreferences("panel", Context.MODE_PRIVATE) : null;
+        padZoomPrefs = null;
         if (mac) {
             setPointerIcon(PointerIcon.getSystemIcon(context, PointerIcon.TYPE_NULL));
             naturalScroll = MacDesktop.effectiveNaturalScroll(MacDesktopPrefs.load(context));
@@ -448,7 +448,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         readyAtLatest = watch ? WATCH_READY_MS : mac ? MAC_READY_MS : READY_AT_LATEST_MS;
         saverOn = saverOnNow();
-        zoomButton = device.ipad() || homeView ? new ZoomButton(context) : null;
+        zoomButton = homeView ? new ZoomButton(context) : null;
         if (device.ios()) setPointerIcon(android.view.PointerIcon.getSystemIcon(context, android.view.PointerIcon.TYPE_NULL));
         if (padZoomPrefs != null)
             zoomTakes = padZoomPrefs.getBoolean(PAD_ZOOM, true);
