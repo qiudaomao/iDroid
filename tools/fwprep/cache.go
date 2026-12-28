@@ -236,6 +236,20 @@ var codePatches = []codePatch{
 		words: []uint32{0x911E8108}},
 	{addr: 0x1B41B2640, cpuSubcache: ".13", always: true, padCPU: true, sum: "1239d82441fbff8dac609ced4f401f6f5aba694f4442a062fb46c0ca8a689db0",
 		words: []uint32{0x911E8108}},
+	// QuartzCore (24B156): without a hardware MSR HDR accelerator
+	// (IOSurfaceAcceleratorCapabilitiesHDR stripped in kernel/iokit.cpp) and with
+	// IsVirtualDevice false, the HDRProcessing output pixel format selector falls back
+	// to 3-plane FP16 ('rg3h') for HDR display targets. HDRProcessing's
+	// DolbyVisionComposer disables its modern GPU MSR-matching path whenever the output
+	// surface has 3 planes, and its legacy fallback has no unpacked 'x420' HDR10 path
+	// for InternalPanelOLED + 'rg3h', falling through to fwrd2RGBPlane with a zeroed
+	// polynomial table (solid dark green video). Return 1-plane FP16 'RGhA' instead
+	// (matching QuartzCore's own IsVirtualDevice branch in the same function):
+	// mov w23, #0x6841; movk w23, #0x5247, lsl #16. Verified on iPhone14,7, iPad14,1,
+	// and iPad16,3 (all share the 24B156 QuartzCore image at these addresses).
+	{addr: 0x1844DD7C4, cpuSubcache: ".01", always: true, padCPU: true,
+		sum:   "8b2e091c97d048167e6fa4bfedf02c16aea6b98a737000bbe85992e584003bd4",
+		words: []uint32{0x528D0837, 0x72AA48F7}},
 	// AVIOKitOutputSettingsAssistantVideoEncoderCapabilities on iPhone 24B156:
 	// averageNonDroppableFrameIntervalIsSupportedByDefaultEncoderForVideoCodec:
 	// assumes any H.264 encoder supports temporal layers. The software encoder
