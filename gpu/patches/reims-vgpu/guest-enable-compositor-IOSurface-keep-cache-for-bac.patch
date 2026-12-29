@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Tue, 29 Dec 2026 15:18:39 +0800
+Subject: [PATCH] guest: enable compositor IOSurface keep-cache for backboardd
+
+Recognize backboardd alongside WindowServer in countsClients() and give
+compositors a 512 MiB keep-cache byte cap (vs 256 MiB for ordinary
+processes), building on upstream's adaptive kKeepWideViews=40 limit, so
+active FP16 display and HDR transform ring surfaces are not evicted and
+re-created every frame.
+
+Upstream-Status: Pending
+
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ guest/bundle/src/RgfxIOSurface.h  |  3 +++
+ guest/bundle/src/RgfxIOSurface.mm | 24 +++++++++++++++++++-----
+ guest/bundle/tests/shell_tests.mm | 12 ++++++++++--
+ 3 files changed, 32 insertions(+), 7 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxIOSurface.h b/guest/bundle/src/RgfxIOSurface.h
+index c377d4652277dccafd89d381e3bb55d683c6d71f..22cf54c9abcf2715281b4e0a0d524ae6428a4aa4 100644
+--- a/guest/bundle/src/RgfxIOSurface.h
++++ b/guest/bundle/src/RgfxIOSurface.h
+@@ -267,6 +267,9 @@ void rgfxIOSurfaceKeepTimeForTests(uint64_t nowNs);
+ /// WindowServer's does (RgfxIOSurface.mm): for the tests.
+ void rgfxIOSurfaceKeepCountClients(bool on);
+ 
++/// Returns the active keep-cache byte cap for unit tests.
++uint64_t rgfxIOSurfaceKeepMaxBytesForTests(void);
++
+ /// Whether the kext answers surfaces' lock and unlock seeds to this process's device
+ /// (kRgfxKextFeatureSurfaceSeeds): the "surface copies" summary says so, "unknown" before a device
+ /// says.
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index faded8696586324aac84bfa31e8c3984fc2ed6a3..9d8d605ed857e1fa5156869ddae05604a4cb1d67 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -1630,6 +1630,7 @@ bool misfits(const RgfxSurfaceShadow &view, size_t plane, uint64_t texel)
+ constexpr size_t kKeepMaxViews = 8;
+ constexpr size_t kKeepWideViews = 40;
+ constexpr uint64_t kKeepMaxBytes = 256ull << 20;
++constexpr uint64_t kKeepCompositorMaxBytes = 512ull << 20;
+ constexpr uint64_t kKeepNs = 50ull * 1000 * 1000;
+ constexpr uint64_t kKeepHeldNs = 1000ull * 1000 * 1000;
+ // How long after a view's last texture another over its surface may be the compositor's next pass
+@@ -1652,7 +1653,8 @@ bool viewAloneHolds(const RgfxSurfaceShadow &view)
+ }
+ 
+ /// Whether the keep keeps a cached block's view while another process holds its surface: in
+-/// WindowServer, or as the tests set it (rgfxIOSurfaceKeepCountClients); -1 until first asked.
++/// WindowServer or backboardd, or as the tests set it (rgfxIOSurfaceKeepCountClients); -1 until
++/// first asked.
+ std::atomic<int> gCountsClients{-1};
+ 
+ bool countsClients()
+@@ -1660,7 +1662,8 @@ bool countsClients()
+ 	int on = gCountsClients.load(std::memory_order_relaxed);
+ 	if (on < 0) {
+ 		const char *name = getprogname();
+-		on = name != nullptr && strcmp(name, "WindowServer") == 0;
++		on = name != nullptr &&
++		     (strcmp(name, "WindowServer") == 0 || strcmp(name, "backboardd") == 0);
+ 		int unset = -1;
+ 		if (!gCountsClients.compare_exchange_strong(unset, on, std::memory_order_relaxed))
+ 			on = unset;
+@@ -1668,6 +1671,11 @@ bool countsClients()
+ 	return on != 0;
+ }
+ 
++uint64_t keepMaxBytes()
++{
++	return countsClients() ? kKeepCompositorMaxBytes : kKeepMaxBytes;
++}
++
+ /// Whether another process holds `view`'s surface, where the keep counts them: the kext's count
+ /// of its clients in the block's header (RgfxSurfaceHeader::clients) is past this process's one.
+ /// A block not cached has no count.
+@@ -1752,10 +1760,11 @@ uint64_t keepNow(const Keep &k)
+ void trim(Keep &k, uint64_t now, bool learn, std::vector<std::shared_ptr<RgfxSurfaceShadow>> *gone)
+ {
+ 	const size_t limit = k.wideUntil ? kKeepWideViews : kKeepMaxViews;
++	const uint64_t maxBytes = keepMaxBytes();
+ 	size_t n = 0;
+-	while (k.views.size() - n > limit || k.bytes > kKeepMaxBytes) {
++	while (k.views.size() - n > limit || k.bytes > maxBytes) {
+ 		Kept &e = k.views[n++];
+-		if (learn && !k.wideUntil && k.bytes <= kKeepMaxBytes && now < e.passUntil)
++		if (learn && !k.wideUntil && k.bytes <= maxBytes && now < e.passUntil)
+ 			k.evictions.record(e);
+ 		k.bytes -= e.bytes;
+ 		gone->push_back(std::move(e.view));
+@@ -1836,7 +1845,7 @@ void keepView(const std::shared_ptr<RgfxSurfaceShadow> &view)
+ 	const bool windowServer = countsClients();
+ 	const uint64_t bytes = IOSurfaceGetAllocSize(view->surface);
+ 	const bool eligible = !view->keepVolatile.load(std::memory_order_relaxed) &&
+-	                      bytes <= kKeepMaxBytes;
++	                      bytes <= keepMaxBytes();
+ 	auto held = std::find_if(k.views.begin(), k.views.end(),
+ 	                         [&](const Kept &e) { return e.view == view; });
+ 	if (held != k.views.end()) {
+@@ -1916,6 +1925,11 @@ void rgfxIOSurfaceKeepCountClients(bool on)
+ 	gCountsClients.store(on ? 1 : 0, std::memory_order_relaxed);
+ }
+ 
++uint64_t rgfxIOSurfaceKeepMaxBytesForTests(void)
++{
++	return keepMaxBytes();
++}
++
+ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
+ {
+ 	gSurfaceSeeds.store(on ? 1 : 0, std::memory_order_relaxed);
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 2f59b7c1c21079ceb5c6e299ee579097016a32e3..88d0cd1eb926906b58c6bf570a018035331f54a8 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -27693,6 +27693,10 @@ static void release(void *c, uint64_t offset)
+ 	// the count is down to this process, the view goes kKeepNs past its texture, the surface with
+ 	// it.
+ 	rgfxIOSurfaceKeepCountClients(true);
++	CHECK(rgfxIOSurfaceKeepMaxBytesForTests() == (512ull << 20));
++	rgfxIOSurfaceKeepCountClients(false);
++	CHECK(rgfxIOSurfaceKeepMaxBytesForTests() == (256ull << 20));
++	rgfxIOSurfaceKeepCountClients(true);
+ 	src.cached = true;
+ 	auto clientsAt = [&](uint64_t block) {
+ 		return reinterpret_cast<volatile uint32_t *>(mem.data() + block +
+@@ -27835,7 +27839,7 @@ void test_iosurface_keep_adaptive()
+ 	std::vector<IOSurfaceRef> surfaces;
+ 	for (int i = 0; i < 66; ++i) {
+ 		if (i == 64)
+-			props[(id)kIOSurfaceAllocSize] = @(128u << 20);
++			props[(id)kIOSurfaceAllocSize] = @(256u << 20);
+ 		surfaces.push_back(IOSurfaceCreate((__bridge CFDictionaryRef)props));
+ 		CHECK(surfaces.back() != nullptr);
+ 	}
+@@ -27947,7 +27951,7 @@ void test_iosurface_keep_adaptive()
+ 	widen();
+ 	pass(33, 64);
+ 	CHECK(src.live() == 40);
+-	pass(64, 66); // two 128 MiB surfaces exhaust the byte budget even when wide
++	pass(64, 66); // two 256 MiB surfaces exhaust the 512 MiB compositor budget even when wide
+ 	CHECK(src.live() == 2);
+ 	pass(0, 1);
+ 	CHECK(src.live() == 2);
+@@ -27973,6 +27977,10 @@ void test_iosurface_keep_adaptive()
+ 	pass(0, 33);
+ 	pass(0, 33);
+ 	CHECK(src.live() == 8);
++	pass(64, 65); // a 256 MiB surface fills the ordinary-process budget
++	CHECK(src.live() == 1);
++	pass(0, 1);   // adding one small surface evicts the 256 MiB surface
++	CHECK(src.live() == 1);
+ 	flush();
+ 	rgfxIOSurfaceKeepTimeForTests(0);
+ 	for (IOSurfaceRef s : surfaces)

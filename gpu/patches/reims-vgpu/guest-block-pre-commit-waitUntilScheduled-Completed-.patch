@@ -1,0 +1,465 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Tue, 29 Dec 2026 15:20:41 +0800
+Subject: [PATCH] guest: block pre-commit waitUntilScheduled/Completed until
+ committed
+
+Create completion and scheduling dispatch groups when the command buffer
+is initialized (with a fallback in commit if replyReader was attached
+later) so waitUntilScheduled/waitUntilCompleted called before commit
+block until commit and host delivery, matching Metal.
+
+Record kRgfxAskWanted before inspecting atomic _asksSubmitted only after
+acquiring kRgfxAskPosted, eliminating the pre-commit data race. Keep
+explicit RGFX_CMD_SCHEDULED_ASK for quiet queues alongside
+RGFX_OP_SCHEDULED_WANTED so waiters behind long buffers still receive
+early scheduling records. Guard _queueCommitted leaves on nil, sleep
+briefly in undriven rgfxWaitFor pumps, and add test_wait_before_commit
+with explicit synchronization.
+
+Upstream-Status: Pending
+
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm |  66 +++++--
+ guest/bundle/tests/shell_tests.mm      | 256 +++++++++++++++++++++++++
+ 2 files changed, 307 insertions(+), 15 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 501112f45663dda5e428566d1bc79a6bd913048e..277e0b6e58e5945e22d17fc1ea64e42d7a040d1d 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -2497,6 +2497,7 @@ @implementation RgfxCmdBuffer {
+ 	// When it reached each stage, in mach_absolute_time's units, for profilingResults: its
+ 	// creation always, the rest where profiling is enabled then (rgfxNoteStage:).
+ 	std::atomic<uint64_t> _stageTimes[kRgfxStageCount];
++	std::atomic<bool> _completionWaitEntered;
+ }
+ 
+ + (instancetype)commandBufferForQueue:(RgfxCommandQueue *)queue
+@@ -2535,6 +2536,18 @@ + (instancetype)commandBufferForQueue:(RgfxCommandQueue *)queue
+ 		// NO: the host must not drop an object before a buffer that names it has run.
+ 		cb->_encoder->setKeeper(&rgfxKeep, &cb->_kept);
+ 		cb->_uploads = std::make_shared<RgfxUploadArena>([queue rgfxUploadPool]);
++		// Create completion/scheduling groups before returning so pre-commit
++		// waitUntilScheduled/waitUntilCompleted block until commit and host delivery.
++		cb->_reader = queue.replyReader;
++		if (cb->_reader != nullptr) {
++			cb->_readerHold = [queue sharedReplyReader];
++			cb->_done = dispatch_group_create();
++			dispatch_group_enter(cb->_done);
++			cb->_submitted = dispatch_group_create();
++			dispatch_group_enter(cb->_submitted);
++			cb->_scheduled = dispatch_group_create();
++			dispatch_group_enter(cb->_scheduled);
++		}
+ 	}
+ 	return cb;
+ }
+@@ -2545,7 +2558,8 @@ - (void)dealloc
+ 	// (its reader went first) is left here.
+ 	if (_done != nil && !_left.exchange(true)) {
+ 		dispatch_group_leave(_done);
+-		dispatch_group_leave(_queueCommitted);
++		if (_queueCommitted != nil)
++			dispatch_group_leave(_queueCommitted);
+ 	}
+ 	if (_submitted != nil && !_submittedLeft.exchange(true))
+ 		dispatch_group_leave(_submitted);
+@@ -3038,7 +3052,8 @@ - (void)commit
+ 		_schedulesWhereSeen = _scheduledHandlers.empty();
+ 		// On a quiet queue, one whose scheduling runs something of the app's asks the host to
+ 		// raise its CB_SCHEDULED (RGFX_OP_SCHEDULED_WANTED).
+-		_wantsScheduled = !_scheduledHandlers.empty() || _scheduledWaiters.count != 0;
++		_wantsScheduled = !_scheduledHandlers.empty() || _scheduledWaiters.count != 0 ||
++		                  ((_scheduledAsk.load(std::memory_order_acquire) & kRgfxAskWanted) != 0);
+ 	}
+ 	// Committed before the host can see it, so a completion never finds an older status.
+ 	_status.store(MTLCommandBufferStatusCommitted);
+@@ -3059,7 +3074,18 @@ - (void)commit
+ 	// (rgfxDeliver:here:), where Metal runs its handlers. Where no thread drives the ring, the
+ 	// thread that took it off runs that too.
+ 	RgfxCommandQueue *queue = _queue;
+-	_reader = queue.replyReader;
++	if (_reader == nullptr) {
++		_reader = queue.replyReader;
++		if (_reader != nullptr) {
++			_readerHold = [queue sharedReplyReader];
++			_done = dispatch_group_create();
++			dispatch_group_enter(_done);
++			_submitted = dispatch_group_create();
++			dispatch_group_enter(_submitted);
++			_scheduled = dispatch_group_create();
++			dispatch_group_enter(_scheduled);
++		}
++	}
+ 	_closed.store(true, std::memory_order_release);
+ 	_countedUnfinished.store(_reader != nullptr);
+ 	if (_reader != nullptr)
+@@ -3069,20 +3095,13 @@ - (void)commit
+ 		// before what its object lay over goes back (RgfxRetireGate).
+ 		if (RgfxSerializer *serializer = [self serializer])
+ 			_flightSerial = serializer->commandBufferCommitted();
+-		_readerHold = [queue sharedReplyReader];
+-		_done = dispatch_group_create();
+-		dispatch_group_enter(_done);
+ 		// In its queue's group, which finish waits on, until it has completed (`_left`).
+ 		_queueCommitted = [queue rgfxCommittedGroup];
+ 		dispatch_group_enter(_queueCommitted);
+-		_submitted = dispatch_group_create();
+-		dispatch_group_enter(_submitted);
+-		_scheduled = dispatch_group_create();
+-		dispatch_group_enter(_scheduled);
+ 		// Every buffer of a queue that presents asks for its submission, so the host schedules
+ 		// it at its take where it waits for nothing, as Metal schedules it at its commit (PRESENT
+ 		// HOLD). One commitAndWaitUntilSubmitted commits may, at its post.
+-		_asksSubmitted = [queue rgfxPresents];
++		_asksSubmitted.store([queue rgfxPresents], std::memory_order_release);
+ 		// Before the ask for its submission, which the host answers at the doorbell only where
+ 		// it is the stream's last op.
+ 		if (_wantsScheduled && queue.quiet)
+@@ -3440,7 +3459,8 @@ - (void)rgfxPost
+ 	// to be scheduled may ask for its record now, and one that already waits is asked for here
+ 	// (rgfxAskScheduled). A held buffer is scheduled past its waits, so no ask is posted for it.
+ 	if (posted && !held && _reader != nullptr &&
+-	    (_scheduledAsk.fetch_or(kRgfxAskPosted, std::memory_order_acq_rel) & kRgfxAskWanted) != 0)
++	    (_scheduledAsk.fetch_or(kRgfxAskPosted, std::memory_order_acq_rel) & kRgfxAskWanted) != 0 &&
++	    (!_asksSubmitted.load(std::memory_order_acquire) || _queue.quiet))
+ 		[self rgfxPostScheduledAsk];
+ 	// The device stopped as it went on its ring: where its completion was expected after the
+ 	// stop failed what the reader awaited, it fails now, off the committing thread, as nothing
+@@ -3958,7 +3978,8 @@ - (void)rgfxDeliverCompletion:(const RgfxCbComplete *)msg
+ 	[self rgfxRunWaiters:&_completedWaiters done:&_completedWaitersDone];
+ 	if (_done != nil && !_left.exchange(true)) {
+ 		dispatch_group_leave(_done);
+-		dispatch_group_leave(_queueCommitted);
++		if (_queueCommitted != nil)
++			dispatch_group_leave(_queueCommitted);
+ 	}
+ 	// What it kept goes last, as its handlers may still name it and a wait does not stand for the
+ 	// releases, as Metal's does not (measured on the M3 Max, oracle_released: a buffer of 2000
+@@ -4128,12 +4149,23 @@ - (void)waitUntilScheduled
+ // On a quiet queue (RgfxCommandQueue's quiet) the host raises a buffer's CB_SCHEDULED only where
+ // it is asked for, so every waiter asks, a buffer that asked for its submission too: the host
+ // then raises the record once posted, or at the ask where it is posted already.
++- (BOOL)rgfxScheduledAskWanted
++{
++	return (_scheduledAsk.load(std::memory_order_acquire) & kRgfxAskWanted) != 0;
++}
++
++- (BOOL)rgfxCompletionWaitEntered
++{
++	return _completionWaitEntered.load(std::memory_order_acquire);
++}
++
+ - (void)rgfxAskScheduled
+ {
+-	if (_reader == nullptr || (_asksSubmitted && !_queue.quiet) || _scheduledReached.load())
++	if (_reader == nullptr || _scheduledReached.load())
+ 		return;
+ 	const uint32_t prior = _scheduledAsk.fetch_or(kRgfxAskWanted, std::memory_order_acq_rel);
+-	if ((prior & (kRgfxAskWanted | kRgfxAskPosted)) == kRgfxAskPosted)
++	if ((prior & (kRgfxAskWanted | kRgfxAskPosted)) == kRgfxAskPosted &&
++	    (!_asksSubmitted.load(std::memory_order_acquire) || _queue.quiet))
+ 		[self rgfxPostScheduledAsk];
+ }
+ 
+@@ -4172,6 +4204,8 @@ - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)r
+ 	if (_reader == nullptr || group == nil) {
+ 		return;
+ 	}
++	if (group == _done)
++		_completionWaitEntered.store(true, std::memory_order_release);
+ 	// The buffer's submission, which the host answers with a record of its own: looked for here
+ 	// first, from the kext's wait (rgfxWaitSubmittedInKext).
+ 	if (reached == &_submittedReached && _asksSubmitted)
+@@ -4186,6 +4220,8 @@ - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)r
+ 			continue;
+ 		}
+ 		_reader->pump();
++		if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC)) == 0)
++			return;
+ 	}
+ 	// There, perhaps on the completion queue that is still running the handlers.
+ 	dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+diff --git a/guest/bundle/tests/shell_tests.mm b/guest/bundle/tests/shell_tests.mm
+index 88d0cd1eb926906b58c6bf570a018035331f54a8..0fcf1ebb79028c0f8f2cd5d989970e420dbb68aa 100644
+--- a/guest/bundle/tests/shell_tests.mm
++++ b/guest/bundle/tests/shell_tests.mm
+@@ -153,6 +153,15 @@ - (void)__waitUntilScheduledAsync:(void (^)(id<MTLCommandBuffer>))block;
+ - (void)__waitUntilCompletedAsync:(void (^)(id<MTLCommandBuffer>))block;
+ @end
+ 
++@protocol RgfxTestCommandBufferAskSPI
++- (BOOL)rgfxScheduledAskWanted;
++- (BOOL)rgfxCompletionWaitEntered;
++@end
++
++@protocol RgfxTestCommandQueueFinishSPI
++- (void)finish;
++@end
++
+ // What Apple's OpenGL renderer marks its queues and passes with (RgfxMetalPrivate.h).
+ @protocol RgfxTestOpenGLMarks
+ - (void)setIsOpenGLQueue:(BOOL)openGL;
+@@ -16423,6 +16432,252 @@ void test_waiting_asks_for_its_scheduling()
+ 	}
+ }
+ 
++// waitUntilScheduled / waitUntilCompleted called before commit must block until another thread
++// commits and the host schedules/completes the buffer (matching Metal, and what QuartzCore relies
++// on when committing an HDRSurfaceTransform buffer on com.apple.coreanimation.workloop_queue).
++void test_wait_before_commit()
++{
++	// 1. Driven non-quiet queue: waitUntilScheduled before commit registers kRgfxAskWanted
++	//    before commit, posts RGFX_CMD_SCHEDULED_ASK once committed, and stays blocked until
++	//    the host posts RGFX_EVT_CB_SCHEDULED.
++	@autoreleasepool {
++		QueueFixture f;
++		FakeKext *kext = new FakeKext();
++		RgfxCompletionThread thread(&FakeKext::wait, kext);
++		CHECK(thread.start());
++		thread.add([f.queue sharedReplyReader]);
++
++		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++		const uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
++		std::atomic<int> scheduledRuns{0};
++		std::atomic<int> *scheduledRunsp = &scheduledRuns;
++		[cb addScheduledHandler:^(id<MTLCommandBuffer> done) {
++			CHECK(done.status == MTLCommandBufferStatusScheduled);
++			scheduledRunsp->fetch_add(1);
++		}];
++		std::atomic<bool> waiterDone{false};
++		std::thread waiter([cb, &waiterDone] {
++			[cb waitUntilScheduled];
++			waiterDone.store(true, std::memory_order_release);
++		});
++		CHECK(eventually([&] { return [(id<RgfxTestCommandBufferAskSPI>)cb rgfxScheduledAskWanted]; }));
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		[cb commit];
++
++		RgfxMsgHeader h = {};
++		std::vector<uint8_t> bytes;
++		uint64_t seqno = 0;
++		for (int i = 0; i < 5000 && seqno == 0; i++) {
++			if (!f.submit.next(&h, &bytes)) {
++				std::this_thread::sleep_for(std::chrono::milliseconds(1));
++				continue;
++			}
++			if (h.type == RGFX_CMD_COMMAND_BUFFER)
++				seqno = h.seqno;
++		}
++		CHECK(seqno != 0);
++		int asks = 0;
++		for (int i = 0; i < 5000 && asks == 0; i++) {
++			if (!f.submit.next(&h, &bytes)) {
++				std::this_thread::sleep_for(std::chrono::milliseconds(1));
++				continue;
++			}
++			if (h.type == RGFX_CMD_SCHEDULED_ASK) {
++				asks++;
++				RgfxScheduledAsk ask = {};
++				CHECK(bytes.size() == sizeof(ask));
++				memcpy(&ask, bytes.data(), sizeof(ask));
++				CHECK(ask.cb_obj_id == cbObjId && ask.cb_seqno == seqno);
++			}
++		}
++		CHECK(asks == 1);
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		RgfxCbScheduled scheduled = cbScheduled(seqno, cbObjId);
++		hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
++		CHECK(eventually([&] { return waiterDone.load(std::memory_order_acquire); }));
++		waiter.join();
++		CHECK(cb.status == MTLCommandBufferStatusScheduled);
++		CHECK(scheduledRuns.load() == 1);
++		RgfxCbComplete done = cbComplete(seqno, cbObjId);
++		hostPost(f.completion, *kext, &done, sizeof(done));
++		[cb waitUntilCompleted];
++		CHECK(cb.status == MTLCommandBufferStatusCompleted);
++		kext->close();
++		CHECK(eventually([&] { return !thread.running(); }));
++	}
++
++	// 2. Driven queue: waitUntilCompleted before commit stays blocked until completion lands.
++	@autoreleasepool {
++		QueueFixture f;
++		FakeKext *kext = new FakeKext();
++		RgfxCompletionThread thread(&FakeKext::wait, kext);
++		CHECK(thread.start());
++		thread.add([f.queue sharedReplyReader]);
++
++		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++		const uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
++		std::atomic<int> completedRuns{0};
++		std::atomic<int> *completedRunsp = &completedRuns;
++		[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
++			CHECK(done.status == MTLCommandBufferStatusCompleted);
++			completedRunsp->fetch_add(1);
++		}];
++		std::atomic<bool> waiterDone{false};
++		std::thread waiter([cb, &waiterDone] {
++			[cb waitUntilCompleted];
++			waiterDone.store(true, std::memory_order_release);
++		});
++		CHECK(eventually([&] { return [(id<RgfxTestCommandBufferAskSPI>)cb rgfxCompletionWaitEntered]; }));
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		[cb commit];
++
++		RgfxMsgHeader h = {};
++		std::vector<uint8_t> bytes;
++		uint64_t seqno = 0;
++		for (int i = 0; i < 5000 && seqno == 0; i++) {
++			if (!f.submit.next(&h, &bytes)) {
++				std::this_thread::sleep_for(std::chrono::milliseconds(1));
++				continue;
++			}
++			if (h.type == RGFX_CMD_COMMAND_BUFFER)
++				seqno = h.seqno;
++		}
++		CHECK(seqno != 0);
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		RgfxCbComplete done = cbComplete(seqno, cbObjId);
++		hostPost(f.completion, *kext, &done, sizeof(done));
++		CHECK(eventually([&] { return waiterDone.load(std::memory_order_acquire); }));
++		waiter.join();
++		CHECK(cb.status == MTLCommandBufferStatusCompleted);
++		CHECK(completedRuns.load() == 1);
++		kext->close();
++		CHECK(eventually([&] { return !thread.running(); }));
++	}
++
++	// 3. Quiet queue: pre-commit waitUntilScheduled sets RGFX_OP_SCHEDULED_WANTED on the commit
++	//    message AND still posts an explicit RGFX_CMD_SCHEDULED_ASK so the host schedules early.
++	@autoreleasepool {
++		const RgfxSerializer::QueueOpenFn quietOpener = [](void *, const RgfxQueueCreate &,
++		                                                   uint32_t, uint32_t *granted) {
++			*granted = RGFX_QUEUE_QUIET_SCHEDULED;
++			return true;
++		};
++		QueueFixture f(0x8000, 0, TestRing::doorbell, nullptr, quietOpener, nullptr);
++		CHECK(f.queue.quiet);
++		FakeKext *kext = new FakeKext();
++		RgfxCompletionThread thread(&FakeKext::wait, kext);
++		CHECK(thread.start());
++		thread.add([f.queue sharedReplyReader]);
++
++		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++		const uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
++		std::atomic<bool> waiterDone{false};
++		std::thread waiter([cb, &waiterDone] {
++			[cb waitUntilScheduled];
++			waiterDone.store(true, std::memory_order_release);
++		});
++		CHECK(eventually([&] { return [(id<RgfxTestCommandBufferAskSPI>)cb rgfxScheduledAskWanted]; }));
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		[cb commit];
++
++		std::pair<uint64_t, int> posted = postedWants(f, 5000);
++		CHECK(posted.first != 0);
++		CHECK(posted.second == 1);
++		RgfxMsgHeader h = {};
++		std::vector<uint8_t> bytes;
++		int asks = 0;
++		for (int i = 0; i < 5000 && asks == 0; i++) {
++			if (!f.submit.next(&h, &bytes)) {
++				std::this_thread::sleep_for(std::chrono::milliseconds(1));
++				continue;
++			}
++			if (h.type == RGFX_CMD_SCHEDULED_ASK) {
++				asks++;
++				RgfxScheduledAsk ask = {};
++				CHECK(bytes.size() == sizeof(ask));
++				memcpy(&ask, bytes.data(), sizeof(ask));
++				CHECK(ask.cb_obj_id == cbObjId && ask.cb_seqno == posted.first);
++			}
++		}
++		CHECK(asks == 1);
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		RgfxCbScheduled scheduled = cbScheduled(posted.first, cbObjId);
++		hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
++		CHECK(eventually([&] { return waiterDone.load(std::memory_order_acquire); }));
++		waiter.join();
++		CHECK(cb.status == MTLCommandBufferStatusScheduled);
++		RgfxCbComplete done = cbComplete(posted.first, cbObjId);
++		hostPost(f.completion, *kext, &done, sizeof(done));
++		[cb waitUntilCompleted];
++		kext->close();
++		CHECK(eventually([&] { return !thread.running(); }));
++	}
++
++	// 4. Non-quiet presenting queue (_asksSubmitted == true): pre-commit waitUntilScheduled
++	//    waits for RGFX_EVT_CB_SCHEDULED without posting a redundant RGFX_CMD_SCHEDULED_ASK.
++	@autoreleasepool {
++		QueueFixture f;
++		FakeKext *kext = new FakeKext();
++		RgfxCompletionThread thread(&FakeKext::wait, kext);
++		CHECK(thread.start());
++		thread.add([f.queue sharedReplyReader]);
++
++		id<MTLCommandBuffer> cb = [f.queue commandBuffer];
++		const uint64_t cbObjId = ((RgfxResource *)cb).rgfxObjId;
++		[cb presentDrawable:[TestDrawable new]];
++		std::atomic<bool> waiterDone{false};
++		std::thread waiter([cb, &waiterDone] {
++			[cb waitUntilScheduled];
++			waiterDone.store(true, std::memory_order_release);
++		});
++		CHECK(eventually([&] { return [(id<RgfxTestCommandBufferAskSPI>)cb rgfxScheduledAskWanted]; }));
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		[cb commit];
++
++		RgfxMsgHeader h = {};
++		std::vector<uint8_t> bytes;
++		uint64_t seqno = 0;
++		for (int i = 0; i < 5000 && seqno == 0; i++) {
++			if (!f.submit.next(&h, &bytes)) {
++				std::this_thread::sleep_for(std::chrono::milliseconds(1));
++				continue;
++			}
++			if (h.type == RGFX_CMD_COMMAND_BUFFER)
++				seqno = h.seqno;
++		}
++		CHECK(seqno != 0);
++		CHECK(!f.submit.next(&h, &bytes));
++		CHECK(!waiterDone.load(std::memory_order_acquire));
++		RgfxCbScheduled scheduled = cbScheduled(seqno, cbObjId);
++		hostPost(f.completion, *kext, &scheduled, sizeof(scheduled));
++		CHECK(eventually([&] { return waiterDone.load(std::memory_order_acquire); }));
++		waiter.join();
++		CHECK(cb.status == MTLCommandBufferStatusScheduled);
++		RgfxCbComplete done = cbComplete(seqno, cbObjId);
++		hostPost(f.completion, *kext, &done, sizeof(done));
++		[cb waitUntilCompleted];
++		kext->close();
++		CHECK(eventually([&] { return !thread.running(); }));
++	}
++
++	// 5. Uncommitted buffer released: dealloc leaves its groups without crashing and -[queue finish]
++	//    returns immediately.
++	@autoreleasepool {
++		QueueFixture f;
++		FakeKext *kext = new FakeKext();
++		RgfxCompletionThread thread(&FakeKext::wait, kext);
++		CHECK(thread.start());
++		thread.add([f.queue sharedReplyReader]);
++		@autoreleasepool {
++			id<MTLCommandBuffer> dropped = [f.queue commandBuffer];
++			CHECK(dropped != nil);
++		}
++		[(id<RgfxTestCommandQueueFinishSPI>)f.queue finish];
++		kext->close();
++		CHECK(eventually([&] { return !thread.running(); }));
++	}
++}
++
+ // A host that answers on the doorbell's thread: the doorbell write takes the buffer off the
+ // submission ring and posts its CB_SUBMITTED before it returns, as the host's post does (the
+ // record published, `armed` read and cleared), but the vector's wake of the completion thread
+@@ -30607,6 +30862,7 @@ int main(int argc, char **argv)
+ 		test_submitted_before_scheduled();
+ 		test_submitted_as_it_is_posted();
+ 		test_waiting_asks_for_its_scheduling();
++		test_wait_before_commit();
+ 		test_submitted_at_the_doorbell_wakes_no_thread();
+ 		test_a_submitted_wait_returns_before_the_completion_thread_runs();
+ 		test_a_submitted_wait_beside_an_awake_thread_waits_for_its_take();
