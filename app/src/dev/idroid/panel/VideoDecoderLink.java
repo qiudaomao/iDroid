@@ -248,11 +248,9 @@ final class VideoDecoderLink implements Closeable {
         boolean main = Build.VERSION.SDK_INT >= 33 && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, false);
         int mask = AvcProtocol.admission(avc, main, main && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, true));
         if (surfaces) mask |= AvcProtocol.SURFACES;
-        if (mac) {
-            if ((mask & AvcProtocol.HEVC) != 0) mask |= AvcProtocol.AERIAL;
-            if (supports(MediaFormat.MIMETYPE_VIDEO_VP9, false)) mask |= AvcProtocol.VP9;
-            if (supports(MediaFormat.MIMETYPE_VIDEO_AV1, false)) mask |= AvcProtocol.AV1;
-        }
+        if (supports(MediaFormat.MIMETYPE_VIDEO_VP9, false)) mask |= AvcProtocol.VP9;
+        if (supports(MediaFormat.MIMETYPE_VIDEO_AV1, false)) mask |= AvcProtocol.AV1;
+        if (mac && (mask & AvcProtocol.HEVC) != 0) mask |= AvcProtocol.AERIAL;
         return mask;
     }
 
@@ -377,7 +375,9 @@ final class VideoDecoderLink implements Closeable {
         String mime = format.getString(MediaFormat.KEY_MIME);
         if (Build.VERSION.SDK_INT >= 31
                 && (aerial || MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)
-                    || MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime))) {
+                    || MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)
+                    || MediaFormat.MIMETYPE_VIDEO_VP9.equals(mime)
+                    || MediaFormat.MIMETYPE_VIDEO_AV1.equals(mime))) {
             String param = null;
             int value = 0;
             try {
@@ -440,6 +440,7 @@ final class VideoDecoderLink implements Closeable {
 
     private final class Session {
         private boolean decodeOrder;
+        private boolean packetZeroDelay;
         private boolean blockModel;
         private boolean blockConfirmed;
         private String blockKey;
@@ -755,7 +756,8 @@ final class VideoDecoderLink implements Closeable {
             // In decode order there is no later input to wake a slow first-picture reader.
             // 息屏调度曾让按解码顺序输出的 AVC 超过 250 ms。上限留在客体 4 秒超时之内。
             boolean pipeline = (mac || surfaces) && stream.hevc && !decodeOrder && !eos;
-            long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : 18;
+            boolean waitLatest = decodeOrder || packetZeroDelay;
+            long waitMs = waitLatest ? 1000 : stream.submitted() == 1 ? ((stream.vp9 || stream.av1) ? 500 : 250) : 18;
             long start = SystemClock.elapsedRealtime();
             long deadline = start + (eos ? 3000 : waitMs);
             long before = delivered;
@@ -782,21 +784,27 @@ final class VideoDecoderLink implements Closeable {
                 }
                 long left = deadline - now;
                 if (left <= 0) break;
-                boolean waiting = decodeOrder ? stream.awaitingLatest() : delivered == before;
+                boolean waiting = waitLatest ? stream.awaitingLatest() : delivered == before;
                 long waitUs = eos ? 10000 : waiting ? left * 1000 : 0;
                 boolean got = receive(out, waitUs);
                 if (wasBlock && !blockModel) {
                     start = SystemClock.elapsedRealtime();
-                    waitMs = decodeOrder ? 1000 : 250;
+                    waitLatest = decodeOrder || packetZeroDelay;
+                    waitMs = waitLatest ? 1000 : ((stream.vp9 || stream.av1) ? 500 : 250);
                     deadline = start + (eos ? 3000 : waitMs);
-                    pipeline = mac && stream.hevc && !decodeOrder && !eos;
+                    pipeline = (mac || surfaces) && stream.hevc && !decodeOrder && !eos;
                     tryAgain = false;
                     continue;
                 }
-                if (!got && !eos && !(decodeOrder && waiting)) break;
+                if (!got && !eos && !(waitLatest && waiting)) break;
             }
             if (closed) throw new IOException("Video link closed");
-            stream.checkReply(outputEos, decodeOrder);
+            if (!decodeOrder && !packetZeroDelay && !eos && (stream.vp9 || stream.av1)
+                    && stream.submitted() == 1 && !stream.awaitingLatest()) {
+                packetZeroDelay = true;
+                Log.i(TAG, "Confirmed zero-delay output for " + (stream.vp9 ? "VP9" : "AV1"));
+            }
+            stream.checkReply(outputEos, waitLatest);
         }
 
         private void updateOutputFormat(MediaFormat format) {

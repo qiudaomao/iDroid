@@ -581,6 +581,7 @@ void decode_error_paths_emit_once() {
   }
 
   puts("ok avc decode error paths emit once");
+}
 
 int g_probe_acks = 0;
 bool g_probe_seen_this_conn = false;

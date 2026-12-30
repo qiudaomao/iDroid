@@ -713,7 +713,8 @@ constexpr Table table = {nullptr, &base, &decoder};
 }  // namespace
 
 static int create_decoder(unsigned type, Ref allocator, Ref* out, unsigned codec) {
-  auto original = reinterpret_cast<Factory>(codec == kHevc ? active.hevc_factory : active.factory);
+  auto original = reinterpret_cast<Factory>(
+      codec == kHevc ? active.hevc_factory : codec == kAvc ? active.factory : 0);
   auto fallback = [&]() -> int { return original ? original(type, allocator, out) : kUnsupported; };
   Api api{};
   if (!api.load(codec)) return fallback();
@@ -812,18 +813,40 @@ void register_mac_decoders() {
     log_line(msg, sizeof(msg) - 1);
   }
 }
+void register_ios_packet_decoders() {
+  if (!(requested & (kVp9 | kAv1))) return;
+  if (ios_extra_hooked.exchange(true, std::memory_order_acq_rel)) return;
+  if (requested & kVp9) {
+    // iOS/iPadOS otherwise filters out VP9 before consulting our decoder factory.
+    auto enable = symbol<void (*)(unsigned)>("VTRegisterSupplementalVideoDecoderIfAvailable");
+    if (enable) enable(0x76703039u /*vp09*/);
+    if (register_rated_decoder(0x76703039u /*vp09*/, create_vp9)) {
+      if (!(registered.fetch_or(kVp9, std::memory_order_release) & kVp9)) {
+        static constexpr char kMsg[] = "ikernel: registered Android VP9 decoder\n";
+        log_line(kMsg, sizeof(kMsg) - 1);
+      }
+    }
+  }
+  if ((requested & kAv1) && register_rated_decoder(0x61763031u /*av01*/, create_av1)) {
+    if (!(registered.fetch_or(kAv1, std::memory_order_release) & kAv1)) {
+      static constexpr char kMsg[] = "ikernel: registered Android AV1 decoder\n";
+      log_line(kMsg, sizeof(kMsg) - 1);
+    }
+  }
+}
 }  // namespace
 
 int register_ios_avc(unsigned type, Ref info, void* original_factory) {
   auto reg = reinterpret_cast<int (*)(unsigned, Ref, Factory)>(active.registration);
   int rc = reg(type, info, reinterpret_cast<Factory>(original_factory));
   if (rc != 0) return rc;
-  if (register_rated_decoder(0x61766331u /*avc1*/, create)) {
+  if ((requested & kAvc) && register_rated_decoder(0x61766331u /*avc1*/, create)) {
     if (!(registered.fetch_or(kAvc, std::memory_order_release) & kAvc)) {
       static constexpr char kMsg[] = "ikernel: registered Android AVC decoder\n";
       log_line(kMsg, sizeof(kMsg) - 1);
     }
   }
+  register_ios_packet_decoders();
   return rc;
 }
 
@@ -834,12 +857,13 @@ int register_ios_hevc(unsigned type, Ref info, void* original_factory) {
   // back to it instead of failing when create_hevc declines them.
   int rc = reg(type, info, reinterpret_cast<Factory>(original_factory));
   if (rc != 0) return rc;
-  if (register_rated_decoder(0x68766331u /*hvc1*/, create_hevc)) {
+  if ((requested & kHevc) && register_rated_decoder(0x68766331u /*hvc1*/, create_hevc)) {
     if (!(registered.fetch_or(kHevc, std::memory_order_release) & kHevc)) {
       static constexpr char kMsg[] = "ikernel: registered Android HEVC decoder\n";
       log_line(kMsg, sizeof(kMsg) - 1);
     }
   }
+  register_ios_packet_decoders();
   return rc;
 }
 

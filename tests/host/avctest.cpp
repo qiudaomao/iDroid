@@ -72,28 +72,44 @@ void test_mac_codecs_and_is_service() {
         "QuickLookUIService gets full video set");
   check(mac_codecs("/usr/bin/true") == 0, "unrelated binary gets 0");
 
+  check(ios_client(kService), "ios_client accepts videocodecd");
+  check(ios_client("/private/var/containers/Bundle/Application/UUID/YouTube.app/YouTube"),
+        "ios_client accepts container app");
+  check(ios_client("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.GPU.xpc/"
+                   "com.apple.WebKit.GPU"),
+        "ios_client accepts WebKit.framework");
+  check(!ios_client("/usr/libexec/notifyd"), "ios_client rejects notifyd");
+  check(!ios_client("/System/Applications/Finder.app/Contents/MacOS/Finder"), "ios_client rejects Finder");
+  check(!ios_client(nullptr), "ios_client rejects nullptr");
+
   check(is_service(kService), "videocodecd is a service");
+  check(is_service("/private/var/containers/Bundle/Application/UUID/YouTube.app/YouTube"),
+        "container app is a service");
+  check(is_service("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.GPU.xpc/"
+                   "com.apple.WebKit.GPU"),
+        "WebKit.framework is a service");
   check(is_service(kMacAerial), "WallpaperAerialsExtension is a service");
   check(is_service("/System/Applications/Photos.app/Contents/MacOS/Photos"), "Photos is a service");
   check(!is_service(nullptr), "nullptr is not a service");
+  check(!is_service("/usr/libexec/notifyd"), "notifyd is not a service");
   check(!is_service("/System/Applications/Finder.app/Contents/MacOS/Finder"), "Finder is not a service");
 }
 
 void test_targets() {
-  check(sizeof(kTargets) / sizeof(kTargets[0]) == 3, "three built-in targets (iOS, tvOS and macOS)");
-  check(!kTargets[0].mac && !kTargets[1].mac && kTargets[2].mac,
-        "targets 0 and 1 are iOS/tvOS, target 2 is macOS");
-  check(!kTargets[0].surfaces && kTargets[1].surfaces && kTargets[2].surfaces,
-        "tvOS and macOS targets enable direct surface writes");
-  check(kTargets[0].cache_fingerprint != kTargets[1].cache_fingerprint &&
-            kTargets[0].cache_fingerprint != kTargets[2].cache_fingerprint &&
-            kTargets[1].cache_fingerprint != kTargets[2].cache_fingerprint,
-        "target fingerprints are distinct");
-  check(kTargets[0].factory != 0 && kTargets[0].hevc_factory != 0 && kTargets[0].create_session == 0,
-        "iOS target provides built-in factories and no macOS hook");
-  check(kTargets[1].factory != 0 && kTargets[1].hevc_factory != 0 && kTargets[1].create_session == 0,
-        "tvOS target provides built-in factories and no macOS hook");
-  check(kTargets[2].factory == 0 && kTargets[2].hevc_factory == 0 && kTargets[2].create_session != 0,
+  check(sizeof(kTargets) / sizeof(kTargets[0]) == 4,
+        "four built-in targets (iPhone, iPad Pro, tvOS and macOS)");
+  check(!kTargets[0].mac && !kTargets[1].mac && !kTargets[2].mac && kTargets[3].mac,
+        "targets 0..2 are iOS/iPadOS/tvOS, target 3 is macOS");
+  check(kTargets[0].surfaces && kTargets[1].surfaces && kTargets[2].surfaces && kTargets[3].surfaces,
+        "all targets enable direct surface writes");
+  for (int i = 0; i < 4; ++i)
+    for (int j = i + 1; j < 4; ++j)
+      check(kTargets[i].cache_fingerprint != kTargets[j].cache_fingerprint,
+            "target fingerprints are distinct");
+  for (int i = 0; i < 3; ++i)
+    check(kTargets[i].factory != 0 && kTargets[i].hevc_factory != 0 && kTargets[i].create_session == 0,
+          "iOS/iPadOS/tvOS target provides built-in factories and no macOS hook");
+  check(kTargets[3].factory == 0 && kTargets[3].hevc_factory == 0 && kTargets[3].create_session != 0,
         "macOS target provides create_session hook");
 }
 

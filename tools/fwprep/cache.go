@@ -251,6 +251,21 @@ var codePatches = []codePatch{
 	{addr: 0x1844DD7C4, cpuSubcache: ".01", always: true, padCPU: true,
 		sum:   "8b2e091c97d048167e6fa4bfedf02c16aea6b98a737000bbe85992e584003bd4",
 		words: []uint32{0x528D0837, 0x72AA48F7}},
+	// VideoToolbox (24B156): DolbyVisionDecoder (used for Dolby Vision and HDR AV1
+	// streams) replaces unpacked 'x420'/'xf20' with packed 10-bit 4:2:0 ('p420'/'pf20')
+	// in its inner decompression session's destination pixel formats whenever CoreVideo
+	// defines 'p420'/'pf20'. Our Android hardware decoder outputs unpacked 'x420'/'xf20'
+	// directly, and metal2vulkan-runtime supports MTLPixelFormatRGB10_420_2P (543) for
+	// 'x420'/'xf20' while refusing MTLPixelFormatRGB10_420_2P_PACKED (546), which causes
+	// HDRProcessing command buffers to fail with solid green video. Select the existing
+	// unpacked 'x420' (w25) and 'xf20' (w8) registers directly instead of packed 'p420'/'pf20':
+	// mov w1, w25 (0x2A1903E1) and mov w1, w8 (0x2A0803E1).
+	{addr: 0x18EE6A280, cpuSubcache: ".03", always: true, padCPU: true,
+		sum:   "c0f00e96cd4484ae375e8cb0d47470bf95122eff95f6c4f81618781b2bc98fe0",
+		words: []uint32{0x2A1903E1}},
+	{addr: 0x18EE6A2A0, cpuSubcache: ".03", always: true, padCPU: true,
+		sum:   "89db3932aca183842e2a54ae9c6f0017957321ca193e43edea7c12ed563c0a68",
+		words: []uint32{0x2A0803E1}},
 	// AVIOKitOutputSettingsAssistantVideoEncoderCapabilities on iPhone 24B156:
 	// averageNonDroppableFrameIntervalIsSupportedByDefaultEncoderForVideoCodec:
 	// assumes any H.264 encoder supports temporal layers. The software encoder

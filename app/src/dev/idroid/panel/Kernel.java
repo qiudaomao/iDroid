@@ -167,8 +167,8 @@ final class Kernel {
         if (runsWithoutHandle(c)) {
             Device current = Device.current(c);
             if (current == Device.MAC) activeMacPanelSpec = savedMacPanelSpec(c);
-            if ((current == Device.PHONE || current == Device.MAC || current == Device.TV) && video == null) {
-                boolean directSurfaces = current == Device.MAC || current == Device.TV;
+            if ((current.ios() || current == Device.MAC || current == Device.TV) && video == null) {
+                boolean directSurfaces = current == Device.MAC || current == Device.TV || current.ios();
                 video = VideoDecoderLink.reattach(home(c), current == Device.MAC, directSurfaces,
                         directSurfaces ? 2 : 1);
             }
@@ -195,7 +195,7 @@ final class Kernel {
         boolean customArgs = !extra.isEmpty();
         BootStats.CarPlayMode carPlay = BootStats.takeCarPlay(extra);
         if (!device.ios() && !device.tvos()) extra = BootStats.withoutPhonePackageFlags(extra);
-        java.util.List<String> decoders = takeDecoderOptions(extra, device == Device.MAC);
+        java.util.List<String> decoders = takeDecoderOptions(extra);
         String customSerial = serial(c);
         String bootSerial = resolveBootSerial(defaultSerial(c), customSerial, extra);
         SafeModeNotice.forget(c);
@@ -456,12 +456,14 @@ final class Kernel {
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
-        if (device == Device.PHONE || device == Device.MAC || device == Device.TV) {
-            if (device == Device.TV && !safe && decoders.isEmpty()) {
+        if (device.ios() || device == Device.MAC || device == Device.TV) {
+            if ((device.ios() || device == Device.TV) && !safe && decoders.isEmpty()) {
                 decoders.add("--avc-decoder");
                 decoders.add("--hevc-decoder");
+                decoders.add("--vp9-decoder");
+                decoders.add("--av1-decoder");
             }
-            boolean directSurfaces = device == Device.MAC || device == Device.TV;
+            boolean directSurfaces = device == Device.MAC || device == Device.TV || device.ios();
             video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC, directSurfaces,
                     directSurfaces ? 2 : 1);
             if (video != null) cmd.addAll(beforeExtra, decoders);
@@ -512,12 +514,11 @@ final class Kernel {
 
     // Extract these value-less flags before parsing serial, panel and GPU options.
     // A value or an argument to a guest executable is not a request to start a listener.
-    private static java.util.List<String> takeDecoderOptions(java.util.List<String> args, boolean mac) {
+    private static java.util.List<String> takeDecoderOptions(java.util.List<String> args) {
         java.util.List<String> requested = new java.util.ArrayList<>();
         for (int i = 0; i < args.size() && args.get(i).startsWith("-"); ) {
             if (BootStats.decoderFlag(args.get(i))) {
-                String flag = args.remove(i);
-                if (mac || "--avc-decoder".equals(flag) || "--hevc-decoder".equals(flag)) requested.add(flag);
+                requested.add(args.remove(i));
             } else i += BootStats.optionWidth(args.get(i));
         }
         return requested;

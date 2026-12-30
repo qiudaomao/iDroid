@@ -1770,15 +1770,18 @@ bool probe_hit(ucontext_t* uc) {
     if (avc::active.create_session && m.pc == avc::active.create_session) {
       redirect_mac_create = true;
     } else if (!avc::active.create_session && m.pc == avc::active.registration) {
-      if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::active.factory &&
+      if ((avc::requested & (avc::kAvc | avc::kVp9 | avc::kAv1)) && m.regs[0] == 0x61766331 &&
+          m.regs[2] == avc::active.factory &&
           !avc::ios_avc_hooked.exchange(true, std::memory_order_acq_rel)) {
         redirect_ios_avc = true;
-        logf("ikernel: registering Android AVC decoder");
+        logf((avc::requested & avc::kAvc) ? "ikernel: registering Android AVC decoder in %s"
+                                          : "ikernel: registering Android video decoders in %s",
+             g_exe_path);
       } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 &&
                  m.regs[2] == avc::active.hevc_factory &&
                  !avc::ios_hevc_hooked.exchange(true, std::memory_order_acq_rel)) {
         redirect_ios_hevc = true;
-        logf("ikernel: registering Android HEVC decoder");
+        logf("ikernel: registering Android HEVC decoder in %s", g_exe_path);
       }
     }
   }
@@ -1799,11 +1802,11 @@ bool probe_hit(ucontext_t* uc) {
         if (redirect_mac_create) {
           p.hits_left = 1;
           logf("ikernel: registering Android video decoder in %s", g_exe_path);
-        } else if ((avc::registered.load(std::memory_order_acquire) |
-                    (redirect_ios_avc ? avc::kAvc : 0u) |
-                    (redirect_ios_hevc ? avc::kHevc : 0u)) ==
-                   (avc::requested & (avc::kAvc | avc::kHevc))) {
-          p.hits_left = 1;
+        } else {
+          const unsigned done = avc::registered.load(std::memory_order_acquire) |
+                                (redirect_ios_avc ? (avc::requested & (avc::kAvc | avc::kVp9 | avc::kAv1)) : 0u) |
+                                (redirect_ios_hevc ? (avc::requested & (avc::kHevc | avc::kVp9 | avc::kAv1)) : 0u);
+          if (done == (avc::requested & avc::kVideo)) p.hits_left = 1;
         }
       } else {
         logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
@@ -2403,12 +2406,12 @@ static bool has_decoder_abi() {
   for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
   for (const avc::Target& t : avc::kTargets) {
     if (fingerprint != t.cache_fingerprint) continue;
-    if (!t.mac && !(avc::requested & (avc::kAvc | avc::kHevc))) continue;
+    if (!t.mac && !(avc::requested & avc::kVideo)) continue;
     unsigned codecs = avc::requested & avc::mac_codecs(g_exe_path);
-    if (t.mac ? !codecs : strcmp(g_exe_path, avc::kService) != 0) continue;
+    if (t.mac ? !codecs : !avc::ios_client(g_exe_path)) continue;
     for (uintptr_t pc : {t.registration, t.resolve, t.factory, t.hevc_factory, t.create_session}) {
       if (!pc) continue;
-      if (pc == t.factory && !(avc::requested & avc::kAvc)) continue;
+      if (pc == t.factory && !(avc::requested & (avc::kAvc | avc::kVp9 | avc::kAv1))) continue;
       if (pc == t.hevc_factory && !(avc::requested & avc::kHevc)) continue;
       memobj::Region r{};
       constexpr int rx = PROT_READ | PROT_EXEC;
@@ -2430,6 +2433,7 @@ void probes_enable(bool on) {
     avc::mac_reg_state = 0;
     avc::ios_avc_hooked = false;
     avc::ios_hevc_hooked = false;
+    avc::ios_extra_hooked = false;
     avc::active = {};
     g_decoder_registration = false;
     g_nprobes = 0;
@@ -2443,7 +2447,7 @@ void probes_enable(bool on) {
     g_decoder_registration = true;
     g_probes_on = false;
     probe_add(avc::active.create_session ? avc::active.create_session : avc::active.registration,
-              avc::active.create_session ? 1 : 32);
+              avc::active.create_session ? 1 : 64);
     probes_arm();
   }
 }
