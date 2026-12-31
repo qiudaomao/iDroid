@@ -80,13 +80,20 @@ void test_mac_codecs_and_is_service() {
 }
 
 void test_targets() {
-  check(sizeof(kTargets) / sizeof(kTargets[0]) == 2, "two built-in targets (iOS and macOS)");
-  check(!kTargets[0].mac && kTargets[1].mac, "target 0 is iOS, target 1 is macOS");
-  check(kTargets[0].cache_fingerprint != kTargets[1].cache_fingerprint,
-        "iOS and macOS fingerprints are distinct");
+  check(sizeof(kTargets) / sizeof(kTargets[0]) == 3, "three built-in targets (iOS, tvOS and macOS)");
+  check(!kTargets[0].mac && !kTargets[1].mac && kTargets[2].mac,
+        "targets 0 and 1 are iOS/tvOS, target 2 is macOS");
+  check(!kTargets[0].surfaces && kTargets[1].surfaces && kTargets[2].surfaces,
+        "tvOS and macOS targets enable direct surface writes");
+  check(kTargets[0].cache_fingerprint != kTargets[1].cache_fingerprint &&
+            kTargets[0].cache_fingerprint != kTargets[2].cache_fingerprint &&
+            kTargets[1].cache_fingerprint != kTargets[2].cache_fingerprint,
+        "target fingerprints are distinct");
   check(kTargets[0].factory != 0 && kTargets[0].hevc_factory != 0 && kTargets[0].create_session == 0,
         "iOS target provides built-in factories and no macOS hook");
-  check(kTargets[1].factory == 0 && kTargets[1].hevc_factory == 0 && kTargets[1].create_session != 0,
+  check(kTargets[1].factory != 0 && kTargets[1].hevc_factory != 0 && kTargets[1].create_session == 0,
+        "tvOS target provides built-in factories and no macOS hook");
+  check(kTargets[2].factory == 0 && kTargets[2].hevc_factory == 0 && kTargets[2].create_session != 0,
         "macOS target provides create_session hook");
 }
 

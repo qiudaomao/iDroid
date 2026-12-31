@@ -17,6 +17,7 @@ constexpr bool admitted(uint8_t reply, unsigned codec) {
 inline unsigned requested = 0;
 inline std::atomic<unsigned> registered{0};
 inline std::atomic<int> mac_reg_state{0};  // 0 = uninit, 1 = registering, 2 = done
+inline std::atomic<bool> ios_avc_hooked{false};
 inline std::atomic<bool> ios_hevc_hooked{false};
 inline constexpr char kService[] = "/usr/libexec/videocodecd";
 inline constexpr char kMacWebKitGpuSuffix[] =
@@ -66,6 +67,7 @@ inline bool is_service(const char* exe) {
 
 struct Target {
   bool mac;
+  bool surfaces;
   uint64_t cache_fingerprint;  // FNV-1a of the release cache UUID
   uintptr_t registration;      // VTRegisterVideoDecoderWithInfo
   uintptr_t resolve;           // dlsym
@@ -77,12 +79,14 @@ struct Target {
   unsigned panel_width = 0, panel_height = 0;
 };
 
-// iPhone14,7 24B156 and MacBookAir10,1 26B131. VTRegisterVideoDecoderWithInfo,
-// VTDecompressionSessionCreateWithOptions and dlsym are guest exports.
-// Never assume the same entry points or decoder ABI on another release or device.
+// iPhone14,7 24B156, AppleTV14,1 24K312 and MacBookAir10,1 26B131.
+// VTRegisterVideoDecoderWithInfo, VTDecompressionSessionCreateWithOptions and dlsym
+// are guest exports. Never assume the same entry points or decoder ABI on another
+// release or device.
 inline constexpr Target kTargets[] = {
-    {false, 0x8f9fb4f80a791a26ull, 0x18e93db08, 0x18046058c, 0x245fc5234, 0x246181c98, 0},
-    {true, 0x26908b8edcb12448ull, 0x196e24f9c, 0x180461bcc, 0, 0, 0x196c23444},
+    {false, false, 0x8f9fb4f80a791a26ull, 0x18e93db08, 0x18046058c, 0x245fc5234, 0x246181c98, 0},
+    {false, true, 0xac809657bd52b3bbull, 0x1c41abb08, 0x18045f9d8, 0x246a09b08, 0x246bcbc98, 0},
+    {true, true, 0x26908b8edcb12448ull, 0x196e24f9c, 0x180461bcc, 0, 0, 0x196c23444},
 };
 
 // Active target selected by signals.cpp once the release cache UUID and code ranges match.
@@ -91,9 +95,10 @@ inline Target active{};
 // Called in guest context, with the VideoToolbox decoder factory ABI.
 int create(unsigned codec, void* allocator, void** decoder);
 int create_hevc(unsigned codec, void* allocator, void** decoder);
-// Called in guest context once when iOS videocodecd registers its built-in hvc1 factory:
-// keeps the built-in decoder registered for HEIC/alpha/still-image fallback and adds
-// create_hevc alongside it at a higher VTRating for hardware video playback.
+// Called in guest context once when iOS/tvOS videocodecd registers its built-in avc1/hvc1 factory:
+// keeps the built-in decoder registered for fallback and adds our factory alongside it at a higher
+// VTRating with VTIsHardwareAccelerated=true so VideoToolbox clients (including FFmpeg/mpv) pick it.
+int register_ios_avc(unsigned codec, void* info, void* original_factory);
 int register_ios_hevc(unsigned codec, void* info, void* original_factory);
 // Called in guest context once on the first VTDecompressionSessionCreateWithOptions in macOS.
 int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6);

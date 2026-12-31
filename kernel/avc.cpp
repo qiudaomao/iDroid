@@ -20,6 +20,7 @@ struct Dimensions {
 };
 struct Table;
 struct Video;
+void log_line(const char* msg, Size len);
 constexpr int kBadData = -12909, kUnsupported = -12910, kFailed = -12911, kEintr = 4;  // Darwin EINTR
 constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x34323076;
 constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
@@ -120,7 +121,7 @@ struct Api {
     RESOLVE(CVPixelBufferGetBytesPerRowOfPlane);
     RESOLVE(CVPixelBufferGetHeightOfPlane);
     RESOLVE(CVPixelBufferUnlockBaseAddress);
-    if (active.mac) {
+    if (active.surfaces) {
       CVPixelBufferGetIOSurface = symbol<decltype(CVPixelBufferGetIOSurface)>("CVPixelBufferGetIOSurface");
       IOSurfaceGetID = symbol<decltype(IOSurfaceGetID)>("IOSurfaceGetID");
       ioctl = symbol<decltype(ioctl)>("ioctl");
@@ -131,7 +132,17 @@ struct Api {
   }
 
   int connect(unsigned codec) const {
-    const char* path = codec == kVp9 ? kVp9Device : codec == kAv1 ? kAv1Device : codec == kHevc ? kHevcDevice : kDevice;
+    const char* src =
+        codec == kVp9 ? kVp9Device : codec == kAv1 ? kAv1Device : codec == kHevc ? kHevcDevice : kDevice;
+    // Stage the device path on the guest stack: libikernel.so is mapped below kGuestLo,
+    // so do_open's copy_in_str rejects pointers into ikernel's own .rodata with EFAULT.
+    char path[32];
+    Size i = 0;
+    while (i + 1 < sizeof(path) && src[i]) {
+      path[i] = src[i];
+      ++i;
+    }
+    path[i] = '\0';
     return open(path, 2);  // O_RDWR
   }
 };
@@ -289,7 +300,7 @@ struct Video {
     bool aerial = codec == kHevc && active.aerial;
     unsigned magic = aerial ? 0x49485632 : codec == kHevc ? 0x49485631 : codec == kVp9 ? 0x49565039
                      : codec == kAv1 ? 0x49414f31 : 0x49415631;
-    surfaces = active.mac && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
+    surfaces = active.surfaces && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
     if (surfaces) magic |= 0x80000000u;
     if (!put(magic) || !put(width) || !put(height)) return false;
     if (aerial && (!put(active.panel_width) || !put(active.panel_height))) return false;
@@ -737,6 +748,19 @@ void register_mac_decoders() {
   }
 }
 }  // namespace
+
+int register_ios_avc(unsigned type, Ref info, void* original_factory) {
+  auto reg = reinterpret_cast<int (*)(unsigned, Ref, Factory)>(active.registration);
+  int rc = reg(type, info, reinterpret_cast<Factory>(original_factory));
+  if (rc != 0) return rc;
+  if (register_rated_decoder(0x61766331u /*avc1*/, create)) {
+    if (!(registered.fetch_or(kAvc, std::memory_order_release) & kAvc)) {
+      static constexpr char kMsg[] = "ikernel: registered Android AVC decoder\n";
+      log_line(kMsg, sizeof(kMsg) - 1);
+    }
+  }
+  return rc;
+}
 
 int register_ios_hevc(unsigned type, Ref info, void* original_factory) {
   auto reg = reinterpret_cast<int (*)(unsigned, Ref, Factory)>(active.registration);

@@ -265,14 +265,14 @@ public class VideoDecoderLinkLifecycleTest {
         File sockFile = new File(args[0], "avc.sock");
 
         LocalSocket.bindTag = "old-boot";
-        VideoDecoderLink oldLink = new VideoDecoderLink(sockFile, false);
+        VideoDecoderLink oldLink = new VideoDecoderLink(sockFile, false, false, 1);
         oldLink.start();
         LocalServerSocket oldSrv = LocalServerSocket.lastCreated;
         LocalSocket oldSock = LocalSocket.lastCreated;
         check(oldSrv.inAccept.await(2, TimeUnit.SECONDS), "oldLink entered accept()");
 
         LocalSocket.bindTag = "new-boot";
-        VideoDecoderLink newLink = new VideoDecoderLink(sockFile, false);
+        VideoDecoderLink newLink = new VideoDecoderLink(sockFile, false, false, 1);
         newLink.start();
         LocalServerSocket newSrv = LocalServerSocket.lastCreated;
         LocalSocket newSock = LocalSocket.lastCreated;
