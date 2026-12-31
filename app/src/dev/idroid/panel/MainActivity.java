@@ -573,6 +573,7 @@ public class MainActivity extends Activity {
                 .registerOnSharedPreferenceChangeListener(lockPrefChanged);
         if (orientationLock != null) {
             panel.onOrientationResynced(orientationLock::onOrientationSettled);
+            panel.onLockedQuarterTurnsChanged(orientationLock::setLockedQuarterTurns);
             applyRequestedOrientation(orientationLock.initialRequestedOrientation());
         }
         newLink();
@@ -1476,7 +1477,10 @@ public class MainActivity extends Activity {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
-            panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            panel.setOrientationLock(
+                    orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                    orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED,
+                    orientationLock != null ? orientationLock.lockedQuarterTurns() : -1);
             int previous = getRequestedOrientation();
             setRequestedOrientation(orientation);
             android.view.Display display = currentDisplay();

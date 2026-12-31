@@ -201,6 +201,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
     private boolean portraitLocked;   // UI thread
+    private boolean currentOrientationLocked;  // UI thread: iPadOS SCREEN_ORIENTATION_LOCKED
+    private int lockedQuarterTurns = -1;       // UI thread: active quarter-turn held while locked (-1 = capture on layout)
+    private java.util.function.IntConsumer onLockedQuarterTurnsChanged;  // UI thread
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
@@ -680,37 +683,54 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return true;
     }
 
+    void onLockedQuarterTurnsChanged(java.util.function.IntConsumer cb) {
+        onLockedQuarterTurnsChanged = cb;
+    }
+
     // Large displays can ignore the activity orientation request. Keep frames, touch
-    // coordinates and sensor reports in the same orientation even in a wide window.
-    void setPortraitLocked(boolean locked) {
-        if (portraitLocked == locked) return;
+    // coordinates and sensor reports in the same orientation even in a wide window, and
+    // preserve iPadOS's locked orientation across freeform/split-screen resizes and Activity
+    // recreation until unlocked.
+    void setOrientationLock(boolean portrait, boolean current, int savedQuarterTurns) {
+        int nextLocked = current ? (savedQuarterTurns >= 0 ? (savedQuarterTurns & 3) : -1) : -1;
+        if (portraitLocked == portrait && currentOrientationLocked == current
+                && (!current || nextLocked < 0 || lockedQuarterTurns == nextLocked)) return;
         cancelTouches();
-        portraitLocked = locked;
+        portraitLocked = portrait;
+        if (current) {
+            if (nextLocked >= 0) {
+                lockedQuarterTurns = nextLocked;
+            } else if (!currentOrientationLocked) {
+                synchronized (lock) {
+                    lockedQuarterTurns = layoutWidth > 0 && layoutHeight > 0 ? quarterTurns : -1;
+                }
+                if (lockedQuarterTurns >= 0 && onLockedQuarterTurnsChanged != null) {
+                    onLockedQuarterTurnsChanged.accept(lockedQuarterTurns);
+                }
+            }
+        } else {
+            lockedQuarterTurns = -1;
+        }
+        currentOrientationLocked = current;
         syncRotation();
     }
 
     private int displayQuarterTurns(int width, int height) {
-        int q = 0;
-        if (!watch && !mac && !homeView && vision == null && remote == null && !portraitLocked) {
-            Display d = getDisplay();
-            // A desktop window (DesktopWindow.onDesktop: Samsung DeX, or Android's desktop on a
-            // monitor) never turns with the display: its window is shaped to the device, which
-            // is held upright, not as a phone turned on its side because the monitor is wide.
-            if (desktop && width > 0 && height > 0) return 0;
-            int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
-            q = rot & 3;
-            boolean naturalLandscape = false;
-            if (d != null) {
-                Display.Mode mode = d.getMode();
-                if (mode != null && mode.getPhysicalWidth() > 0 && mode.getPhysicalHeight() > 0) {
-                    naturalLandscape = mode.getPhysicalWidth() > mode.getPhysicalHeight();
-                } else if (width > 0 && height > 0) {
-                    naturalLandscape = (q == Surface.ROTATION_0 || q == Surface.ROTATION_180)
-                            ? (width > height)
-                            : (height > width);
-                }
-            }
-            if (naturalLandscape) q = (q + 1) & 3;
+        if (watch || mac || homeView || vision != null || remote != null || portraitLocked) return 0;
+        // A desktop window (DesktopWindow.onDesktop: Samsung DeX, or Android's desktop on a
+        // monitor) never turns with the display: its window is shaped to the device, which
+        // is held upright, not as a phone turned on its side because the monitor is wide.
+        if (desktop && width > 0 && height > 0) return 0;
+        Display d = getDisplay();
+        int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
+        Display.Mode mode = d != null ? d.getMode() : null;
+        int physW = mode != null ? mode.getPhysicalWidth() : 0;
+        int physH = mode != null ? mode.getPhysicalHeight() : 0;
+        int locked = currentOrientationLocked ? lockedQuarterTurns : -1;
+        int q = PhoneDisplay.displayQuarterTurns(rot, physW, physH, width, height, false, locked);
+        if (currentOrientationLocked && lockedQuarterTurns < 0 && width > 0 && height > 0) {
+            lockedQuarterTurns = q;
+            if (onLockedQuarterTurnsChanged != null) onLockedQuarterTurnsChanged.accept(q);
         }
         return q;
     }
