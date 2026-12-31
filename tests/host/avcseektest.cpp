@@ -89,7 +89,7 @@ void seek(unsigned codec, bool preview, Sample after, unsigned expected) {
     drain();
     assert(emitted == before + 1);  // no callback for a replayed preview
   } else {
-    assert(push(after) == kFailed && opens == 0);
+    assert(push(after) == kFailed && opens == 0 && emitted == before + 1);
   }
   finalize(&v);
 }
@@ -211,6 +211,377 @@ void test_eintr_and_short_io() {
   g_active_video = nullptr;
   puts("ok avc EINTR and short I/O");
 }
+
+void invalidate_then_finish() {
+  // Pending async frame left un-emitted when invalidate() runs before finish().
+  emitted = 0;
+  Video v{};
+  v.fd = 1;
+  v.codec = kAv1;
+  v.format = &v;
+  v.api.malloc = malloc;
+  v.api.free = free;
+  v.api.CFRelease = [](Ref) {};
+  v.api.close = [](int) { return 0; };
+  v.api.shutdown = [](int, int) { return 0; };
+  v.api.send = [](int, const void*, Size n, int) { return static_cast<long>(n); };
+  v.api.read = [](int, void*, Size) { return 0L; };
+  v.api.VTDecoderSessionEmitDecodedFrame = [](Ref, Ref, int rc, unsigned flags, Ref) {
+    assert(rc == kFailed && flags == kDropped);
+    ++emitted;
+    return 0;
+  };
+  v.submitted = 1;
+  v.delivered = 0;
+  v.pending[1] = {&v, 1, 0};
+  assert(invalidate(&v) == 0);
+  assert(finish(&v) == kFailed && emitted == 1);
+  assert(finish(&v) == kFailed && emitted == 1);
+  finalize(&v);
+
+  // Pending async frame left when the socket was already closed (fd == -1).
+  emitted = 0;
+  Video d{};
+  d.fd = -1;
+  d.codec = kAv1;
+  d.format = &d;
+  d.api.malloc = malloc;
+  d.api.free = free;
+  d.api.CFRelease = [](Ref) {};
+  d.api.close = [](int) { return 0; };
+  d.api.shutdown = [](int, int) { return 0; };
+  d.api.VTDecoderSessionEmitDecodedFrame = [](Ref, Ref, int rc, unsigned flags, Ref) {
+    assert(rc == kFailed && flags == kDropped);
+    ++emitted;
+    return 0;
+  };
+  d.submitted = 1;
+  d.delivered = 0;
+  d.pending[1] = {&d, 1, 0};
+  assert(finish(&d) == kFailed && emitted == 1);
+  finalize(&d);
+}
+
+unsigned g_closes = 0, g_emit_count = 0, g_send_calls = 0, g_read_calls = 0;
+int g_last_emit_rc = 0;
+unsigned g_last_emit_flags = 0;
+bool g_fail_send_on_fd1 = false, g_eof_read_on_fd1 = false, g_fail_open = false;
+bool g_fail_after_first_emit = false;
+int g_hevc_reply_tag = 0;
+int g_fd1_sample_reads = 0;
+Ref g_emit_frames[8]{};
+int g_emit_rcs[8]{};
+
+void reset_mock_io() {
+  opens = g_closes = g_emit_count = g_send_calls = g_read_calls = 0;
+  g_last_emit_rc = 0;
+  g_last_emit_flags = 0;
+  g_fail_send_on_fd1 = g_eof_read_on_fd1 = g_fail_open = false;
+  g_fail_after_first_emit = false;
+  g_hevc_reply_tag = 0;
+  g_fd1_sample_reads = 0;
+  g_mock_errno = 0;
+  memset(g_emit_frames, 0, sizeof g_emit_frames);
+  memset(g_emit_rcs, 0, sizeof g_emit_rcs);
+}
+
+struct BufSample {
+  const uint8_t* data;
+  Size len;
+  Sample kind;
+};
+
+int mock_get_hevc_param(Ref, Size idx, const uint8_t** data, Size* size, Size* count, int* length) {
+  static const uint8_t kVps[] = {0x40, 0x01};
+  static const uint8_t kSps[] = {0x42, 0x01};
+  static const uint8_t kPps[] = {0x44, 0x01};
+  const uint8_t* sets[3] = {kVps, kSps, kPps};
+  if (idx >= 3) return -1;
+  *data = sets[idx];
+  *size = 2;
+  *count = 3;
+  *length = 4;
+  return 0;
+}
+
+Video make_mock_video(unsigned codec) {
+  Video v{};
+  v.fd = 1;
+  v.codec = codec;
+  v.format = &v;
+  v.api.malloc = malloc;
+  v.api.free = free;
+  v.api.CFRelease = [](Ref) {};
+  v.api.error = []() { return &g_mock_errno; };
+  v.api.open = [](const char*, int) {
+    if (g_fail_open) return -1;
+    ++opens;
+    return 2;
+  };
+  v.api.close = [](int) {
+    ++g_closes;
+    return 0;
+  };
+  v.api.shutdown = [](int, int) { return 0; };
+  v.api.send = [](int fd, const void*, Size n, int) -> long {
+    ++g_send_calls;
+    if (fd == 1 && g_fail_send_on_fd1) {
+      g_mock_errno = 32;  // Darwin EPIPE
+      return -1;
+    }
+    return static_cast<long>(n);
+  };
+  v.api.read = [](int fd, void* dst, Size n) -> long {
+    ++g_read_calls;
+    if (fd == 1 && g_eof_read_on_fd1 && n == 4 && g_fd1_sample_reads++ >= 0) return 0;
+    memset(dst, 0, n);
+    if (n == 4 && g_hevc_reply_tag > 0) {
+      static_cast<uint8_t*>(dst)[3] = static_cast<uint8_t>(g_hevc_reply_tag);
+      g_hevc_reply_tag = 0;
+    }
+    return static_cast<long>(n);
+  };
+  v.api.CMVideoFormatDescriptionGetDimensions = [](Ref) { return Dimensions{2, 2}; };
+  if (codec == kHevc) v.api.getParameterSet = mock_get_hevc_param;
+  v.api.CMSampleBufferGetDataBuffer = [](Ref s) -> Ref {
+    auto* bs = static_cast<BufSample*>(s);
+    return bs->len ? s : nullptr;
+  };
+  v.api.CMBlockBufferGetDataLength = [](Ref s) { return static_cast<BufSample*>(s)->len; };
+  v.api.CMBlockBufferCopyDataBytes = [](Ref s, Size, Size n, Ref b) {
+    memcpy(b, static_cast<BufSample*>(s)->data, n);
+    return 0;
+  };
+  v.api.VTDecoderSessionEmitDecodedFrame = [](Ref, Ref f, int rc, unsigned flags, Ref) {
+    if (g_emit_count < 8) {
+      g_emit_frames[g_emit_count] = f;
+      g_emit_rcs[g_emit_count] = rc;
+    }
+    ++g_emit_count;
+    g_last_emit_rc = rc;
+    g_last_emit_flags = flags;
+    return 0;
+  };
+  assert(v.configure());
+  return v;
+}
+
+// Helper for packet codecs where resolve() reads Sample from the Ref passed to decode().
+void idle_disconnect_reconnect_key() {
+  // AV1 Key frame: test both EPIPE on send and EOF on read.
+  for (bool eofOnRead : {false, true}) {
+    reset_mock_io();
+    Video v = make_mock_video(kAv1);
+    v.api.CMSampleBufferGetDataBuffer = [](Ref s) { return s; };
+    v.api.CMBlockBufferGetDataLength = [](Ref) { return 1UL; };
+    v.api.CMBlockBufferCopyDataBytes = [](Ref s, Size, Size, Ref b) {
+      *static_cast<uint8_t*>(b) = *static_cast<Sample*>(s);
+      return 0;
+    };
+    v.submitted = v.delivered = 1;
+    g_fail_send_on_fd1 = !eofOnRead;
+    g_eof_read_on_fd1 = eofOnRead;
+    Sample key = Key;
+    int f = 1;
+    unsigned info = 0;
+    assert(decode(&v, &f, &key, kDoNotOutput, &info) == 0);
+    assert(opens == 1 && g_closes == 1 && v.fd == 2 && v.submitted == 1 && v.delivered == 0);
+    assert(g_emit_count == 0 && info == kAsynchronous);
+    assert(!v.cancelled());
+    finalize(&v);
+  }
+
+  // HEVC IDR and CRA frames: test both EPIPE on send and EOF on read.
+  static const uint8_t kIdr[] = {0, 0, 0, 2, 0x26, 0x01};  // type 19
+  static const uint8_t kCra[] = {0, 0, 0, 2, 0x2a, 0x01};  // type 21
+  static const uint8_t kRasl[] = {0, 0, 0, 2, 0x10, 0x01};  // type 8 (RASL_N)
+  for (bool isCra : {false, true}) {
+    for (bool eofOnRead : {false, true}) {
+      reset_mock_io();
+      Video v = make_mock_video(kHevc);
+      v.submitted = v.delivered = 5;
+      g_fail_send_on_fd1 = !eofOnRead;
+      g_eof_read_on_fd1 = eofOnRead;
+      BufSample s{isCra ? kCra : kIdr, 6, Key};
+      int f = 1;
+      unsigned info = 0;
+      assert(decode(&v, &f, &s, kDoNotOutput, &info) == 0);
+      assert(opens == 1 && g_closes == 1 && v.fd == 2 && v.submitted == 1 && v.delivered == 0);
+      assert(v.skipRasl == isCra);
+      assert(g_emit_count == 0 && info == kAsynchronous);
+      if (isCra) {
+        // Following RASL on the new CRA chain must be skipped cleanly.
+        BufSample rasl{kRasl, 6, Delta};
+        int f2 = 2;
+        assert(decode(&v, &f2, &rasl, 0, &info) == 0);
+        assert(g_emit_count == 1 && g_last_emit_rc == 0 && g_last_emit_flags == kDropped);
+      }
+      finalize(&v);
+    }
+  }
+  puts("ok avc idle disconnect reconnect on key");
+}
+
+void idle_disconnect_reconnect_preview_delta() {
+  reset_mock_io();
+  Video v = make_mock_video(kAv1);
+  v.api.CMSampleBufferGetDataBuffer = [](Ref s) { return s; };
+  v.api.CMBlockBufferGetDataLength = [](Ref) { return 1UL; };
+  v.api.CMBlockBufferCopyDataBytes = [](Ref s, Size, Size, Ref b) {
+    *static_cast<uint8_t*>(b) = *static_cast<Sample*>(s);
+    return 0;
+  };
+  Sample prev = Unmarked, delta = Delta;
+  int f1 = 1, f2 = 2;
+  // Submit preview frame 1 (stores v.prime) and simulate synchronous delivery.
+  assert(decode(&v, &f1, &prev, kDoNotOutput, nullptr) == 0);
+  assert(v.prime != nullptr && v.submitted == 1);
+  v.pending[1] = {};
+  v.delivered = 1;
+
+  // Peer closed idle socket; Delta frame must preserve v.prime, reconnect, replay preview, decode delta.
+  g_fail_send_on_fd1 = true;
+  assert(decode(&v, &f2, &delta, kDoNotOutput, nullptr) == 0);
+  assert(opens == 1 && g_closes == 1 && v.fd == 2 && v.submitted == 2 && v.delivered == 0);
+  assert(v.pending[1].frame == nullptr);  // replayed preview emits nothing
+  assert(v.pending[2].frame == &f2);
+  assert(g_emit_count == 0 && !v.cancelled());
+  finalize(&v);
+  puts("ok avc idle disconnect reconnect with preview delta");
+}
+
+void idle_disconnect_delta_no_prime_emits_error() {
+  reset_mock_io();
+  Video v = make_mock_video(kAv1);
+  v.api.CMSampleBufferGetDataBuffer = [](Ref s) { return s; };
+  v.api.CMBlockBufferGetDataLength = [](Ref) { return 1UL; };
+  v.api.CMBlockBufferCopyDataBytes = [](Ref s, Size, Size, Ref b) {
+    *static_cast<uint8_t*>(b) = *static_cast<Sample*>(s);
+    return 0;
+  };
+  Sample s1 = Unmarked, s2 = Delta, s3 = Delta;
+  int f1 = 1, f2 = 2, f3 = 3;
+  // Frame 1 sets v.prime; frame 2 clears v.prime. Both delivered (idle).
+  assert(decode(&v, &f1, &s1, kDoNotOutput, nullptr) == 0);
+  v.pending[1] = {};
+  v.delivered = 1;
+  assert(decode(&v, &f2, &s2, kDoNotOutput, nullptr) == 0);
+  v.pending[2] = {};
+  v.delivered = 2;
+  assert(v.prime == nullptr);
+
+  // Idle peer closed; Delta without v.prime closes dead fd, fails, cancels, and emits f3 exactly once.
+  g_fail_send_on_fd1 = true;
+  assert(decode(&v, &f3, &s3, kDoNotOutput, nullptr) == kFailed);
+  assert(g_closes == 1 && opens == 0 && v.fd == -1 && v.cancelled());
+  assert(g_emit_count == 1 && g_emit_frames[0] == &f3 && g_emit_rcs[0] == kFailed &&
+         g_last_emit_flags == kDropped);
+  finalize(&v);
+  puts("ok avc idle disconnect delta without prime emits once");
+}
+
+void decode_error_paths_emit_once() {
+  static const uint8_t kGoodIdr[] = {0, 0, 0, 2, 0x26, 0x01};
+  static const uint8_t kBadAnnexB[] = {0, 0, 0, 99, 0x26, 0x01};
+  int f1 = 1, f2 = 2;
+
+  // 1. cancelled() emits current frame once with kFailed.
+  reset_mock_io();
+  {
+    Video v = make_mock_video(kHevc);
+    v.stop();
+    BufSample s{kGoodIdr, 6, Key};
+    assert(decode(&v, &f1, &s, 0, nullptr) == kFailed);
+    assert(g_emit_count == 1 && g_emit_frames[0] == &f1 && g_emit_rcs[0] == kFailed);
+    finalize(&v);
+  }
+
+  // 2. !block emits once with kBadData.
+  reset_mock_io();
+  {
+    Video v = make_mock_video(kHevc);
+    v.api.CMSampleBufferGetDataBuffer = [](Ref) -> Ref { return nullptr; };
+    BufSample s{kGoodIdr, 6, Key};
+    assert(decode(&v, &f1, &s, 0, nullptr) == kBadData);
+    assert(g_emit_count == 1 && g_emit_frames[0] == &f1 && g_emit_rcs[0] == kBadData);
+    finalize(&v);
+  }
+
+  // 3. length == 0 emits once with kBadData.
+  reset_mock_io();
+  {
+    Video v = make_mock_video(kHevc);
+    v.api.CMSampleBufferGetDataBuffer = [](Ref s) { return s; };
+    v.api.CMBlockBufferGetDataLength = [](Ref) { return 0UL; };
+    BufSample s{kGoodIdr, 0, Key};
+    assert(decode(&v, &f1, &s, 0, nullptr) == kBadData);
+    assert(g_emit_count == 1 && g_emit_frames[0] == &f1 && g_emit_rcs[0] == kBadData);
+    finalize(&v);
+  }
+
+  // 4. corrupt Annex B emits once with kBadData.
+  reset_mock_io();
+  {
+    Video v = make_mock_video(kHevc);
+    BufSample s{kBadAnnexB, 6, Key};
+    assert(decode(&v, &f1, &s, 0, nullptr) == kBadData);
+    assert(g_emit_count == 1 && g_emit_frames[0] == &f1 && g_emit_rcs[0] == kBadData);
+    finalize(&v);
+  }
+
+  // 5. reconnect() failure emits once with kFailed.
+  reset_mock_io();
+  {
+    Video v = make_mock_video(kHevc);
+    v.fd = -1;
+    g_fail_open = true;
+    BufSample s{kGoodIdr, 6, Key};
+    assert(decode(&v, &f1, &s, 0, nullptr) == kFailed);
+    assert(v.cancelled() && g_emit_count == 1 && g_emit_frames[0] == &f1 && g_emit_rcs[0] == kFailed);
+    finalize(&v);
+  }
+
+  // 6. pipelined (submitted > delivered) submit failure emits both prior async frame and current frame once.
+  reset_mock_io();
+  {
+    Video v = make_mock_video(kHevc);
+    v.submitted = 1;
+    v.delivered = 0;
+    v.pending[1] = {&f1, 1, 0};
+    g_fail_send_on_fd1 = true;
+    BufSample s{kGoodIdr, 6, Key};
+    assert(decode(&v, &f2, &s, 0, nullptr) == kFailed);
+    assert(opens == 0 && v.cancelled());
+    assert(g_emit_count == 2);
+    assert((g_emit_frames[0] == &f1 && g_emit_frames[1] == &f2) ||
+           (g_emit_frames[0] == &f2 && g_emit_frames[1] == &f1));
+    assert(g_emit_rcs[0] == kFailed && g_emit_rcs[1] == kFailed);
+    finalize(&v);
+  }
+
+  // 7. receive() failure after emitting current frame does NOT double-emit.
+  reset_mock_io();
+  {
+    Video v = make_mock_video(kHevc);
+    v.api.VTDecoderSessionGetPixelBufferPool = [](Ref) -> Ref { return nullptr; };
+    v.api.read = [](int, void* dst, Size n) -> long {
+      memset(dst, 0, n);
+      if (n == 4 && g_hevc_reply_tag > 0) {
+        static_cast<uint8_t*>(dst)[3] = static_cast<uint8_t>(g_hevc_reply_tag);
+        g_hevc_reply_tag = 0;
+      }
+      return static_cast<long>(n);
+    };
+    g_hevc_reply_tag = 1;
+    BufSample s{kGoodIdr, 6, Key};
+    // pool is nullptr -> emit(p) emits f1 once with kFailed, returns kFailed; submit returns 0 (already emitted).
+    assert(decode(&v, &f1, &s, 0, nullptr) == 0);
+    assert(v.cancelled() && g_emit_count == 1 && g_emit_frames[0] == &f1 && g_emit_rcs[0] == kFailed);
+    finalize(&v);
+  }
+
+  puts("ok avc decode error paths emit once");
+}
 }  // namespace
 
 int main() {
@@ -224,5 +595,10 @@ int main() {
     seek(codec, true, Unmarked, 2);
   }
   test_eintr_and_short_io();
+  invalidate_then_finish();
+  idle_disconnect_reconnect_key();
+  idle_disconnect_reconnect_preview_delta();
+  idle_disconnect_delta_no_prime_emits_error();
+  decode_error_paths_emit_once();
   puts("ok packet seek after drain");
 }

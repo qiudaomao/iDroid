@@ -21,6 +21,7 @@ struct Dimensions {
 struct Table;
 struct Video;
 constexpr int kBadData = -12909, kUnsupported = -12910, kFailed = -12911, kEintr = 4;  // Darwin EINTR
+constexpr int kRetry = 1;  // idle peer closed before emitting; caller may reconnect once
 constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x34323076;
 constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
 
@@ -201,7 +202,7 @@ struct Video {
   void stop() {
     __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
     lockFd();
-    if (fd >= 0) api.shutdown(fd, 2);  // SHUT_RDWR, wake a blocked transfer
+    if (fd >= 0 && api.shutdown) api.shutdown(fd, 2);  // SHUT_RDWR, wake a blocked transfer
     unlockFd();
   }
   void close() {
@@ -429,28 +430,53 @@ struct Video {
     return kFailed;
   }
 
-  // The reply stream has no resynchronization marker. Complete previously
-  // accepted tokens once and never reuse this session after a partial transfer.
-  int fail(int rc, unsigned current = 0) {
+  // VTDecompressionSession increments its in-flight counter before calling decodeFrame
+  // and only decrements it (and signals its async idle semaphore) in EmitDecodedFrame.
+  int dropFrame(Ref frame, int rc) {
+    if (frame && api.VTDecoderSessionEmitDecodedFrame)
+      api.VTDecoderSessionEmitDecodedFrame(session, frame, rc, kDropped, nullptr);
+    return rc;
+  }
+
+  // The reply stream has no resynchronization marker. Complete every pending
+  // frame once so VTDecompressionSession releases its in-flight semaphore,
+  // and never reuse this session after a partial transfer.
+  int fail(int rc) {
     stop();
     for (auto& slot : pending) {
       Pending p = slot;
       slot = {};
-      if (p.frame && p.tag != current)
+      if (p.frame && api.VTDecoderSessionEmitDecodedFrame)
         api.VTDecoderSessionEmitDecodedFrame(session, p.frame, rc, kDropped, nullptr);
     }
     return rc;
   }
 
-  int submit(Ref frame, unsigned flags, const uint8_t* data, Size n, unsigned* info) {
+  int submit(Ref frame, unsigned flags, const uint8_t* data, Size n, unsigned* info,
+             bool allowRetry = false) {
     unsigned tag = ++submitted;
     Pending& p = pending[tag % kCapacity];
-    if (p.tag || !tag) return fail(kFailed);
+    if (p.tag || !tag) {
+      fail(kFailed);
+      return dropFrame(frame, kFailed);
+    }
     p = {frame, tag, flags};
-    if (!put(n) || !put(tag) || !writeAll(data, n)) return fail(kFailed, tag);
+    if (!put(n) || !put(tag) || !writeAll(data, n)) {
+      if (allowRetry && !cancelled()) {
+        p = {};
+        --submitted;
+        return kRetry;
+      }
+      return fail(kFailed);
+    }
     if (int rc = receive()) {
       bool emitted = p.tag != tag;
-      fail(rc, tag);
+      if (allowRetry && !emitted && !cancelled()) {
+        p = {};
+        --submitted;
+        return kRetry;
+      }
+      fail(rc);
       return emitted ? 0 : rc;
     }
     if (info && p.tag == tag) *info = kAsynchronous;
@@ -549,14 +575,14 @@ bool packetSync(Ref sample, bool havePreview) {
 int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
   Video& v = *video(obj);
   if (info) *info = 0;
-  if (v.cancelled() || !v.format) return kFailed;
+  if (v.cancelled() || !v.format) return v.dropFrame(frame, kFailed);
   Ref block = v.api.CMSampleBufferGetDataBuffer(sample);
-  if (!block) return kBadData;
+  if (!block) return v.dropFrame(frame, kBadData);
   Size n = v.api.CMBlockBufferGetDataLength(block);
-  if (!n || n > kMaxBytes) return kBadData;
+  if (!n || n > kMaxBytes) return v.dropFrame(frame, kBadData);
   if (n > v.capacity) {
     auto data = static_cast<uint8_t*>(v.api.malloc(n));
-    if (!data) return kFailed;
+    if (!data) return v.dropFrame(frame, kFailed);
     v.api.free(v.bytes);
     v.bytes = data;
     v.capacity = n;
@@ -565,45 +591,74 @@ int decode(Ref obj, Ref frame, Ref sample, unsigned flags, unsigned* info) {
   unsigned temporal = 0;
   if (v.api.CMBlockBufferCopyDataBytes(block, 0, n, v.bytes) ||
       (!packet_codec(v.codec) && !annexB(v.bytes, n, v.codec == kHevc, picture, temporal)))
-    return kBadData;
+    return v.dropFrame(frame, kBadData);
   if (v.temporalLimit && temporal > v.temporalLimit)
     return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);
+
+  auto openChain = [&](bool sync) -> int {
+    if (!sync && !v.prime) {
+      v.fail(kFailed);
+      return v.dropFrame(frame, kFailed);
+    }
+    if (!v.reconnect() || !v.configure()) {
+      v.fail(kFailed);
+      return v.dropFrame(frame, kFailed);
+    }
+    v.submitted = v.delivered = 0;
+    if (!sync) {
+      v.skipRasl = v.primeIsCra;
+      if (v.submit(nullptr, 0, v.prime, v.primingBytes, nullptr)) return v.dropFrame(frame, kFailed);
+    }
+    return 0;
+  };
 
   // AVPlayer drains the initial preview before continuing the same session.
   // Re-prime the new codec without emitting the preview twice.
   bool access = picture == Picture::Idr || picture == Picture::Cra;
   if (packet_codec(v.codec) && (!v.submitted || v.fd < 0)) access = packetSync(sample, v.prime != nullptr);
+  bool canRetry = false;
   if (v.fd < 0) {
-    if (!access && !v.prime) return v.fail(kFailed);
-    if (!v.reconnect() || !v.configure()) return v.fail(kFailed);
-    v.submitted = v.delivered = 0;
-    if (!access) {
-      v.skipRasl = v.primeIsCra;
-      if (v.submit(nullptr, 0, v.prime, v.primingBytes, nullptr)) return kFailed;
-    }
+    if (int openRc = openChain(access)) return openRc;
+  } else {
+    canRetry = (v.delivered == v.submitted);
   }
   // 从 CRA 随机接入时，前导 RASL 可能依赖跳转前的参考帧。只在新链上跳过，
   // 顺播通过同一个 CRA 时仍须输出这些帧。跳过的帧不占用 Android 的待回传标签。
   if (access) v.skipRasl = picture == Picture::Cra && v.submitted == 0;
   if (v.skipRasl && picture == Picture::Rasl)
     return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);
+  // Preserve v.prime until submit() succeeds so an idle peer disconnect on a preview frame
+  // followed by a delta frame can still re-prime the reconnected decoder.
+  int rc = v.submit(frame, flags, v.bytes, n, info, canRetry);
+  if (rc == kRetry) {
+    v.close();
+    if (packet_codec(v.codec)) access = packetSync(sample, v.prime != nullptr);
+    if (int openRc = openChain(access)) return openRc;
+    if (access) v.skipRasl = picture == Picture::Cra;
+    if (v.skipRasl && picture == Picture::Rasl)
+      return v.api.VTDecoderSessionEmitDecodedFrame(v.session, frame, 0, kDropped, nullptr);
+    rc = v.submit(frame, flags, v.bytes, n, info, false);
+  }
+  if (rc != 0) return rc;
   v.api.free(v.prime);
   v.prime = nullptr;
   if (access) {
-    v.primeIsCra = picture == Picture::Cra;
     v.prime = static_cast<uint8_t*>(v.api.malloc(n));
-    if (!v.prime) return v.fail(kFailed);
-    __builtin_memcpy(v.prime, v.bytes, n);
-    v.primingBytes = n;
+    if (v.prime) {
+      v.primeIsCra = picture == Picture::Cra;
+      __builtin_memcpy(v.prime, v.bytes, n);
+      v.primingBytes = n;
+    }
   }
-  return v.submit(frame, flags, v.bytes, n, info);
+  return 0;
 }
 
 int finish(Ref obj) {
   Video& v = *video(obj);
   // A drain with no delayed frames must preserve the active reference chain.
-  if (v.cancelled()) return kFailed;
-  if (v.fd < 0 || v.delivered == v.submitted) return 0;
+  if (v.cancelled()) return v.fail(kFailed);
+  if (v.delivered == v.submitted) return 0;
+  if (v.fd < 0) return v.fail(kFailed);
   int rc = v.put(0) ? v.receive() : kFailed;
   v.close();
   if (rc || v.submitted != v.delivered) return v.fail(rc ? rc : kFailed);
