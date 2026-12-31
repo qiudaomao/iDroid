@@ -39,15 +39,19 @@ final class VideoDecoderLink implements Closeable {
     private static final int PAUSE_MS = 5 * 60 * 1000;
     private final File path;
     private final boolean mac;
+    private final boolean surfaces;
+    private final int maxSessions;
     private final int available;
     private LocalSocket bound;
     private final HashSet<LocalSocket> current = new HashSet<>(); // guarded by this
     private volatile boolean closed;
 
-    VideoDecoderLink(File path, boolean mac) {
+    VideoDecoderLink(File path, boolean mac, boolean surfaces, int maxSessions) {
         this.path = path;
         this.mac = mac;
-        available = Build.VERSION.SDK_INT >= 29 ? capabilities(mac) : 0;
+        this.surfaces = surfaces;
+        this.maxSessions = maxSessions;
+        available = Build.VERSION.SDK_INT >= 29 ? capabilities(mac, surfaces) : 0;
     }
 
     boolean supportsFlag(String flag) {
@@ -66,14 +70,18 @@ final class VideoDecoderLink implements Closeable {
     private static final String ENABLED = "avc.enabled";
 
     static VideoDecoderLink forBoot(File home, java.util.List<String> requested, boolean mac) {
+        return forBoot(home, requested, mac, mac, mac ? 2 : 1);
+    }
+
+    static VideoDecoderLink forBoot(File home, java.util.List<String> requested, boolean mac,
+                                    boolean surfaces, int maxSessions) {
         File marker = new File(home, ENABLED);
         marker.delete();
         if (requested.isEmpty()) return null;
-        VideoDecoderLink link = listen(home, mac);
+        VideoDecoderLink link = listen(home, mac, surfaces, maxSessions);
         if (link != null) {
-            // macOS queries VT's hardware registrations before creating
-            // a factory. Do not register codecs available only in software.
-            if (mac) requested.removeIf(flag -> !link.supportsFlag(flag));
+            // Do not advertise hardware-rated factories backed only by software codecs on any guest.
+            requested.removeIf(flag -> !link.supportsFlag(flag));
             if (requested.isEmpty()) {
                 link.close();
                 return null;
@@ -90,12 +98,16 @@ final class VideoDecoderLink implements Closeable {
     }
 
     static VideoDecoderLink reattach(File home, boolean mac) {
-        return new File(home, ENABLED).isFile() ? listen(home, mac) : null;
+        return reattach(home, mac, mac, mac ? 2 : 1);
     }
 
-    private static VideoDecoderLink listen(File home, boolean mac) {
+    static VideoDecoderLink reattach(File home, boolean mac, boolean surfaces, int maxSessions) {
+        return new File(home, ENABLED).isFile() ? listen(home, mac, surfaces, maxSessions) : null;
+    }
+
+    private static VideoDecoderLink listen(File home, boolean mac, boolean surfaces, int maxSessions) {
         try {
-            VideoDecoderLink link = new VideoDecoderLink(new File(home, "avc.sock"), mac);
+            VideoDecoderLink link = new VideoDecoderLink(new File(home, "avc.sock"), mac, surfaces, maxSessions);
             link.start();
             return link;
         } catch (IOException | RuntimeException e) {
@@ -153,10 +165,9 @@ final class VideoDecoderLink implements Closeable {
             while (!closed) {
                 LocalSocket peer = listener.accept();
                 synchronized (this) {
-                    // The macOS wallpaper player prepares the next loop while
-                    // the current one is still playing. Never queue a new
-                    // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    // The macOS wallpaper player and tvOS IdleScreen prepare the next loop while
+                    // playback is active. Never queue a new request behind a paused player.
+                    if (closed || current.size() >= maxSessions) {
                         peer.close();
                         continue;
                     }
@@ -213,12 +224,12 @@ final class VideoDecoderLink implements Closeable {
     // The factory runs before the stream headers are available. Only offer HEVC
     // when both Main and Main 10 can be served. A missing capability keeps the
     // guest factory in charge. The actual stream is checked again in decoder().
-    private static int capabilities(boolean mac) {
+    private static int capabilities(boolean mac, boolean surfaces) {
         boolean avc = supports(MediaFormat.MIMETYPE_VIDEO_AVC, false);
         boolean main = Build.VERSION.SDK_INT >= 33 && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, false);
         int mask = AvcProtocol.admission(avc, main, main && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, true));
+        if (surfaces) mask |= AvcProtocol.SURFACES;
         if (mac) {
-            mask |= AvcProtocol.SURFACES;
             if ((mask & AvcProtocol.HEVC) != 0) mask |= AvcProtocol.AERIAL;
             if (supports(MediaFormat.MIMETYPE_VIDEO_VP9, false)) mask |= AvcProtocol.VP9;
             if (supports(MediaFormat.MIMETYPE_VIDEO_AV1, false)) mask |= AvcProtocol.AV1;
@@ -326,8 +337,10 @@ final class VideoDecoderLink implements Closeable {
     // The guest knows the presentation times. A player can wait for each
     // picture before it submits the next sample, even with B frames.
     private static boolean startWithFormat(MediaCodec codec, MediaFormat format, boolean aerial) {
+        String mime = format.getString(MediaFormat.KEY_MIME);
         if (Build.VERSION.SDK_INT >= 31
-                && (aerial || MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME)))) {
+                && (aerial || MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)
+                    || MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime))) {
             String param = null;
             int value = 0;
             try {
@@ -378,7 +391,7 @@ final class VideoDecoderLink implements Closeable {
         void run(LocalSocket socket, DataInputStream in, int magic, AerialDecoder aerial)
                 throws IOException, ErrnoException {
             stream = new AvcProtocol(in, magic, aerial != null);
-            if (stream.surfaces && !mac) throw new IOException("Unexpected surface request");
+            if (stream.surfaces && !surfaces) throw new IOException("Unexpected surface request");
             if ((stream.vp9 && (available & AvcProtocol.VP9) == 0)
                     || (stream.av1 && (available & AvcProtocol.AV1) == 0))
                 throw new IOException("Unsupported video codec");
@@ -409,7 +422,8 @@ final class VideoDecoderLink implements Closeable {
                 semiPlanar = stream.aerial ? aerial.semiPlanar : !p010 && isSemiPlanar(format);
                 if (!p010) packer = new CameraYuv(stream.width, stream.height, 0);
                 int layers = stream.aerial ? aerial.configure(stream) : 0;
-                Log.i(TAG, name + " decoder=" + codec.getName() + " output=" + frames.width + "x" + frames.height);
+                Log.i(TAG, name + " decoder=" + codec.getName() + " output=" + frames.width + "x" + frames.height
+                        + " decodeOrder=" + decodeOrder);
                 out.writeInt(p010 ? 10 : 0);
                 if (stream.aerial) {
                     out.writeInt(layers);
@@ -469,7 +483,7 @@ final class VideoDecoderLink implements Closeable {
             // MediaCodec may allocate its output buffers at the first IDR.
             // In decode order there is no later input to wake a slow first-picture reader.
             // 息屏调度曾让按解码顺序输出的 AVC 超过 250 ms。上限留在客体 4 秒超时之内。
-            boolean pipeline = mac && stream.hevc && !decodeOrder && !eos;
+            boolean pipeline = (mac || surfaces) && stream.hevc && !decodeOrder && !eos;
             long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : 18;
             long start = SystemClock.elapsedRealtime();
             deadline = start + (eos ? 3000 : waitMs);

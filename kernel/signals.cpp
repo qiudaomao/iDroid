@@ -1764,14 +1764,16 @@ bool probe_hit(ucontext_t* uc) {
   // before either restores the instruction. Update each saved context before
   // retrying, even if the other thread owns the patching step.
   bool redirect_mac_create = false;
+  bool redirect_ios_avc = false;
   bool redirect_ios_hevc = false;
   if (g_decoder_registration) {
     if (avc::active.create_session && m.pc == avc::active.create_session) {
       redirect_mac_create = true;
     } else if (!avc::active.create_session && m.pc == avc::active.registration) {
-      if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::active.factory) {
-        m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
-        if (!(avc::registered.fetch_or(avc::kAvc) & avc::kAvc)) logf("ikernel: registered Android AVC decoder");
+      if ((avc::requested & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::active.factory &&
+          !avc::ios_avc_hooked.exchange(true, std::memory_order_acq_rel)) {
+        redirect_ios_avc = true;
+        logf("ikernel: registering Android AVC decoder");
       } else if ((avc::requested & avc::kHevc) && m.regs[0] == 0x68766331 &&
                  m.regs[2] == avc::active.hevc_factory &&
                  !avc::ios_hevc_hooked.exchange(true, std::memory_order_acq_rel)) {
@@ -1782,6 +1784,7 @@ bool probe_hit(ucontext_t* uc) {
   }
   auto apply_redirect = [&]() {
     if (redirect_mac_create) m.pc = reinterpret_cast<uintptr_t>(&avc::mac_create_session);
+    else if (redirect_ios_avc) m.pc = reinterpret_cast<uintptr_t>(&avc::register_ios_avc);
     else if (redirect_ios_hevc) m.pc = reinterpret_cast<uintptr_t>(&avc::register_ios_hevc);
   };
   if (g_probe_busy.test_and_set(std::memory_order_acquire)) {
@@ -1796,7 +1799,9 @@ bool probe_hit(ucontext_t* uc) {
         if (redirect_mac_create) {
           p.hits_left = 1;
           logf("ikernel: registering Android video decoder in %s", g_exe_path);
-        } else if ((avc::registered.load(std::memory_order_acquire) | (redirect_ios_hevc ? avc::kHevc : 0u)) ==
+        } else if ((avc::registered.load(std::memory_order_acquire) |
+                    (redirect_ios_avc ? avc::kAvc : 0u) |
+                    (redirect_ios_hevc ? avc::kHevc : 0u)) ==
                    (avc::requested & (avc::kAvc | avc::kHevc))) {
           p.hits_left = 1;
         }
@@ -2423,6 +2428,7 @@ void probes_enable(bool on) {
   if (g_decoder_registration) {
     avc::registered = 0;
     avc::mac_reg_state = 0;
+    avc::ios_avc_hooked = false;
     avc::ios_hevc_hooked = false;
     avc::active = {};
     g_decoder_registration = false;
