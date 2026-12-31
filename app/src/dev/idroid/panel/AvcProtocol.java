@@ -73,6 +73,9 @@ final class AvcProtocol {
     final ByteBuffer sps, pps, csd0;
     private final DataInputStream in;
     private final HashSet<Long> pending = new HashSet<>();
+    private final Av1Seq av1Seq = new Av1Seq();
+    private long packetRevealed;
+    private int lastRevealSlot = -1;
     private byte[] data = new byte[0];
     private int size = -1; // -1 between samples, 0 after the drain request
     private long submitted;
@@ -214,6 +217,7 @@ final class AvcProtocol {
             // MediaCodec accepts av1C. Its optional VP9 CodecPrivate is
             // a different format from vpcC, so use the in-band headers.
             csd0 = av1 && n != 0 ? ByteBuffer.wrap(record) : null;
+            if (av1 && n > 4) av1Seq.parseObus(record, 4, n - 4);
         } else if (hevc) {
             ByteBuffer vps = parameter(32);
             sps = parameter(33);
@@ -425,6 +429,44 @@ final class AvcProtocol {
         if (vp9 || av1) {
             if (vp9 ? (data[0] & 0xc0) != 0x80 : (data[0] & 0x81) != 0)
                 throw new IOException("Invalid video packet");
+            if (av1) {
+                int[] meta = new int[4];
+                byte[] suffix = av1RevealSuffix(data, size, av1Seq, meta);
+                if (suffix != null) {
+                    byte[] leb = meta[1] >= 0 ? encodeLeb128(meta[3]) : null;
+                    int extra = suffix.length + (leb != null ? leb.length : 0);
+                    if (size + extra <= MAX_SAMPLE) {
+                        if (size + extra > data.length) {
+                            data = java.util.Arrays.copyOf(data,
+                                    Math.min(MAX_SAMPLE, Math.max(size + extra, data.length * 2)));
+                        }
+                        if (leb != null) {
+                            int payloadOff = meta[1] + meta[2];
+                            System.arraycopy(data, payloadOff, data, payloadOff + leb.length, meta[3]);
+                            data[meta[1]] |= 0x02;
+                            System.arraycopy(leb, 0, data, payloadOff, leb.length);
+                            size += leb.length;
+                        }
+                        System.arraycopy(suffix, 0, data, size, suffix.length);
+                        size += suffix.length;
+                        packetRevealed++;
+                        lastRevealSlot = meta[0];
+                    }
+                }
+            } else if (vp9) {
+                int[] slotOut = new int[1];
+                byte[] suffix = vp9RevealSuffix(data, size, slotOut);
+                if (suffix != null && size + suffix.length <= MAX_SAMPLE) {
+                    if (size + suffix.length > data.length) {
+                        data = java.util.Arrays.copyOf(data,
+                                Math.min(MAX_SAMPLE, Math.max(size + suffix.length, data.length * 2)));
+                    }
+                    System.arraycopy(suffix, 0, data, size, suffix.length);
+                    size += suffix.length;
+                    packetRevealed++;
+                    lastRevealSlot = slotOut[0];
+                }
+            }
             return size;
         }
         if (data[0] != 0 || data[1] != 0 ||
@@ -471,6 +513,412 @@ final class AvcProtocol {
             i += sc + 1;
         }
         return trailingStart > 0 ? trailingStart : len;
+    }
+
+    private static final class BitReader {
+        private final byte[] buf;
+        private final int base, end;
+        private int pos;
+        boolean ok = true;
+
+        BitReader(byte[] buf, int off, int len) {
+            this.buf = buf;
+            this.base = off * 8;
+            this.end = len * 8;
+        }
+
+        int read(int n) {
+            if (n == 0) return 0;
+            if (n < 0 || n > 32 || pos + n > end) {
+                ok = false;
+                return 0;
+            }
+            int v = 0;
+            for (int i = 0; i < n; i++, pos++) {
+                int bi = base + pos;
+                v = (v << 1) | ((buf[bi >> 3] >> (7 - (bi & 7))) & 1);
+            }
+            return v;
+        }
+
+        void skip(int n) {
+            if (n < 0 || pos + n > end) {
+                ok = false;
+                return;
+            }
+            pos += n;
+        }
+
+        void skipUvlc() {
+            int lz = 0;
+            while (read(1) == 0 && ok) {
+                if (++lz >= 32) return;
+            }
+            if (lz > 0) skip(lz);
+        }
+    }
+
+    // Clean-room AOM AV1 §5.5.1 / §5.9.2 sequence header state needed to parse
+    // uncompressed_header() up to refresh_frame_flags and emit a minimal
+    // show_existing_frame OBU for standalone invisible packets.
+    static final class Av1Seq {
+        boolean valid, reducedStill, decoderModelInfoPresent, equalPictureInterval;
+        boolean frameIdPresent, enableOrderHint;
+        int bufferRemovalTimeLength, framePresentationTimeLength, opCnt;
+        int frameIdLen, orderHintBits, forceScreenContentTools, forceIntegerMv;
+        int[] opIdc = new int[0];
+        boolean[] opDecoderModel = new boolean[0];
+
+        void parse(byte[] buf, int off, int len) {
+            BitReader r = new BitReader(buf, off, len);
+            r.skip(3); // seq_profile
+            r.skip(1); // still_picture
+            boolean reduced = r.read(1) != 0; // reduced_still_picture_header
+            if (reduced) {
+                if (r.ok) {
+                    valid = true;
+                    reducedStill = true;
+                }
+                return;
+            }
+            boolean timing = r.read(1) != 0;
+            boolean eqInterval = false, decModel = false;
+            int bufDelayLen = 0, removalLen = 0, presLen = 0;
+            if (timing) {
+                r.skip(32); // num_units_in_display_tick
+                r.skip(32); // time_scale
+                eqInterval = r.read(1) != 0;
+                if (eqInterval) r.skipUvlc();
+                decModel = r.read(1) != 0;
+                if (decModel) {
+                    bufDelayLen = r.read(5) + 1;
+                    r.skip(32); // num_units_in_decoding_tick
+                    removalLen = r.read(5) + 1;
+                    presLen = r.read(5) + 1;
+                }
+            }
+            boolean idd = r.read(1) != 0;
+            int cnt = r.read(5) + 1;
+            int[] idc = new int[cnt];
+            boolean[] dm = new boolean[cnt];
+            for (int i = 0; i < cnt; i++) {
+                idc[i] = r.read(12);
+                int lvl = r.read(5);
+                if (lvl > 7) r.skip(1); // seq_tier
+                if (decModel) {
+                    dm[i] = r.read(1) != 0;
+                    if (dm[i]) {
+                        r.skip(bufDelayLen);
+                        r.skip(bufDelayLen);
+                        r.skip(1);
+                    }
+                }
+                if (idd && r.read(1) != 0) r.skip(4);
+            }
+            int fwBits = r.read(4) + 1;
+            int fhBits = r.read(4) + 1;
+            r.skip(fwBits);
+            r.skip(fhBits);
+            boolean fidPresent = r.read(1) != 0;
+            int fidLen = 0;
+            if (fidPresent) fidLen = (r.read(4) + 2) + (r.read(3) + 1);
+            r.skip(7); // 128sb, filter_intra, intra_edge, interintra, masked, warped, dual_filter
+            boolean enableOh = r.read(1) != 0;
+            if (enableOh) r.skip(2); // jnt_comp, ref_frame_mvs
+            int forceSct = r.read(1) != 0 ? 2 : r.read(1);
+            int forceImv = forceSct > 0 ? (r.read(1) != 0 ? 2 : r.read(1)) : 2;
+            int ohBits = enableOh ? r.read(3) + 1 : 0;
+            if (!r.ok) return;
+            valid = true;
+            reducedStill = false;
+            decoderModelInfoPresent = decModel;
+            equalPictureInterval = eqInterval;
+            bufferRemovalTimeLength = removalLen;
+            framePresentationTimeLength = presLen;
+            opCnt = cnt;
+            opIdc = idc;
+            opDecoderModel = dm;
+            frameIdPresent = fidPresent;
+            frameIdLen = fidLen;
+            enableOrderHint = enableOh;
+            orderHintBits = ohBits;
+            forceScreenContentTools = forceSct;
+            forceIntegerMv = forceImv;
+        }
+
+        void parseObus(byte[] buf, int off, int len) {
+            int pos = off, end = off + len;
+            while (pos < end) {
+                int hdr = buf[pos++] & 0xff;
+                int obuType = (hdr >> 3) & 0x0f;
+                boolean ext = (hdr & 0x04) != 0;
+                boolean hasSize = (hdr & 0x02) != 0;
+                if (ext) {
+                    if (pos >= end) return;
+                    pos++;
+                }
+                int obuSize;
+                if (hasSize) {
+                    long sz = 0;
+                    int shift = 0;
+                    boolean done = false;
+                    for (int i = 0; i < 8; i++) {
+                        if (pos >= end) return;
+                        int b = buf[pos++] & 0xff;
+                        sz |= ((long) (b & 0x7f)) << shift;
+                        if ((b & 0x80) == 0) {
+                            done = true;
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    if (!done || sz < 0 || sz > end - pos) return;
+                    obuSize = (int) sz;
+                } else {
+                    obuSize = end - pos;
+                }
+                if (obuType == 1) parse(buf, pos, obuSize);
+                pos += obuSize;
+            }
+        }
+    }
+
+    private static byte[] encodeLeb128(int value) {
+        byte[] tmp = new byte[5];
+        int n = 0;
+        int v = value;
+        do {
+            int b = v & 0x7f;
+            v >>>= 7;
+            if (v != 0) b |= 0x80;
+            tmp[n++] = (byte) b;
+        } while (v != 0);
+        return java.util.Arrays.copyOf(tmp, n);
+    }
+
+    private static void putBits(byte[] dst, int[] bitPos, int value, int n) {
+        for (int i = n - 1; i >= 0; i--) {
+            int b = (value >> i) & 1;
+            int p = bitPos[0]++;
+            if (b != 0) dst[p >> 3] |= (byte) (1 << (7 - (p & 7)));
+        }
+    }
+
+    // FFmpeg av1dec + videotoolbox_av1 submits each invisible alt-ref OBU synchronously and
+    // expects a CVPixelBuffer back, whereas MediaCodec emits nothing for show_frame==0.
+    // Append a minimal OBU_FRAME_HEADER(show_existing_frame=1, slot) per AOM AV1 §5.9.2 / §7.20
+    // so MediaCodec outputs the just-decoded slot without altering DPB slots, CDFs, or motion vectors.
+    // metaOut receives {slot, lastObuStart (-1 if already has_size), lastObuHdrLen, lastObuPayloadLen}.
+    static byte[] av1RevealSuffix(byte[] buf, int len, Av1Seq seq, int[] metaOut) {
+        boolean sawFrame = false, sawVisible = false;
+        int lastFramePos = -1, lastFrameSize = 0, lastFrameExtByte = -1;
+        boolean lastObuHasSize = true;
+        int lastObuStart = -1, lastObuHdrLen = 0, lastObuPayloadLen = 0;
+        int pos = 0;
+        while (pos < len) {
+            int start = pos;
+            int hdr = buf[pos++] & 0xff;
+            int obuType = (hdr >> 3) & 0x0f;
+            boolean ext = (hdr & 0x04) != 0;
+            boolean hasSize = (hdr & 0x02) != 0;
+            int extByte = -1;
+            if (ext) {
+                if (pos >= len) return null;
+                extByte = buf[pos++] & 0xff;
+            }
+            int hdrLen = pos - start;
+            int obuSize;
+            if (hasSize) {
+                long sz = 0;
+                int shift = 0;
+                boolean done = false;
+                for (int i = 0; i < 8; i++) {
+                    if (pos >= len) return null;
+                    int b = buf[pos++] & 0xff;
+                    sz |= ((long) (b & 0x7f)) << shift;
+                    if ((b & 0x80) == 0) {
+                        done = true;
+                        break;
+                    }
+                    shift += 7;
+                }
+                if (!done || sz < 0 || sz > len - pos) return null;
+                obuSize = (int) sz;
+            } else {
+                obuSize = len - pos;
+            }
+            if (obuType == 1 && obuSize >= 1) { // OBU_SEQUENCE_HEADER
+                seq.parse(buf, pos, obuSize);
+            } else if (obuType == 3 || obuType == 6) { // OBU_FRAME_HEADER or OBU_FRAME
+                sawFrame = true;
+                if (seq.reducedStill || obuSize < 1) {
+                    sawVisible = true;
+                } else {
+                    int fb = buf[pos] & 0xff;
+                    // show_existing_frame is bit 7; show_frame is bit 4.
+                    if ((fb & 0x80) != 0 || (fb & 0x10) != 0) {
+                        sawVisible = true;
+                    } else {
+                        lastFramePos = pos;
+                        lastFrameSize = obuSize;
+                        lastFrameExtByte = extByte;
+                    }
+                }
+            }
+            lastObuHasSize = hasSize;
+            lastObuStart = start;
+            lastObuHdrLen = hdrLen;
+            lastObuPayloadLen = obuSize;
+            pos += obuSize;
+        }
+        if (!sawFrame || sawVisible || !seq.valid || seq.reducedStill || lastFramePos < 0) return null;
+
+        BitReader r = new BitReader(buf, lastFramePos, lastFrameSize);
+        int sef = r.read(1);
+        int ft = r.read(2);
+        int sf = r.read(1);
+        if (sef != 0 || sf != 0 || ft == 0) return null;
+        if (r.read(1) == 0) return null; // showable_frame
+        int errRes = ft == 3 ? 1 : r.read(1);
+        r.read(1); // disable_cdf_update
+        int allowSct = seq.forceScreenContentTools == 2 ? r.read(1) : seq.forceScreenContentTools;
+        if (allowSct != 0 && seq.forceIntegerMv == 2) r.skip(1); // force_integer_mv
+        int frameId = seq.frameIdPresent ? r.read(seq.frameIdLen) : 0;
+        if (ft != 3) r.skip(1); // frame_size_override_flag
+        if (seq.enableOrderHint) r.skip(seq.orderHintBits);
+        if (ft != 0 && ft != 2 && errRes == 0) r.skip(3); // primary_ref_frame
+        if (seq.decoderModelInfoPresent && r.read(1) != 0) {
+            int tid = lastFrameExtByte >= 0 ? (lastFrameExtByte >> 5) & 7 : 0;
+            int sid = lastFrameExtByte >= 0 ? (lastFrameExtByte >> 3) & 3 : 0;
+            for (int i = 0; i < seq.opCnt; i++) {
+                if (seq.opDecoderModel[i]) {
+                    int idc = seq.opIdc[i];
+                    if (idc == 0 || (((idc >> tid) & 1) != 0 && ((idc >> (sid + 8)) & 1) != 0))
+                        r.skip(seq.bufferRemovalTimeLength);
+                }
+            }
+        }
+        int refresh = ft == 3 ? 0xff : r.read(8);
+        if (!r.ok || refresh <= 0) return null;
+        int slot = Integer.numberOfTrailingZeros(refresh);
+
+        int payloadBits = 1 + 3
+                + (seq.decoderModelInfoPresent && !seq.equalPictureInterval ? seq.framePresentationTimeLength : 0)
+                + (seq.frameIdPresent ? seq.frameIdLen : 0)
+                + 1;
+        int payloadLen = (payloadBits + 7) >> 3;
+        byte[] payload = new byte[payloadLen];
+        int[] bp = {0};
+        putBits(payload, bp, 1, 1); // show_existing_frame = 1
+        putBits(payload, bp, slot, 3);
+        if (seq.decoderModelInfoPresent && !seq.equalPictureInterval)
+            putBits(payload, bp, 0, seq.framePresentationTimeLength);
+        if (seq.frameIdPresent) putBits(payload, bp, frameId, seq.frameIdLen);
+        putBits(payload, bp, 1, 1); // trailing bit
+
+        int hdrLen = lastFrameExtByte >= 0 ? 2 : 1;
+        byte[] suffix = new byte[hdrLen + 1 + payloadLen];
+        suffix[0] = (byte) (lastFrameExtByte >= 0 ? 0x1e : 0x1a); // OBU_FRAME_HEADER (3), has_size=1
+        if (lastFrameExtByte >= 0) suffix[1] = (byte) lastFrameExtByte;
+        suffix[hdrLen] = (byte) payloadLen;
+        System.arraycopy(payload, 0, suffix, hdrLen + 1, payloadLen);
+
+        if (metaOut != null) {
+            metaOut[0] = slot;
+            metaOut[1] = lastObuHasSize ? -1 : lastObuStart;
+            metaOut[2] = lastObuHdrLen;
+            metaOut[3] = lastObuPayloadLen;
+        }
+        return suffix;
+    }
+
+    // Clean-room VP9 Bitstream Spec §6.2 & Annex B: wrap a standalone invisible VP9 frame
+    // into a 2-frame superframe appending show_existing_frame(1, slot) so MediaCodec emits
+    // the decoded reference picture required synchronously by FFmpeg vp9 + videotoolbox_vp9.
+    static byte[] vp9RevealSuffix(byte[] buf, int len, int[] slotOut) {
+        if (len < 2) return null;
+        // Leave existing VP9 superframes untouched.
+        int tail = buf[len - 1] & 0xff;
+        if ((tail & 0xe0) == 0xc0) {
+            int bsz = ((tail >> 3) & 3) + 1;
+            int cnt = (tail & 7) + 1;
+            int idx = 2 + bsz * cnt;
+            if (len >= idx && (buf[len - idx] & 0xff) == tail) {
+                long sum = 0;
+                int off = len - idx + 1;
+                for (int i = 0; i < cnt; i++) {
+                    long sz = 0;
+                    for (int b = 0; b < bsz; b++) sz |= ((long) (buf[off + i * bsz + b] & 0xff)) << (8 * b);
+                    sum += sz;
+                }
+                if (sum == len - idx) return null;
+            }
+        }
+        BitReader r = new BitReader(buf, 0, len);
+        int marker = r.read(2);
+        if (marker != 2) return null;
+        int pl = r.read(1);
+        int ph = r.read(1);
+        int profile = (ph << 1) | pl;
+        if (profile == 3 && r.read(1) != 0) return null;
+        if (r.read(1) != 0) return null; // show_existing_frame
+        int ft = r.read(1); // 0=KEY, 1=INTER
+        if (r.read(1) != 0) return null; // show_frame
+        int er = r.read(1); // error_resilient_mode
+        int refresh;
+        if (ft == 0) {
+            if (r.read(24) != 0x498342) return null; // VP9 keyframe sync code
+            refresh = 0xff;
+        } else {
+            int intraOnly = r.read(1);
+            if (er == 0) r.skip(2); // reset_frame_context
+            if (intraOnly != 0) {
+                if (r.read(24) != 0x498342) return null; // sync code
+                if (profile > 0) {
+                    if (profile >= 2) r.skip(1); // ten_or_twelve_bit
+                    int cs = r.read(3); // color_space
+                    if (cs != 7) {
+                        r.skip(1); // color_range
+                        if (profile == 1 || profile == 3) r.skip(3); // subsampling_x/y, reserved
+                    } else if (profile == 1 || profile == 3) {
+                        r.skip(1); // reserved_zero
+                    }
+                }
+                refresh = r.read(8);
+            } else {
+                refresh = r.read(8);
+            }
+        }
+        if (!r.ok || refresh <= 0) return null;
+        int slot = Integer.numberOfTrailingZeros(refresh);
+        byte[] sefFrame = profile == 0 ? new byte[]{(byte) (0x88 | slot)}
+                : profile == 1 ? new byte[]{(byte) (0xa8 | slot)}
+                : profile == 2 ? new byte[]{(byte) (0x98 | slot)}
+                : new byte[]{(byte) (0xb4 | (slot >> 2)), (byte) ((slot & 3) << 6)};
+        byte[] suffix = new byte[sefFrame.length + 10];
+        System.arraycopy(sefFrame, 0, suffix, 0, sefFrame.length);
+        int p = sefFrame.length;
+        suffix[p++] = (byte) 0xd9; // superframe marker: 4-byte LE sizes, 2 frames
+        for (int b = 0; b < 4; b++) suffix[p++] = (byte) (len >>> (8 * b));
+        for (int b = 0; b < 4; b++) suffix[p++] = (byte) (sefFrame.length >>> (8 * b));
+        suffix[p] = (byte) 0xd9;
+        if (slotOut != null) slotOut[0] = slot;
+        return suffix;
+    }
+
+    long packetRevealed() { return packetRevealed; }
+
+    int lastRevealSlot() { return lastRevealSlot; }
+
+    String sampleHeadHex(int maxBytes) {
+        int n = Math.min(Math.max(size, 0), maxBytes);
+        StringBuilder sb = new StringBuilder(n * 2);
+        for (int i = 0; i < n; i++) {
+            int b = data[i] & 0xff;
+            if (b < 16) sb.append('0');
+            sb.append(Integer.toHexString(b));
+        }
+        return sb.toString();
     }
 
     // The decoder can return older frames while we wait for an input buffer. Register

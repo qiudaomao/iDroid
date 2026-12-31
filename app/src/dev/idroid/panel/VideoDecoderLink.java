@@ -459,6 +459,7 @@ final class VideoDecoderLink implements Closeable {
         private VideoFrames frames;
         private long delivered;
         private int decoderRange = AvcProtocol.COLOR_RANGE_UNKNOWN;
+        private boolean loggedReveal;
         private boolean outputEos, semiPlanar, p010;
 
         private void stopCallbackThread() {
@@ -607,6 +608,7 @@ final class VideoDecoderLink implements Closeable {
                 if (!stream.aerial) codec.release();
                 stopCallbackThread();
                 Log.i(TAG, name + " frames=" + delivered + " submitted=" + stream.submitted()
+                        + (stream.packetRevealed() > 0 ? " revealed=" + stream.packetRevealed() : "")
                         + " direct=" + frames.direct);
             }
             // The guest can open the next session as soon as it reads the EOS reply.
@@ -657,7 +659,7 @@ final class VideoDecoderLink implements Closeable {
             blockModel = false;
             blockConfirmed = false;
             outputEos = false;
-            fullRange = false;
+            decoderRange = AvcProtocol.COLOR_RANGE_UNKNOWN;
             codec.reset();
             codec.setCallback(null);
             stopCallbackThread();
@@ -682,6 +684,7 @@ final class VideoDecoderLink implements Closeable {
 
         private void submit(DataOutputStream out, int size) throws IOException, ErrnoException {
             boolean eos = size == 0;
+            long prevRevealed = stream.packetRevealed();
             byte[] pendingBytes = null;
             long pendingPts = 0;
             if (blockModel && !blockConfirmed && !eos) {
@@ -740,6 +743,12 @@ final class VideoDecoderLink implements Closeable {
                 ByteBuffer dst = codec.getInputBuffer(index);
                 if (pendingBytes != null) dst.put(pendingBytes);
                 codec.queueInputBuffer(index, 0, size, pts, 0);
+            }
+            if (!loggedReveal && prevRevealed > 0) {
+                loggedReveal = true;
+                Log.i(TAG, (stream.vp9 ? "VP9" : "AV1")
+                        + " synthesized show_existing_frame for standalone invisible packet (sample "
+                        + stream.submitted() + ", slot=" + stream.lastRevealSlot() + ")");
             }
             // 普通请求只短等第一帧，后续取已就绪的输出。EOS 必须排空延迟帧。
             // MediaCodec may allocate its output buffers at the first IDR.
