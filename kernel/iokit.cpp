@@ -79,6 +79,7 @@ int g_glass_lead_us = -1;
 bool g_frame_pace = true;
 bool g_adaptive_phase = false;
 bool g_dynamic_island = false;
+bool g_hdr_display = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -988,6 +989,104 @@ void add_virtual_services() {
     service("AppleOLYHAL").props.dict.emplace_back("HWIdentifiers", std::move(ids));
     service("AppleBluetoothModule");
     service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
+  }
+
+  if (!is_apple_tv()) {
+    // On OLED phones with a host HDR display (--hdr-display), restore DeviceTree EDR headroom
+    // so libEDR / QuartzCore can drive extended dynamic range instead of clamping to 1.0.
+    // LCD devices (e.g. iPad14,1, which carry milliAmps2DACTablePart1 and no EDR keys) stay SDR.
+    if (g_hdr_display && !identity::mac()) {
+      auto le4_edr = [](uint32_t x) {
+        Value v;
+        v.t = Value::kData;
+        const uint8_t b[4] = {static_cast<uint8_t>(x & 0xff), static_cast<uint8_t>((x >> 8) & 0xff),
+                              static_cast<uint8_t>((x >> 16) & 0xff), static_cast<uint8_t>((x >> 24) & 0xff)};
+        v.s.assign(reinterpret_cast<const char*>(b), 4);
+        return v;
+      };
+      auto set_or_add = [](Value& dict, const char* key, Value val) {
+        for (auto& kv : dict.dict) {
+          if (kv.first == key) {
+            kv.second = std::move(val);
+            return;
+          }
+        }
+        dict.dict.emplace_back(key, std::move(val));
+      };
+      auto read_le4 = [](const Value& dict, const char* key) -> uint32_t {
+        const Value* v = dict.get(key);
+        if (!v || v->t != Value::kData || v->s.size() != 4) return 0;
+        uint32_t x = 0;
+        memcpy(&x, v->s.data(), 4);
+        return x;
+      };
+      auto num64 = [](uint64_t x) {
+        Value v;
+        v.t = Value::kNumber;
+        v.num = x;
+        v.bits = 64;
+        return v;
+      };
+      auto find_dict = [](Value& dict, const char* key) -> Value* {
+        for (auto& kv : dict.dict) {
+          if (kv.first == key && kv.second.t == Value::kDict) return &kv.second;
+        }
+        return nullptr;
+      };
+      for (auto& existing : g_nodes) {
+        if (existing.name != "backlight" || existing.props.get("milliAmps2DACTablePart1")) continue;
+        if (!existing.props.get("EDRPotentialHeadroom")) continue;
+        set_or_add(existing.props, "EDRPotentialHeadroom", le4_edr(8u << 16));
+        set_or_add(existing.props, "EDRReferenceHeadroom", le4_edr(12u << 16));
+        uint32_t lmax = read_le4(existing.props, "LmaxProduct");
+        uint32_t lmid = read_le4(existing.props, "LmidProduct");
+        uint32_t lmin = read_le4(existing.props, "LminProduct");
+        if (lmax >= (600u << 16)) {
+          // Keep CoreBrightness's NitsSDR floor at ITU-R BT.2408 diffuse white (203 nits)
+          // so low ambient/slider values do not crush NitsSDR and over-amplify HDR highlights.
+          constexpr uint32_t kMinHdrSdr = 203u << 16;
+          constexpr uint32_t kMidHdrSdr = 300u << 16;
+          if (lmin < kMinHdrSdr) lmin = kMinHdrSdr;
+          if (lmid < kMidHdrSdr && kMidHdrSdr < lmax) lmid = kMidHdrSdr;
+          set_or_add(existing.props, "LminProduct", le4_edr(lmin));
+          set_or_add(existing.props, "LmidProduct", le4_edr(lmid));
+          for (int child_idx : existing.children) {
+            Node& child = g_nodes[child_idx];
+            if (child.cls != "AppleARMBacklight") continue;
+            if (Value* disp_params = find_dict(child.props, "IODisplayParameters")) {
+              if (Value* mn = find_dict(*disp_params, "BrightnessMilliNits")) {
+                set_or_add(*mn, "min", num64((static_cast<uint64_t>(lmin) * 1000u) >> 16));
+                set_or_add(*mn, "value", num64((static_cast<uint64_t>(lmid) * 1000u) >> 16));
+              }
+            }
+            if (Value* cal = find_dict(child.props, "backlight-calibration-parameters")) {
+              set_or_add(*cal, "lMinProduct", num64(lmin));
+              set_or_add(*cal, "lMinPanel", num64(lmin));
+              set_or_add(*cal, "lMidProduct", num64(lmid));
+              set_or_add(*cal, "lMidPanel", num64(lmid));
+            }
+          }
+        }
+        logf("iokit: OLED HDR/EDR enabled (EDRPotentialHeadroom=8.0, EDRReferenceHeadroom=12.0, Lmin=%u Lmid=%u Lmax=%u nits)",
+             lmin >> 16, lmid >> 16, lmax >> 16);
+      }
+    }
+    // Strip IOSurfaceAcceleratorCapabilitiesHDR from non-Apple-TV registries (e.g. an iPad/iPhone
+    // registry built with the preview camera scaler): iDroidPreviewScaler has no hardware HDR
+    // tone-mapper, and advertising this flag steers QuartzCore's HDRSurfaceTransform away from
+    // Metal HDRProcessing.framework onto the refused MSR path and compressed '&xv0' surfaces.
+    for (auto& existing : g_nodes) {
+      if (!conforms(existing, "AppleM2ScalerCSCDriver")) continue;
+      for (auto& kv : existing.props.dict) {
+        if (kv.first != "IOSurfaceAcceleratorCapabilitiesDict") continue;
+        auto& d = kv.second.dict;
+        d.erase(std::remove_if(d.begin(), d.end(),
+                               [](const auto& entry) {
+                                 return entry.first == "IOSurfaceAcceleratorCapabilitiesHDR";
+                               }),
+                d.end());
+      }
+    }
   }
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
@@ -3174,6 +3273,8 @@ struct Swap {
   bool blank = false;        // no swap: the panel is turned off, and shows no surface
   bool held = false;         // extra queue reference if no layer holds the eventless swap's surface
   bool presentable = false;  // valid_picture_layout() held when enqueued
+  float edr_headroom = 1.0f;  // live OLED EDR headroom from SwapEnd (1.0 = SDR)
+  float edr_nits_sdr = 203.0f;  // live OLED NitsSDR baseline from SwapEnd
 };
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
@@ -3286,6 +3387,8 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   hostlink::Picture picture{};
   const bool valid = surface_id && (!changed || prepare_picture(swap_id, surface_id, &picture));
   const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+  if (g_hdr_display && !identity::tv() && !identity::mac())
+    gpu::set_edr_headroom(swap ? swap->edr_headroom : 1.0f, swap ? swap->edr_nits_sdr : 203.0f);
   Result result = Result::Separate;
   if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
     const auto& w = swap->waits.front();
@@ -3406,7 +3509,7 @@ class Composer {
       iosurface::Props lp;
       void* base;
       if (!iosurface::hold(l.surface, &lp, &base)) continue;
-      if (!scaler::knows(lp)) {
+      if (!scaler::knows_overlay_source(lp)) {
         ILOG(kMissing, "framebuffer: swap %u layer surface %u of format %#x is not shown", swap.id, l.surface,
              lp.pixel_format);
         iosurface::unhold(l.surface);
@@ -8511,6 +8614,67 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
           if (active_mask & kCursorLayer) update_cursor_layer(inband, ids[2], delta);
+          if (g_hdr_display && !identity::tv() && !identity::mac() &&
+              inband.size() >= 0x386 + delta) {
+            // On OLED phones (iPhone14,7 / 24B156), SwapEnd carries per-frame DCP brightness
+            // updates at +0x354 (valid), +0x358 (flags; bit 16 = 0x10000 when EDR headroom > 1),
+            // +0x35e (double NitsPhysical), and +0x37e (double inv_headroom = NitsSDR / NitsPhysical,
+            // matching the 1/headroom factor QuartzCore applied to SDR layers in this swap).
+            static float s_edr_headroom = 1.0f;
+            static float s_logged_headroom = 1.0f;
+            static double s_nits_sdr = 0.0;
+            static bool s_ramping_down = false;
+            uint32_t bright_valid = 0, bright_flags = 0;
+            memcpy(&bright_valid, inband.data() + 0x354 + delta, 4);
+            memcpy(&bright_flags, inband.data() + 0x358 + delta, 4);
+            if (bright_valid) {
+              double nits_phys = 0.0, inv_h = 0.0;
+              memcpy(&nits_phys, inband.data() + 0x35e + delta, 8);
+              memcpy(&inv_h, inband.data() + 0x37e + delta, 8);
+              if (bright_flags & 0x10000u) {
+                if (std::isfinite(inv_h) && inv_h > 0.05 && inv_h <= 1.0) {
+                  float h = static_cast<float>(1.0 / inv_h);
+                  if (h < 1.05f) h = 1.0f;
+                  if (h > 16.0f) h = 16.0f;
+                  if (h <= 1.005f) {
+                    s_ramping_down = false;
+                  } else if (h < s_edr_headroom - 0.01f) {
+                    s_ramping_down = true;
+                  } else if (h > s_edr_headroom + 0.01f) {
+                    s_ramping_down = false;
+                  }
+                  s_edr_headroom = h;
+                  if (std::isfinite(nits_phys) && nits_phys > 1.0) s_nits_sdr = nits_phys * inv_h;
+                }
+              } else if (std::isfinite(nits_phys) && nits_phys > 1.0) {
+                if (s_edr_headroom <= 1.005f) {
+                  // SDR brightness slider / auto-brightness change: stay SDR and track baseline.
+                  s_nits_sdr = nits_phys;
+                  s_ramping_down = false;
+                } else if ((s_ramping_down && s_edr_headroom <= 2.0f && bright_flags == 0u) ||
+                           (s_nits_sdr > 1.0 && nits_phys <= s_nits_sdr * 1.15)) {
+                  // Returned to SDR after EDR ramp-down (even if ambient/slider drifted up).
+                  s_edr_headroom = 1.0f;
+                  s_nits_sdr = nits_phys;
+                  s_ramping_down = false;
+                }
+                // Otherwise hold current s_edr_headroom across steady-state brightness updates.
+              } else if (bright_flags == 0u) {
+                s_edr_headroom = 1.0f;
+                s_ramping_down = false;
+              }
+              if (std::abs(s_edr_headroom - s_logged_headroom) >= 0.1f ||
+                  (s_edr_headroom == 1.0f && s_logged_headroom != 1.0f)) {
+                logf("iokit: OLED EDR headroom %.2fx (flags=%#x nits=%.1f sdr=%.1f)",
+                     s_edr_headroom, bright_flags, nits_phys, s_nits_sdr);
+                s_logged_headroom = s_edr_headroom;
+              }
+            }
+            swap.edr_headroom = s_edr_headroom;
+            swap.edr_nits_sdr = (std::isfinite(s_nits_sdr) && s_nits_sdr >= 100.0 && s_nits_sdr <= 1000.0)
+                                    ? static_cast<float>(s_nits_sdr)
+                                    : 203.0f;
+          }
           if (!mac || swap.surface || Composer::composes(swap) || !swap.waits.empty() || !swap.signals.empty()) {
             swap_end(std::move(swap));
           }

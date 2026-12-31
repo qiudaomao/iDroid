@@ -61,6 +61,11 @@ unsigned resends=0;  // the link's next picture goes to its clients though it is
 void changed(bool shown_by_host=false){if(shown_by_host)++resends;else ++scans;}
 template<class A,class B> void set_scanout(A,B){++scanouts;}
 }
+namespace identity {
+bool tv(){return false;}
+bool mac(){return false;}
+}
+bool g_hdr_display=false;
 namespace iosurface {
 struct Props{};
 std::map<unsigned,int> holds;
@@ -82,11 +87,12 @@ bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0
  if(surface){++view_posts;return false;}
  ++hides;if(recovery_probe)recovery_probe();return hide_ok;
 }
+void set_edr_headroom(float,float){}
 """
 KERNEL_END = r"""
 }
 struct SwapEvent{uint64_t name,value;};
-struct Swap { uint64_t queued_ns=0; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
+struct Swap { uint64_t queued_ns=0; float edr_headroom=1.0f,edr_nits_sdr=203.0f; std::vector<SwapEvent> waits{{1,2}},signals{{3,4}}; };
 struct Front{ std::mutex lock; unsigned id=0; hostlink::Picture picture; bool retired=false,missed_scan=false; }g_front;
 std::atomic<bool> g_front_on_host{false};
 std::atomic<uint32_t> shared_front{0};
@@ -199,24 +205,33 @@ HOST_SETUP = r"""
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
 #include "kernel/gpu_link.h"
 namespace gpulink=idroid::gpulink;
 constexpr int32_t kIOReturnUnsupported=-1,kIOReturnSuccess=0;
 constexpr unsigned kHiddenPresentWaitMs=100,kHiddenSteadyWaitMs=500;
 static unsigned posts=0,shows=0;
+static inline void rvg_android_set_hdr_probe(bool){}
+static inline float rvg_android_last_hdr_peak(){return -1.0f;}
+static inline void rvg_android_set_hdr_scale_nits(float){}
+#define say(...) ((void)0)
 struct FrameTrace{};
 struct PresentStage{
  explicit PresentStage(FrameTrace*){}
  void locked(){}
  uint64_t posted(uint64_t n){return n;}
 };
-struct DisplayColorState{};
+struct DisplayColorState{bool hdr=false,applied=false;};
 struct Out{
  bool visible=true;
  bool keep_hidden=false;
+ bool hdr_req=false;
  int64_t last_wait_ms=0;
+ bool hdr_requested() const {return hdr_req;}
+ bool hdr_enabled() const {return hdr_req;}
  void hide(){visible=false;}
  bool showing(){return visible;}
  bool wait_until_showing(std::chrono::milliseconds d,bool* still_hidden=nullptr){
@@ -234,6 +249,12 @@ struct Host{
  Out out;
  Out* display_out_=&out;
  std::mutex present_lock_;
+ std::mutex surface_lock_;
+ std::unordered_map<uint32_t,uint32_t> surface_pixel_formats_;
+ std::atomic<bool> edr_controlled_{false};
+ std::atomic<float> edr_headroom_{1.0f},edr_nits_sdr_{203.0f};
+ bool hdr_content_active_=false,hdr_suppressed_logged_=false;
+ std::chrono::steady_clock::time_point hdr_content_last_high_{};
  std::atomic<uint64_t> hide_epoch_{0};
  uint32_t shown_surface_=7,refused_surface_=0;
  DisplayColorState sync_display_color_locked(){return {};}

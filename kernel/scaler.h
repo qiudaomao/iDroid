@@ -33,6 +33,9 @@ inline constexpr uint32_t kMirrorX = 1, kMirrorY = 2, kTurn = 4;
 // and two-plane 4:2:0 YCbCr of 8 bits ('420v', '420f') and of 10 ('x420', 'xf20'), linear
 // (elements of one pixel), each plane's rows within the surface's allocation.
 bool knows(const iosurface::Props& p);
+// Whether Composer::shown can sample `p` as a source overlay layer into an sRGB target:
+// everything `knows` supports plus extended-sRGB FP16 (`RGhA`, 8-byte pixels).
+bool knows_overlay_source(const iosurface::Props& p);
 // Copies `from` of the surface laid out as `s`, whose pixels are at `sp`, into `to` of the one
 // laid out as `d`, at `dp`, as the scaler does (`transform`: the bits above). Both surfaces
 // are ones it knows, and the rectangles lie in their surfaces. `over` (an RGB destination): the

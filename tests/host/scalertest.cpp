@@ -42,8 +42,8 @@ void expect(bool ok, const char* what) {
   if (!ok) ++failures;
 }
 
-constexpr uint32_t kBGRA = 0x42475241, k420v = 0x34323076, k420f = 0x34323066, kX420 = 0x78343230,
-                   kXf20 = 0x78663230;
+constexpr uint32_t kBGRA = 0x42475241, kRGhA = 0x52476841, k420v = 0x34323076,
+                   k420f = 0x34323066, kX420 = 0x78343230, kXf20 = 0x78663230;
 
 // A linear surface's layout, as IOSurface lays one out: rows 64-byte aligned, the chroma
 // plane after the luma one.
@@ -521,6 +521,53 @@ int main() {
     expected[16] = 35, expected[17] = 0, expected[18] = 0, expected[19] = 255;
     scaler::copy(s, sm.data(), {0, 0, 5, 1}, d, dm.data(), {1, 0, 5, 1}, 0, true);
     expect(dm == expected, "over: clear, additive and opaque pixels in a subrectangle");
+  }
+
+  // Mixed detached YCbCr video + forced FP16 RGhA UI overlay (iPhone HDR boot).
+  {
+    const iosurface::Props vid = yuv(4, 4, k420v);
+    const iosurface::Props dst = bgra(4, 4);
+    iosurface::Props ui{};
+    ui.width = 4; ui.height = 4;
+    ui.pixel_format = kRGhA;
+    ui.bytes_per_element = 8; ui.element_width = 1; ui.element_height = 1;
+    ui.bytes_per_row = 4 * 8;
+    ui.alloc_size = ui.bytes_per_row * ui.height;
+    // General transfer refuses RGhA so extended-range copies are not clamped silently, while
+    // Composer::shown accepts RGhA overlays over detached video into an sRGB target.
+    expect(!scaler::knows(ui), "scaler::knows rejects RGhA so general transfers do not clamp HDR");
+    expect(scaler::knows_overlay_source(ui), "knows_overlay_source accepts RGhA FP16 overlay");
+
+    std::vector<uint8_t> ym(vid.alloc_size), dm(dst.alloc_size), um(ui.alloc_size, 0);
+    // Fill 420v video with mid grey (Y=126, Cb=128, Cr=128).
+    fill_yuv(vid, ym, 126, 128, 128);
+    auto put_f16 = [&](uint64_t x, uint64_t y, uint16_t r, uint16_t g, uint16_t b, uint16_t a) {
+      uint16_t px[4] = {r, g, b, a};
+      memcpy(um.data() + y * ui.bytes_per_row + x * 8, px, sizeof px);
+    };
+    // IEEE 754 binary16: 0.0=0x0000, 0.5=0x3800, 1.0=0x3c00, 1.5=0x3e00, -0.25=0xb400
+    put_f16(1, 0, 0x3800, 0x0000, 0x0000, 0x3800);  // premultiplied red @ 50% alpha
+    put_f16(2, 0, 0x3c00, 0x3c00, 0x3c00, 0x3c00);  // opaque white
+    put_f16(3, 0, 0x3e00, 0x3800, 0xb400, 0x3c00);  // out-of-gamut orange (1.5, 0.5, -0.25, 1.0)
+
+    scaler::copy(vid, ym.data(), {0, 0, 4, 4}, dst, dm.data(), {0, 0, 4, 4}, 0, false);
+    int video_px[4];
+    rgba_at(dst, dm, 0, 0, video_px);
+    scaler::copy(ui, um.data(), {0, 0, 4, 4}, dst, dm.data(), {0, 0, 4, 4}, 0, true);
+
+    int px0[4], px1[4], px2[4], px3[4];
+    rgba_at(dst, dm, 0, 0, px0);
+    rgba_at(dst, dm, 1, 0, px1);
+    rgba_at(dst, dm, 2, 0, px2);
+    rgba_at(dst, dm, 3, 0, px3);
+    expect(near(px0, video_px[0], video_px[1], video_px[2], 1) && px0[3] == 255,
+           "RGhA overlay: transparent pixel preserves detached YCbCr video");
+    expect(near(px1, 128 + video_px[0] / 2, video_px[1] / 2, video_px[2] / 2, 3) && px1[3] == 255,
+           "RGhA overlay: semi-transparent red blends over detached YCbCr video");
+    expect(near(px2, 255, 255, 255, 1) && px2[3] == 255,
+           "RGhA overlay: opaque white UI pixel stays visible over video");
+    expect(near(px3, 255, 128, 0, 2) && px3[3] == 255,
+           "RGhA overlay: extended-range highlight and negative channel clamp cleanly to sRGB");
   }
 
   printf(failures ? "FAILED\n" : "done\n");

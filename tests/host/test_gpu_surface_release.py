@@ -206,6 +206,7 @@ struct Host {
   size_t surface_retire_waiters_ = 0;
   std::map<uint32_t, SurfaceBlock> surfaces_;
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
+  std::unordered_map<uint32_t, uint32_t> surface_pixel_formats_;
   std::unordered_set<uint32_t> cpu_written_surfaces_;
   bool cpu_written_overflow_ = false;
   QueueWaiters queue_waiters_;

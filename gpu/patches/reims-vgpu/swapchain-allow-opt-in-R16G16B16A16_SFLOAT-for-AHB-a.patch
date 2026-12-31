@@ -1,0 +1,578 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Wed, 30 Dec 2026 18:26:20 +0800
+Subject: [PATCH] swapchain: allow opt-in R16G16B16A16_SFLOAT for AHB and
+ Vulkan swapchains
+
+Upstream-Status: Pending
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |   3 +
+ crates/reims-vgpu-c/src/window.rs             |   7 +
+ .../src/rt_platform/ahb_swapchain.rs          | 128 +++++++++++++-----
+ .../src/rt_platform/swapchain.rs              |   5 +
+ .../src/rt_platform/texture.rs                |   1 +
+ .../src/rt_platform/window_frames.rs          |  11 ++
+ crates/reims-vgpu-vulkan/src/swapchain.rs     |  12 +-
+ crates/reims-vgpu-window/src/lib.rs           |   1 +
+ crates/reims-vgpu-window/src/native.rs        |  58 ++++++++
+ .../reims-vgpu-window/src/native/android.rs   |   3 +
+ crates/reims-vgpu/src/graphics.rs             |  16 +++
+ crates/reims-vgpu/src/graphics/rt_window.rs   |  50 ++++---
+ crates/reims-vgpu/src/lib.rs                  |   1 +
+ 13 files changed, 242 insertions(+), 54 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 050a190d53252cc37e8b02bd8797f61b892451d0..23acf49a9c9574323ef63a469c764bea0498fd99 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1067,6 +1067,9 @@ void rvg_android_set_native_window(void *a_native_window);
+ // outside the renderer.
+ bool rvg_android_replace_native_window(void *a_native_window);
+ 
++/* Waits up to `timeout_ms` ms for the Android presenter to confirm an FP16 HDR swapchain. */
++bool rvg_android_wait_hdr_swapchain(uint32_t timeout_ms);
++
+ // Registers (or clears, if NULL or `present == NULL`) the direct Android `AHardwareBuffer`
+ // presentation sink for the next display window. On non-Android hosts it does nothing.
+ //
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index 4ded1285ac525472bfbb25915d4d91f9544de5d2..2bc5c374916433d64b462f0efdc706a31fcd184d 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -506,5 +506,12 @@ pub unsafe extern "C" fn rvg_android_set_ahb_sink(sink: *const RvgAndroidAhbSink
+     })
+ }
+ 
++/// Waits up to `timeout_ms` ms for the Android display presenter to confirm an FP16 HDR output
++/// (`true` when confirmed, `false` on SDR fallback, failure, or non-Android hosts).
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_wait_hdr_swapchain(timeout_ms: u32) -> bool {
++    ffi::export(|| reims_vgpu::wait_android_hdr_swapchain(timeout_ms))
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+index 4e9265b7148bc34802229d4034530196684e5f4a..2a277710d867c46efa0c83abf5907dedbb75312e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+@@ -63,6 +63,16 @@ const RELEASE_POLL_WAIT: Duration = Duration::from_millis(50);
+ 
+ /// `AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM`.
+ const AHB_FORMAT_R8G8B8A8_UNORM: u32 = 1;
++/// `AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT`.
++const AHB_FORMAT_R16G16B16A16_FLOAT: u32 = 22;
++
++fn format_name(format: vk::Format) -> &'static str {
++    match format {
++        vk::Format::R8G8B8A8_UNORM => "R8G8B8A8_UNORM",
++        vk::Format::R16G16B16A16_SFLOAT => "R16G16B16A16_SFLOAT",
++        _ => "unknown",
++    }
++}
+ /// `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER` (`AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT`).
+ const AHB_USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
+ 
+@@ -286,6 +296,7 @@ unsafe impl Send for Slot {}
+ pub struct RtAhbSwapchain {
+     device: RtObj<RtDevice>,
+     vk: ash::Device,
++    vk_format: vk::Format,
+     sem_fd_api: khr::external_semaphore_fd::Device,
+     pool: vk::CommandPool,
+     sink: AndroidAhbSink,
+@@ -360,16 +371,61 @@ impl RtAhbSwapchain {
+             android::external_memory_android_hardware_buffer::Device::new(instance, &vk_dev);
+         let sem_fd_api = khr::external_semaphore_fd::Device::new(instance, &vk_dev);
+ 
+-        // Compute supported VkImageUsageFlags for R8G8B8A8_UNORM optimal tiling.
+-        // SAFETY: live instance and physical device.
+-        let fmt_props = unsafe {
+-            instance.get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_UNORM)
++        let want_hdr =
++            std::env::var_os("IDROID_HDR_SWAPCHAIN").as_deref() == Some(std::ffi::OsStr::new("1"));
++        let (ahb_format, vk_format, fmt_props) = if want_hdr {
++            // SAFETY: live instance and physical device.
++            let hdr_props = unsafe {
++                instance.get_physical_device_format_properties(
++                    physical,
++                    vk::Format::R16G16B16A16_SFLOAT,
++                )
++            };
++            if hdr_props
++                .optimal_tiling_features
++                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
++            {
++                (
++                    AHB_FORMAT_R16G16B16A16_FLOAT,
++                    vk::Format::R16G16B16A16_SFLOAT,
++                    hdr_props,
++                )
++            } else {
++                log::warn!(
++                    target: TARGET,
++                    "R16G16B16A16_SFLOAT lacks COLOR_ATTACHMENT optimal tiling; falling back to R8G8B8A8_UNORM"
++                );
++                // SAFETY: live instance and physical device.
++                let sdr_props = unsafe {
++                    instance.get_physical_device_format_properties(
++                        physical,
++                        vk::Format::R8G8B8A8_UNORM,
++                    )
++                };
++                (
++                    AHB_FORMAT_R8G8B8A8_UNORM,
++                    vk::Format::R8G8B8A8_UNORM,
++                    sdr_props,
++                )
++            }
++        } else {
++            // SAFETY: live instance and physical device.
++            let sdr_props = unsafe {
++                instance
++                    .get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_UNORM)
++            };
++            (
++                AHB_FORMAT_R8G8B8A8_UNORM,
++                vk::Format::R8G8B8A8_UNORM,
++                sdr_props,
++            )
+         };
+         let optimal = fmt_props.optimal_tiling_features;
+         if !optimal.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+-            return Err(Refused(
+-                "R8G8B8A8_UNORM lacks COLOR_ATTACHMENT optimal tiling".into(),
+-            ));
++            return Err(Refused(format!(
++                "{} lacks COLOR_ATTACHMENT optimal tiling",
++                format_name(vk_format)
++            )));
+         }
+         let mut img_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+         if optimal.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+@@ -383,22 +439,25 @@ impl RtAhbSwapchain {
+         }
+         img_usage &= USAGE;
+ 
+-        // Allow an sRGB sibling view on the AHB images when supported for every image usage so
+-        // display colour matrices can run in hardware linear RGB (sRGB sampler decode + sRGB ROP
+-        // encode) with zero LUT lookups in the fragment shader.
+-        // SAFETY: live instance and physical device.
+-        let srgb_props = unsafe {
+-            instance.get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_SRGB)
++        // Allow an sRGB sibling view on R8G8B8A8_UNORM AHB images when supported for every image
++        // usage so display colour matrices can run in hardware linear RGB (sRGB sampler decode +
++        // sRGB ROP encode) with zero LUT lookups in the fragment shader. FP16 has no sRGB sibling.
++        let mut srgb_mutable = if vk_format == vk::Format::R8G8B8A8_UNORM {
++            // SAFETY: live instance and physical device.
++            let srgb_props = unsafe {
++                instance.get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_SRGB)
++            };
++            let srgb_opt = srgb_props.optimal_tiling_features;
++            srgb_opt.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
++                && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
++                    || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_SRC))
++                && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
++                    || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_DST))
++                && (!img_usage.contains(vk::ImageUsageFlags::SAMPLED)
++                    || srgb_opt.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE))
++        } else {
++            false
+         };
+-        let srgb_opt = srgb_props.optimal_tiling_features;
+-        let srgb_mutable_ok = srgb_opt.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+-            && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+-                || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_SRC))
+-            && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+-                || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_DST))
+-            && (!img_usage.contains(vk::ImageUsageFlags::SAMPLED)
+-                || srgb_opt.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE));
+-        let mut srgb_mutable = srgb_mutable_ok;
+ 
+         // Query the Vulkan driver's required/preferred AHardwareBuffer usage flags (e.g. UBWC /
+         // AFBC compression flags) via standard VkAndroidHardwareBufferUsageANDROID, unless the
+@@ -409,7 +468,7 @@ impl RtAhbSwapchain {
+                 .handle_type(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+             let mut fmt_list = vk::ImageFormatListCreateInfo::default().view_formats(&srgb_formats);
+             let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
+-                .format(vk::Format::R8G8B8A8_UNORM)
++                .format(vk_format)
+                 .ty(vk::ImageType::TYPE_2D)
+                 .tiling(vk::ImageTiling::OPTIMAL)
+                 .usage(img_usage)
+@@ -466,8 +525,7 @@ impl RtAhbSwapchain {
+         let mut slots = Vec::with_capacity(count);
+ 
+         let result: Result<(), Refused> = (|| {
+-            let descriptor =
+-                texture::drawable_descriptor(vk::Format::R8G8B8A8_UNORM, sink.width, sink.height);
++            let descriptor = texture::drawable_descriptor(vk_format, sink.width, sink.height);
+             let reached = texture::reaches(descriptor.usage, descriptor.pixel_format);
+ 
+             let cb_alloc = vk::CommandBufferAllocateInfo::default()
+@@ -482,7 +540,7 @@ impl RtAhbSwapchain {
+                 width: sink.width,
+                 height: sink.height,
+                 layers: 1,
+-                format: AHB_FORMAT_R8G8B8A8_UNORM,
++                format: ahb_format,
+                 usage: alloc_usage,
+                 stride: 0,
+                 rfu0: 0,
+@@ -527,10 +585,11 @@ impl RtAhbSwapchain {
+                     }
+                     (ahb_props.allocation_size, ahb_props.memory_type_bits)
+                 };
+-                if ahb_fmt.format != vk::Format::R8G8B8A8_UNORM {
++                if ahb_fmt.format != vk_format {
+                     unsafe { AHardwareBuffer_release(ahb) };
+                     return Err(Refused(format!(
+-                        "AHB format mismatch: expected R8G8B8A8_UNORM, got {}",
++                        "AHB format mismatch: expected {}, got {}",
++                        format_name(vk_format),
+                         ahb_fmt.format.as_raw()
+                     )));
+                 }
+@@ -552,7 +611,7 @@ impl RtAhbSwapchain {
+                     let mut img_info = vk::ImageCreateInfo::default()
+                         .push_next(&mut ext_img)
+                         .image_type(vk::ImageType::TYPE_2D)
+-                        .format(vk::Format::R8G8B8A8_UNORM)
++                        .format(vk_format)
+                         .extent(vk::Extent3D {
+                             width: sink.width,
+                             height: sink.height,
+@@ -642,7 +701,7 @@ impl RtAhbSwapchain {
+                         &descriptor,
+                         tex_index,
+                         image,
+-                        vk::Format::R8G8B8A8_UNORM,
++                        vk_format,
+                         img_usage,
+                         view_formats,
+                     )
+@@ -787,16 +846,18 @@ impl RtAhbSwapchain {
+ 
+         log::info!(
+             target: TARGET,
+-            "a window's AHB ring presents directly, {} images ({}x{}) of R8G8B8A8_UNORM (srgb_views={})",
++            "a window's AHB ring presents directly, {} images ({}x{}) of {} (srgb_views={})",
+             count,
+             sink.width,
+             sink.height,
++            format_name(vk_format),
+             srgb_mutable
+         );
+ 
+         Ok(RtAhbSwapchain {
+             device: device.clone_ref(),
+             vk: vk_dev,
++            vk_format,
+             sem_fd_api,
+             pool,
+             sink,
+@@ -808,6 +869,11 @@ impl RtAhbSwapchain {
+         })
+     }
+ 
++    /// Whether this direct AHB presenter was configured for extended-range FP16 scanout.
++    pub fn is_hdr_fp16(&self) -> bool {
++        self.vk_format == vk::Format::R16G16B16A16_SFLOAT
++    }
++
+     /// Whether this ring has been retired (e.g. disconnect with outstanding buffers or a
+     /// non-recoverable semaphore/fence failure) and must be dropped and recreated.
+     pub fn is_retired(&self) -> bool {
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+index 6824ce20df8e8529a738efab9e52d9257018f76f..b9f0b6e12cda6a21e0ed38bfc5183c35f9eabbfd 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -563,6 +563,11 @@ impl Remaking for Remake<'_> {
+ }
+ 
+ impl RtSwapchain {
++    /// Whether this swapchain was configured for extended-range FP16 scanout.
++    pub fn is_hdr_fp16(&self) -> bool {
++        self.format == vk::Format::R16G16B16A16_SFLOAT
++    }
++
+     /// A swapchain over `surface`, presented on `device`'s presenting queue, made at the first
+     /// draw. Refused, with the surface destroyed, where the device's queue family does not
+     /// present to the surface, or it offers no format the display draws into ([`format_of`]).
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index 5ecb548e0ffedc79a46401a0608de91d8106356e..9d6ae4e5d6cc9541c3c03af9b4ad42cecae12304 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -1157,6 +1157,7 @@ pub(super) fn drawable_descriptor(
+     height: u32,
+ ) -> rt::TextureDescriptor {
+     let pixel_format = match format {
++        vk::Format::R16G16B16A16_SFLOAT => rt::PixelFormat::RGBA16Float,
+         vk::Format::R8G8B8A8_UNORM => rt::PixelFormat::RGBA8Unorm,
+         vk::Format::A2R10G10B10_UNORM_PACK32 => rt::PixelFormat::BGR10A2Unorm,
+         vk::Format::A2B10G10R10_UNORM_PACK32 => rt::PixelFormat::RGB10A2Unorm,
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/window_frames.rs b/crates/reims-vgpu-vulkan/src/rt_platform/window_frames.rs
+index 4ff7827aee35de5921ae43c90ef31af8300fa5f5..cc169c51af0d962ba4b812171c9b8cae3189f5d6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/window_frames.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/window_frames.rs
+@@ -28,6 +28,17 @@ pub enum WindowFrames {
+ }
+ 
+ impl WindowFrames {
++    /// Whether frames go through an `R16G16B16A16_SFLOAT` swapchain or AHB ring.
++    pub fn is_hdr_fp16(&self) -> bool {
++        match self {
++            WindowFrames::Swapchain(frames) => frames.is_hdr_fp16(),
++            #[cfg(target_os = "android")]
++            WindowFrames::Ahb(frames) => frames.is_hdr_fp16(),
++            #[cfg(windows)]
++            WindowFrames::Direct(_) => false,
++        }
++    }
++
+     /// A direct ring whose buffers or fences can no longer be used must be recreated.
+     pub fn is_retired(&self) -> bool {
+         #[cfg(target_os = "android")]
+diff --git a/crates/reims-vgpu-vulkan/src/swapchain.rs b/crates/reims-vgpu-vulkan/src/swapchain.rs
+index fbb15afc8838253e2a62d19ab8bd875f9257ea80..b8de5dfc5ea20c15138424cf8ba005b09a772e07 100644
+--- a/crates/reims-vgpu-vulkan/src/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/swapchain.rs
+@@ -285,12 +285,20 @@ pub(crate) const FORMATS: [vk::Format; 4] = [
+ /// The colour space the compositor reads them in.
+ pub(crate) const COLOR_SPACE: vk::ColorSpaceKHR = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+ 
+-/// The format a swapchain over a surface that offers `offered` has: the first of [`FORMATS`] it
+-/// offers in [`COLOR_SPACE`]; `None` where it offers none of them.
++/// The format a swapchain over a surface that offers `offered` has: when `IDROID_HDR_SWAPCHAIN=1`
++/// is set and the surface offers `R16G16B16A16_SFLOAT` in [`COLOR_SPACE`], take that for extended
++/// dynamic range presentation; otherwise the first of [`FORMATS`] it offers in [`COLOR_SPACE`];
++/// `None` where it offers none of them.
+ pub(crate) fn format_of(offered: &[vk::SurfaceFormatKHR]) -> Option<vk::Format> {
+     let offers = |format: &vk::Format| {
+         (offered.iter()).any(|o| o.format == *format && o.color_space == COLOR_SPACE)
+     };
++    if std::env::var_os("IDROID_HDR_SWAPCHAIN").as_deref() == Some(std::ffi::OsStr::new("1"))
++        && std::env::var_os("IDROID_HDR_VK_SWAPCHAIN").as_deref() != Some(std::ffi::OsStr::new("0"))
++        && offers(&vk::Format::R16G16B16A16_SFLOAT)
++    {
++        return Some(vk::Format::R16G16B16A16_SFLOAT);
++    }
+     FORMATS.into_iter().find(offers)
+ }
+ 
+diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+index 0fc6a6a2c25e2e9a825e5cb9b85e387bde299724..beb93abc9483b3e9c07ab70e67496a1cf3529c0e 100644
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -135,6 +135,7 @@ pub use keys::{guest_resumed, guest_started};
+ /// (`native/android.rs`).
+ #[cfg(target_os = "android")]
+ pub use native::{replace_native_window, set_ahb_sink, set_native_window};
++pub use native::{reset_hdr_swapchain_state, set_hdr_swapchain_confirmed, wait_hdr_swapchain};
+ pub use present::{Drawn, Look, PresentTimes, Presenter, Screened, VulkanTarget, WindowSystem};
+ pub use screens::HostScreen;
+ pub use touch::{HALF_HEIGHT as TOUCH_HALF_HEIGHT, HALF_WIDTH as TOUCH_HALF_WIDTH};
+diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
+index aa31423fb7959592c3b17235a14c536879d37bdd..4a520c1d61327b776822528291f33337bd912669 100644
+--- a/crates/reims-vgpu-window/src/native.rs
++++ b/crates/reims-vgpu-window/src/native.rs
+@@ -60,3 +60,61 @@ pub(crate) use sdl_thread::{
+     Surface, close, cursor_changed, follow_video, guest_mode_changed, host_screens, now, open,
+     pointer_dropped, sdl as sdl_os, standing_changed,
+ };
++
++use std::time::Duration;
++use reims_vgpu_vulkan::core::platform::os::Clock as _;
++use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
++use reims_vgpu_vulkan::os::OsClock;
++
++static HDR_SWAPCHAIN: Mutex<Option<bool>> = Mutex::new(None);
++static HDR_SWAPCHAIN_WAKE: Condvar = Condvar::new();
++
++/// Clears the confirmed FP16 presenter status before a new Android display opens.
++pub fn reset_hdr_swapchain_state() {
++    *HDR_SWAPCHAIN.lock() = None;
++}
++
++/// Records whether the Android display presenter obtained an FP16 HDR swapchain or AHB ring.
++pub fn set_hdr_swapchain_confirmed(confirmed: bool) {
++    *HDR_SWAPCHAIN.lock() = Some(confirmed);
++    HDR_SWAPCHAIN_WAKE.notify_all();
++}
++
++/// Waits up to `timeout_ms` milliseconds for the Android presenter to confirm FP16 output.
++/// Returns `false` when SDR fallback is active, creation failed, or the timeout expires.
++pub fn wait_hdr_swapchain(timeout_ms: u32) -> bool {
++    let clock = OsClock::new();
++    let deadline = clock
++        .now_mono()
++        .saturating_add(Duration::from_millis(u64::from(timeout_ms)));
++    let mut state = HDR_SWAPCHAIN.lock();
++    loop {
++        if let Some(confirmed) = *state {
++            return confirmed;
++        }
++        let now = clock.now_mono();
++        if now >= deadline {
++            return false;
++        }
++        HDR_SWAPCHAIN_WAKE.wait_for(
++            &mut state,
++            Duration::from_nanos(deadline.as_nanos().saturating_sub(now.as_nanos())),
++        );
++    }
++}
++
++#[cfg(test)]
++mod hdr_tests {
++    use super::*;
++
++    #[test]
++    fn hdr_swapchain_wait_reports_confirmed_fallback_and_timeout() {
++        reset_hdr_swapchain_state();
++        assert!(!wait_hdr_swapchain(5));
++        set_hdr_swapchain_confirmed(true);
++        assert!(wait_hdr_swapchain(5));
++        reset_hdr_swapchain_state();
++        set_hdr_swapchain_confirmed(false);
++        assert!(!wait_hdr_swapchain(5));
++    }
++}
+diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+index aa2f6d0f7d66b92c592eb0759d6d70c1f42cfd82..da31db2b7a66291f5f5487db86320d11b12704d6 100644
+--- a/crates/reims-vgpu-window/src/native/android.rs
++++ b/crates/reims-vgpu-window/src/native/android.rs
+@@ -222,6 +222,7 @@ impl VulkanTarget for AndroidTarget {
+ ///
+ /// `window` is null or a live `ANativeWindow`.
+ pub unsafe fn set_native_window(window: *mut c_void) {
++    super::reset_hdr_swapchain_state();
+     // SAFETY: the caller's.
+     let window = NonNull::new(window).map(|window| unsafe { NativeWindow::acquire(window) });
+     let pixels = window.as_ref().map(NativeWindow::pixels);
+@@ -366,8 +367,10 @@ impl Surface {
+ /// asks for its first draw, which makes its swapchain; where the host gave none, or a display's
+ /// window took it already, opens no window and tells the host so.
+ pub(crate) fn open(window: &Arc<Window>) {
++    super::reset_hdr_swapchain_state();
+     let mut given = GIVEN.lock();
+     let Some(native) = given.window.take() else {
++        super::set_hdr_swapchain_confirmed(false);
+         told::none(
+             "the host gave no ANativeWindow for the display's window \
+              (rvg_android_set_native_window), or another display's window took it",
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index d444ac6274b09c2652c90afaf43954f89c6f5c13..264d2712a3170733ba36b4960ec30e8a4ad6de0d 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -9202,6 +9202,9 @@ impl WindowScreen {
+             window.attach(sink);
+             // Presents wait for the window's draw only where it has a sink to draw them.
+             *presented.window.lock() = Some(Arc::clone(&window));
++        } else {
++            #[cfg(target_os = "android")]
++            reims_vgpu_window::set_hdr_swapchain_confirmed(false);
+         }
+         // In the crate's tests the display runs at 60 Hz, asking the host for no screen: on Linux
+         // the ask starts the windows' UI thread where no attach did.
+@@ -9733,6 +9736,19 @@ fn pipeline_create_kind(ty: u32) -> &'static str {
+     }
+ }
+ 
++/// Waits up to `timeout_ms` for the Android display presenter to confirm an FP16 HDR swapchain.
++pub fn wait_android_hdr_swapchain(timeout_ms: u32) -> bool {
++    #[cfg(target_os = "android")]
++    {
++        reims_vgpu_window::wait_hdr_swapchain(timeout_ms)
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        let _ = timeout_ms;
++        false
++    }
++}
++
+ /// The dynamic libraries' creates answered other than `RGFX_STATUS_OK`
+ /// ([`dynamic_library_failed`]).
+ const DYNAMIC_LIBRARY_CREATE_FAILED: &str = "dynamic-library-create-failed";
+diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
+index 477f26de78f6d235ad0c96d51ead31babf9b8f7c..1659159d80615c6688de54220b1a0b0f38f19d1b 100644
+--- a/crates/reims-vgpu/src/graphics/rt_window.rs
++++ b/crates/reims-vgpu/src/graphics/rt_window.rs
+@@ -222,34 +222,42 @@ impl FrameSink for RtScanoutSink {
+                 "no swapchain for the graphics display's window: rt's device is lost, which \
+                  nothing makes again"
+             );
++            #[cfg(target_os = "android")]
++            reims_vgpu_window::set_hdr_swapchain_confirmed(false);
+             return Some(Box::new(Lost));
+         }
+         let here = self.log_route(target);
+         #[cfg(windows)]
+         self.screen.over(target.native_window());
+         match frames_over(self, target) {
+-            Ok(frames) => Some(Box::new(RtPresenter {
+-                draw: Arc::clone(&self.draw),
+-                frames,
+-                last_present: None,
+-                encode_time: 0,
+-                showed: None,
+-                began: None,
+-                unsettled: VecDeque::new(),
+-                routed_for: None,
+-                here,
+-                times: target.present_times(),
+-                said: (None, Vec::new()),
+-                #[cfg(windows)]
+-                asked_at: None,
+-                #[cfg(windows)]
+-                screen: Arc::clone(&self.screen),
+-                #[cfg(any(target_os = "linux", target_os = "android"))]
+-                direct: target.direct_plane().map(super::direct::DirectRoute::new),
+-                #[cfg(any(target_os = "linux", target_os = "android"))]
+-                presented_size: None,
+-            })),
++            Ok(frames) => {
++                #[cfg(target_os = "android")]
++                reims_vgpu_window::set_hdr_swapchain_confirmed(frames.is_hdr_fp16());
++                Some(Box::new(RtPresenter {
++                    draw: Arc::clone(&self.draw),
++                    frames,
++                    last_present: None,
++                    encode_time: 0,
++                    showed: None,
++                    began: None,
++                    unsettled: VecDeque::new(),
++                    routed_for: None,
++                    here,
++                    times: target.present_times(),
++                    said: (None, Vec::new()),
++                    #[cfg(windows)]
++                    asked_at: None,
++                    #[cfg(windows)]
++                    screen: Arc::clone(&self.screen),
++                    #[cfg(any(target_os = "linux", target_os = "android"))]
++                    direct: target.direct_plane().map(super::direct::DirectRoute::new),
++                    #[cfg(any(target_os = "linux", target_os = "android"))]
++                    presented_size: None,
++                }))
++            }
+             Err(refused) => {
++                #[cfg(target_os = "android")]
++                reims_vgpu_window::set_hdr_swapchain_confirmed(false);
+                 log::warn!(
+                     kind:% = refused;
+                     "no swapchain for the graphics display's window ({refused})"
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 748f2087dfcd9d4a742475316e25187a21a86369..9cfb78e508d2fa8cb29a1a51f4484e05e93848a9 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -53,6 +53,7 @@ pub use graphics::{
+     DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn,
+     GraphicsRouteDoorbellFn, GraphicsVideo, GraphicsVideoSession, GuestArch, GuestSetsClockFn,
+     LET_GO_BOUND, PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane,
++    wait_android_hdr_swapchain,
+ };
+ #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
+ pub use graphics::{VideoLanding, video_landing_check};

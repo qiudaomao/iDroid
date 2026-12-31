@@ -78,9 +78,11 @@
 struct DisplayColorState {
   bool applied = false;
   float matrix[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  bool hdr = false;
+  bool hdr_known = false;
 
   bool same_as(const DisplayColorState& o) const {
-    return applied == o.applied && memcmp(matrix, o.matrix, sizeof matrix) == 0;
+    return applied == o.applied && hdr == o.hdr && memcmp(matrix, o.matrix, sizeof matrix) == 0;
   }
 };
 
@@ -109,10 +111,16 @@ class SwapImages {
   }
 
   // The present of `swap` saw its picture drawn, at `now_ns`: the image of every present
-  // before it has been queued by then, or never will be.
-  void drawn(uint32_t swap, int64_t now_ns) {
+  // before it has been queued by then, or never will be. `actual_hdr` records whether the
+  // renderer actually ran BT.2020 PQ conversion for this frame; `DisplayOut` clears `applied`
+  // only once the actual AHardwareBuffer format is confirmed to be RGBA16F.
+  void drawn(uint32_t swap, int64_t now_ns, bool actual_hdr = false) {
     for (Present& present : presents_)
-      if (present.swap == swap) present.drawn_ns = now_ns;
+      if (present.swap == swap) {
+        present.drawn_ns = now_ns;
+        present.color.hdr = actual_hdr;
+        present.color.hdr_known = true;
+      }
   }
 
   // The swap to tell of for the image queued at `queued_ns` and taken now, at `now_ns` (0:
@@ -154,13 +162,18 @@ class SwapImages {
     if (out_color) {
       const DisplayColorState first_color = presents_.front().color;
       bool color_unanimous = true;
+      bool all_hdr_known = first_color.hdr_known;
       for (size_t i = 1; i < may; ++i) {
         if (!presents_[i].color.same_as(first_color)) {
           color_unanimous = false;
           break;
         }
+        all_hdr_known = all_hdr_known && presents_[i].color.hdr_known;
       }
-      if (color_unanimous) *out_color = first_color;
+      if (color_unanimous) {
+        *out_color = first_color;
+        out_color->hdr_known = all_hdr_known;
+      }
     }
     const uint32_t swap = presents_.front().swap;
     const uint64_t time = presents_.front().not_before_ns;

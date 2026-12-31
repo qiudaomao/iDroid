@@ -18,6 +18,7 @@ final class DisplayLink {
     // The native display presents one panel. A previous Activity can destroy its surface
     // after the replacement has attached (for example after installing an update).
     private static volatile PanelView owner;
+    private static Boolean lastTargetHdr;
 
     /** Whether this device has it. */
     static final boolean LOADED = load();
@@ -48,7 +49,23 @@ final class DisplayLink {
         // Parent the GPU layer to the target view alongside the canvas, not inside that crop.
         SurfaceControl parent = surface != null && target != null && Build.VERSION.SDK_INT >= 34
                 ? target.getSurfaceControl() : null;
-        setSurface(surface, parent != null && parent.isValid() ? parent : null, WatchActivity.companion);
+        boolean targetHdr = false;
+        if (surface != null) {
+            Display d = target != null ? target.getDisplay() : null;
+            if (d == null && view != null) d = view.getDisplay();
+            targetHdr = d != null ? Gpu.displaySupportsHdr(d) : Boolean.TRUE.equals(lastTargetHdr);
+            lastTargetHdr = targetHdr;
+        }
+        setSurface(surface, parent != null && parent.isValid() ? parent : null, WatchActivity.companion, targetHdr);
+    }
+
+    /** Updates whether the active presentation target display supports extended-range HDR. */
+    static synchronized void targetHdr(PanelView view, boolean hdr) {
+        if (!LOADED) return;
+        if (owner != null && owner != view) return;
+        if (lastTargetHdr != null && lastTargetHdr == hdr) return;
+        lastTargetHdr = hdr;
+        setTargetHdr(hdr);
     }
 
     /** The panel's rectangle on that surface, its quarter-turn rotation from portrait, and whether it is on. */
@@ -183,7 +200,7 @@ final class DisplayLink {
 
     private static native void setPacing(long periodNanos, long durationNanos, boolean drag);
 
-    private static native void setSurface(Surface surface, SurfaceControl parent, boolean companion);
+    private static native void setSurface(Surface surface, SurfaceControl parent, boolean companion, boolean targetHdr);
 
     private static native void setFrameRate(float hz, boolean seamless);
 
@@ -206,6 +223,8 @@ final class DisplayLink {
     private static native void setCursor(
             int imgW, int imgH, byte[] rgba,
             int x, int y, int w, int h, int panelW, int panelH, boolean visible);
+
+    private static native void setTargetHdr(boolean targetHdr);
 
     private static native void setDisplayRefreshRate(int displayId, float modeHz, float liveHz, boolean capped);
 

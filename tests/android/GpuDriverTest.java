@@ -477,6 +477,53 @@ public class GpuDriverTest {
                 Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
         if (edrPinned != device.ios() || compOff != device.ios())
             throw new AssertionError("SDR HDR env for " + device + "/" + attempt.probe);
+        if (device == Device.PHONE) {
+            List<String> hdrOpts = new java.util.ArrayList<>();
+            Gpu.addRenderingEnvironment(hdrOpts, device, attempt, true);
+            boolean hdrEdrPinned = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0")) >= 0;
+            boolean hdrCompOff = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
+            boolean hdrFp16 = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_FORCE_FP16_FRAMEBUFFER=1")) >= 0;
+            boolean hdrNoRefl = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISABLE_REFLECTION_COMPENSATION=1")) >= 0;
+            if (hdrEdrPinned || !hdrCompOff || !hdrFp16 || !hdrNoRefl)
+                throw new AssertionError("phone HDR boot env mismatch");
+            // Effective-probe and driver gating: Probe.APPS, Probe.SERVICES, and PanVK stay SDR;
+            // an adapter attempt promoted to Probe.YES enables HDR on iPhone (including iOS 18),
+            // provided gpu-host also confirmed an FP16 swapchain.
+            Gpu.Attempt sysYes = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+            Gpu.Attempt sysApps = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+            Gpu.Attempt adaptApps = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, true, Gpu.Probe.APPS);
+            Gpu.Attempt panvkYes = new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.YES);
+            if (!Gpu.supportsGuestHdr(Device.PHONE, sysYes, Gpu.Probe.YES, true, true)
+                    || !Gpu.supportsGuestHdr(Device.PHONE_18, sysYes, Gpu.Probe.YES, true, true)
+                    || Gpu.supportsGuestHdr(Device.PHONE, sysYes, Gpu.Probe.YES, true, false)
+                    || Gpu.supportsGuestHdr(Device.PHONE_18, sysYes, Gpu.Probe.YES, true, false)
+                    || Gpu.supportsGuestHdr(Device.PHONE, sysApps, Gpu.Probe.APPS, true, true)
+                    || !Gpu.supportsGuestHdr(Device.PHONE, adaptApps, Gpu.Probe.YES, true, true)
+                    || Gpu.supportsGuestHdr(Device.PHONE, panvkYes, Gpu.Probe.YES, true, true)
+                    || !Gpu.supportsGuestHdr(Device.TV, sysYes, Gpu.Probe.YES, true, true)
+                    || Gpu.supportsGuestHdr(Device.TV, sysYes, Gpu.Probe.YES, false, true)
+                    || Gpu.supportsGuestHdr(Device.PAD, sysYes, Gpu.Probe.YES, true, true))
+                throw new AssertionError("supportsGuestHdr gating mismatch");
+            List<String> phone18HdrOpts = new java.util.ArrayList<>();
+            Gpu.addRenderingEnvironment(phone18HdrOpts, Device.PHONE_18, attempt, true);
+            boolean p18EdrPinned = java.util.Collections.indexOfSubList(phone18HdrOpts,
+                    Arrays.asList("--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0")) >= 0;
+            boolean p18Fp16 = java.util.Collections.indexOfSubList(phone18HdrOpts,
+                    Arrays.asList("--system-env", "CA_FORCE_FP16_FRAMEBUFFER=1")) >= 0;
+            boolean p18NoRefl = java.util.Collections.indexOfSubList(phone18HdrOpts,
+                    Arrays.asList("--system-env", "CA_DISABLE_REFLECTION_COMPENSATION=1")) >= 0;
+            if (p18EdrPinned || !p18Fp16 || !p18NoRefl)
+                throw new AssertionError("phone18 HDR boot env mismatch");
+            List<String> phone18SdrOpts = new java.util.ArrayList<>();
+            Gpu.addRenderingEnvironment(phone18SdrOpts, Device.PHONE_18, attempt, false);
+            if (java.util.Collections.indexOfSubList(phone18SdrOpts,
+                    Arrays.asList("--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0")) < 0)
+                throw new AssertionError("unconfirmed HDR fallback must pin EDR headroom to 1.0");
+        }
     }
 
     private static void checkHostIsolation(File log) throws Exception {
@@ -494,8 +541,19 @@ public class GpuDriverTest {
         Files.write(log.toPath(), Arrays.asList("gpu-host: cannot listen on @dev.idroid.panel.gpu: Address already in use"),
                 java.nio.file.StandardOpenOption.APPEND);
         if (Gpu.missingCapabilities(log, from)) throw new AssertionError("stale refusal after socket error");
+        Files.write(log.toPath(), Arrays.asList("the display: HDR FP16 scanout unavailable"));
+        if (Gpu.hostConfirmedHdr(log, 0)) throw new AssertionError("unconfirmed FP16 scanout");
+        long hdrFrom = log.length();
+        Files.write(log.toPath(), Arrays.asList(Gpu.HDR_FP16_CONFIRMED),
+                java.nio.file.StandardOpenOption.APPEND);
+        if (!Gpu.hostConfirmedHdr(log, hdrFrom)) throw new AssertionError("confirmed FP16 scanout");
+        long staleFrom = log.length();
+        Files.write(log.toPath(), Arrays.asList("the display: HDR FP16 scanout unavailable"),
+                java.nio.file.StandardOpenOption.APPEND);
+        if (Gpu.hostConfirmedHdr(log, staleFrom)) throw new AssertionError("stale HDR confirmation after unavailable");
         Files.delete(log.toPath());
         if (Gpu.missingCapabilities(log, 0)) throw new AssertionError("missing log");
+        if (Gpu.hostConfirmedHdr(log, 0)) throw new AssertionError("missing HDR log");
     }
 
     private static void checkProbeMessages() {

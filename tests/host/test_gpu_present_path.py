@@ -20,13 +20,16 @@ enum : uint64_t {
   AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN = 3, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE = 1 << 8,
   AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER = 1 << 9, AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY = 1 << 11,
 };
-enum { ADATASPACE_SRGB, AIMAGE_FORMAT_RGBA_8888 };
-enum media_status_t { AMEDIA_OK };
+enum { ADATASPACE_SRGB, AIMAGE_FORMAT_RGBA_8888, AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT = 0x16 };
+enum media_status_t { AMEDIA_OK, AMEDIA_ERROR_UNSUPPORTED = -10007 };
 struct AImageReader_ImageListener { void* context; void (*onImageAvailable)(void*, AImageReader*); };
 struct AImageReader_BufferRemovedListener { void* context; void (*onBufferRemoved)(void*, AImageReader*, AHardwareBuffer*); };
+inline uint32_t g_ahb_format = AIMAGE_FORMAT_RGBA_8888;
 inline void AHardwareBuffer_acquire(AHardwareBuffer*) {}
 inline void AHardwareBuffer_release(AHardwareBuffer*) {}
-inline void AHardwareBuffer_describe(const AHardwareBuffer*, AHardwareBuffer_Desc*) {}
+inline void AHardwareBuffer_describe(const AHardwareBuffer*, AHardwareBuffer_Desc* d) {
+  if (d) { d->width = 64; d->height = 64; d->format = g_ahb_format; }
+}
 inline int AHardwareBuffer_sendHandleToUnixSocket(const AHardwareBuffer*, int) { return 0; }
 extern "C" int AHardwareBuffer_getId(const AHardwareBuffer* b, uint64_t* id) {
   *id = reinterpret_cast<uintptr_t>(b);
@@ -68,6 +71,12 @@ MAIN = r'''
 #include <sys/un.h>
 static void say(const char*, ...) {}
 static void released(void*, int32_t fence, bool) { if (fence >= 0) close(fence); }
+
+static int64_t test_mono_ns() {
+  timespec ts = {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
 
 static int run_fifo_test() {
   int srv = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -157,8 +166,266 @@ static int run_fifo_test() {
   return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
 }
 
+static int run_hdr_flag_test(uint32_t fmt, bool encoded) {
+  g_ahb_format = fmt;
+  int srv = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (srv < 0) return 2;
+  sockaddr_un sa = {};
+  sa.sun_family = AF_UNIX;
+  char name[64];
+  const size_t n = idroid_display_socket_name(name, sizeof name, true);
+  if (n == 0) return 2;
+  memcpy(sa.sun_path + 1, name, n);
+  const socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + n;
+  if (bind(srv, reinterpret_cast<sockaddr*>(&sa), len) != 0 || listen(srv, 4) != 0) return 2;
+
+  pid_t child = fork();
+  if (child < 0) return 2;
+  if (child == 0) {
+    close(srv);
+    setenv("IDROID_DISPLAY_DIRECT", "1", 1);
+    setenv(IDROID_COMPANION_DISPLAY_ENV, "1", 1);
+    setenv("IDROID_HDR_DISPLAY", "1", 1);
+    auto* out = new DisplayOut(say);
+    if (!out->start(64, 64, "/libidroidrelay.so")) _exit(2);
+    for (int i = 0; i < 200 && !out->showing(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!out->showing()) _exit(3);
+    DisplayColorState col;
+    col.applied = true;
+    col.hdr = false;
+    out->note_presented(1, 0, col);
+    out->note_drawn(1, encoded);
+    const RvgAndroidAhbSink sink = out->ahb_sink();
+    int f1[2];
+    if (pipe(f1) != 0) _exit(2);
+    (void)!write(f1[1], "", 1);
+    sink.present(sink.ctx, &f1, reinterpret_cast<void*>(0x303), f1[0], 0, released, nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    close(f1[1]);
+    _exit(0);
+  }
+  int conn = accept(srv, nullptr, nullptr);
+  if (conn < 0) return 2;
+  DisplayPacket show = {kDisplayShowing, 1, 0, kDisplayVersion, kDisplayDefersColor};
+  if (send(conn, &show, sizeof show, 0) != static_cast<ssize_t>(sizeof show)) return 2;
+  while (true) {
+    pollfd w = {conn, POLLIN, 0};
+    if (poll(&w, 1, 2000) <= 0) break;
+    DisplayPacket p = {};
+    ssize_t r = recv(conn, &p, sizeof p, 0);
+    if (r <= 0) break;
+    if (p.magic == kDisplayFrame) {
+      printf("hdr=%u color=%u\n",
+             (p.d & kDisplayHdr) ? 1u : 0u,
+             (p.d & kDisplayColorApplied) ? 1u : 0u);
+      break;
+    }
+  }
+  fflush(stdout);
+  close(conn);
+  close(srv);
+  int st = 0;
+  waitpid(child, &st, 0);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+}
+
+static int run_hdr_delayed_test(bool first_hdr, bool second_hdr) {
+  g_ahb_format = AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
+  int srv = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (srv < 0) return 2;
+  sockaddr_un sa = {};
+  sa.sun_family = AF_UNIX;
+  char name[64];
+  const size_t n = idroid_display_socket_name(name, sizeof name, true);
+  if (n == 0) return 2;
+  memcpy(sa.sun_path + 1, name, n);
+  const socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + n;
+  if (bind(srv, reinterpret_cast<sockaddr*>(&sa), len) != 0 || listen(srv, 4) != 0) return 2;
+
+  pid_t child = fork();
+  if (child < 0) return 2;
+  if (child == 0) {
+    close(srv);
+    setenv("IDROID_DISPLAY_DIRECT", "1", 1);
+    setenv(IDROID_COMPANION_DISPLAY_ENV, "1", 1);
+    setenv("IDROID_HDR_DISPLAY", "1", 1);
+    auto* out = new DisplayOut(say);
+    if (!out->start(64, 64, "/libidroidrelay.so")) _exit(2);
+    for (int i = 0; i < 200 && !(out->showing() && out->hdr_enabled()); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!out->showing() || !out->hdr_enabled()) _exit(3);
+    DisplayColorState col;
+    col.applied = true;
+    col.hdr = false;
+    out->note_presented(1, 0, col);
+    out->begin_present_hdr(1, test_mono_ns(), first_hdr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const int64_t q1 = test_mono_ns();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    out->end_present_hdr(1, test_mono_ns(), true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    out->note_presented(2, 0, col);
+    out->begin_present_hdr(2, test_mono_ns(), second_hdr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const int64_t q2 = test_mono_ns();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    out->end_present_hdr(2, test_mono_ns(), true);
+
+    const RvgAndroidAhbSink sink = out->ahb_sink();
+    int f1[2], f2[2];
+    if (pipe(f1) != 0 || pipe(f2) != 0) _exit(2);
+    (void)!write(f1[1], "", 1);
+    (void)!write(f2[1], "", 1);
+    sink.present(sink.ctx, &f1, reinterpret_cast<void*>(0x301), f1[0], q1, released, nullptr);
+    sink.present(sink.ctx, &f2, reinterpret_cast<void*>(0x302), f2[0], q2, released, nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    close(f1[1]);
+    close(f2[1]);
+    _exit(0);
+  }
+  int conn = accept(srv, nullptr, nullptr);
+  if (conn < 0) return 2;
+  DisplayPacket show = {kDisplayShowing, 1, 0, kDisplayVersion,
+                        kDisplayDefersColor | kDisplayReportsTargetHdr | kDisplayTargetHdr};
+  if (send(conn, &show, sizeof show, 0) != static_cast<ssize_t>(sizeof show)) return 2;
+  int got_frames = 0;
+  while (got_frames < 2) {
+    pollfd w = {conn, POLLIN, 0};
+    if (poll(&w, 1, 2000) <= 0) break;
+    DisplayPacket p = {};
+    ssize_t r = recv(conn, &p, sizeof p, 0);
+    if (r <= 0) break;
+    if (p.magic == kDisplayFrame) {
+      printf("hdr=%u color=%u\n",
+             (p.d & kDisplayHdr) ? 1u : 0u,
+             (p.d & kDisplayColorApplied) ? 1u : 0u);
+      ++got_frames;
+    }
+  }
+  fflush(stdout);
+  close(conn);
+  close(srv);
+  int st = 0;
+  waitpid(child, &st, 0);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+}
+
+static int run_hdr_target_toggle_test() {
+  g_ahb_format = AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
+  int srv = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (srv < 0) return 2;
+  sockaddr_un sa = {};
+  sa.sun_family = AF_UNIX;
+  char name[64];
+  const size_t n = idroid_display_socket_name(name, sizeof name, true);
+  if (n == 0) return 2;
+  memcpy(sa.sun_path + 1, name, n);
+  const socklen_t len = offsetof(sockaddr_un, sun_path) + 1 + n;
+  if (bind(srv, reinterpret_cast<sockaddr*>(&sa), len) != 0 || listen(srv, 4) != 0) return 2;
+
+  int ack_p[2];
+  if (pipe(ack_p) != 0) return 2;
+  pid_t child = fork();
+  if (child < 0) return 2;
+  if (child == 0) {
+    close(srv);
+    close(ack_p[1]);
+    setenv("IDROID_DISPLAY_DIRECT", "1", 1);
+    setenv(IDROID_COMPANION_DISPLAY_ENV, "1", 1);
+    setenv("IDROID_HDR_DISPLAY", "1", 1);
+    auto* out = new DisplayOut(say);
+    if (!out->start(64, 64, "/libidroidrelay.so")) _exit(2);
+    for (int i = 0; i < 200 && !(out->showing() && out->hdr_enabled()); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!out->showing() || !out->hdr_enabled()) _exit(3);
+    const RvgAndroidAhbSink sink = out->ahb_sink();
+    DisplayColorState col;
+    col.applied = true;
+    col.hdr = false;
+    auto present_one = [&](uint32_t swap, uintptr_t tag) {
+      int f[2];
+      if (pipe(f) != 0) _exit(2);
+      (void)!write(f[1], "", 1);
+      out->note_presented(swap, 0, col);
+      out->begin_present_hdr(swap, test_mono_ns(), true);
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      const int64_t q = test_mono_ns();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      out->end_present_hdr(swap, test_mono_ns(), true);
+      sink.present(sink.ctx, &f, reinterpret_cast<void*>(tag), f[0], q, released, nullptr);
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      close(f[1]);
+    };
+    present_one(1, 0x401);
+    char go = 0;
+    if (read(ack_p[0], &go, 1) != 1) _exit(4);
+    for (int i = 0; i < 200 && out->hdr_enabled(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (out->hdr_enabled()) _exit(5);
+    present_one(2, 0x402);
+    if (read(ack_p[0], &go, 1) != 1) _exit(4);
+    for (int i = 0; i < 200 && !out->hdr_enabled(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!out->hdr_enabled()) _exit(6);
+    present_one(3, 0x403);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    close(ack_p[0]);
+    _exit(0);
+  }
+  close(ack_p[0]);
+  int conn = accept(srv, nullptr, nullptr);
+  if (conn < 0) return 2;
+  DisplayPacket show_on = {kDisplayShowing, 1, 0, kDisplayVersion,
+                           kDisplayDefersColor | kDisplayReportsTargetHdr | kDisplayTargetHdr};
+  DisplayPacket show_off = {kDisplayShowing, 1, 0, kDisplayVersion,
+                            kDisplayDefersColor | kDisplayReportsTargetHdr};
+  if (send(conn, &show_on, sizeof show_on, 0) != static_cast<ssize_t>(sizeof show_on)) return 2;
+  auto read_frame = [&]() -> bool {
+    while (true) {
+      pollfd w = {conn, POLLIN, 0};
+      if (poll(&w, 1, 2000) <= 0) return false;
+      DisplayPacket p = {};
+      ssize_t r = recv(conn, &p, sizeof p, 0);
+      if (r <= 0) return false;
+      if (p.magic == kDisplayFrame) {
+        printf("hdr=%u color=%u\n",
+               (p.d & kDisplayHdr) ? 1u : 0u,
+               (p.d & kDisplayColorApplied) ? 1u : 0u);
+        return true;
+      }
+    }
+  };
+  if (!read_frame()) return 3;
+  if (send(conn, &show_off, sizeof show_off, 0) != static_cast<ssize_t>(sizeof show_off)) return 2;
+  (void)!write(ack_p[1], "1", 1);
+  if (!read_frame()) return 3;
+  if (send(conn, &show_on, sizeof show_on, 0) != static_cast<ssize_t>(sizeof show_on)) return 2;
+  (void)!write(ack_p[1], "2", 1);
+  if (!read_frame()) return 3;
+  fflush(stdout);
+  close(ack_p[1]);
+  close(conn);
+  close(srv);
+  int st = 0;
+  waitpid(child, &st, 0);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
+  if (argc >= 2 && strcmp(argv[1], "hdr-rgba") == 0)
+    _exit(run_hdr_flag_test(AIMAGE_FORMAT_RGBA_8888, true));
+  if (argc >= 2 && strcmp(argv[1], "hdr-fp16-off") == 0)
+    _exit(run_hdr_flag_test(AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT, false));
+  if (argc >= 2 && strcmp(argv[1], "hdr-fp16-on") == 0)
+    _exit(run_hdr_flag_test(AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT, true));
+  if (argc >= 2 && strcmp(argv[1], "hdr-delayed-sdr-pq") == 0)
+    _exit(run_hdr_delayed_test(false, true));
+  if (argc >= 2 && strcmp(argv[1], "hdr-delayed-pq-sdr") == 0)
+    _exit(run_hdr_delayed_test(true, false));
+  if (argc >= 2 && strcmp(argv[1], "hdr-target-toggle") == 0)
+    _exit(run_hdr_target_toggle_test());
   if (argc >= 2 && strcmp(argv[1], "fifo") == 0) _exit(run_fifo_test());
   if (argc >= 2 && strcmp(argv[1], "ram") == 0) {
     printf("%d %d %d %d %d %d\n",
@@ -249,6 +516,30 @@ class PresentPath(unittest.TestCase):
         out = subprocess.run([self.program, 'ram'], check=True, timeout=20,
                              stdout=subprocess.PIPE, text=True).stdout.strip()
         self.assertEqual(out, '8 4 4 4 8 8')
+
+    def test_hdr_flag_requires_fp16_buffer_and_pq_encoding(self):
+        for mode, expected in (
+            ('hdr-rgba', 'hdr=0 color=1'),
+            ('hdr-fp16-off', 'hdr=0 color=1'),
+            ('hdr-fp16-on', 'hdr=1 color=0'),
+        ):
+            out = subprocess.run([self.program, mode], check=True, timeout=20,
+                                 stdout=subprocess.PIPE, text=True).stdout.strip()
+            self.assertEqual(out, expected, mode)
+
+    def test_hdr_delayed_reader_keeps_per_present_pq_state(self):
+        for mode, expected in (
+            ('hdr-delayed-sdr-pq', ['hdr=0 color=1', 'hdr=1 color=0']),
+            ('hdr-delayed-pq-sdr', ['hdr=1 color=0', 'hdr=0 color=1']),
+        ):
+            out = subprocess.run([self.program, mode], check=True, timeout=20,
+                                 stdout=subprocess.PIPE, text=True).stdout.strip().splitlines()
+            self.assertEqual(out, expected, mode)
+
+    def test_hdr_target_toggle_switches_fp16_scanout_live(self):
+        out = subprocess.run([self.program, 'hdr-target-toggle'], check=True, timeout=20,
+                             stdout=subprocess.PIPE, text=True).stdout.strip().splitlines()
+        self.assertEqual(out, ['hdr=1 color=0', 'hdr=0 color=1', 'hdr=1 color=0'])
 
 
 if __name__ == '__main__':

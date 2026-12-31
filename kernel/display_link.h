@@ -53,7 +53,9 @@
 //              kDisplayTellsGlassTimes, when the app tells when frames are on the glass
 //              ('IDPT'); kDisplayPacesFrames, when it keeps frames to their times ('IDTM');
 //              kDisplayDefersColor, when the app suppresses SurfaceFlinger colour transforms
-//              on the panel view while the GPU layer shows frames tagged kDisplayColorApplied.
+//              on the panel view while the GPU layer shows frames tagged kDisplayColorApplied;
+//              kDisplayReportsTargetHdr, when the app reports active presentation-target HDR
+//              capability via kDisplayTargetHdr.
 //   refresh:   'IDRR', period_ns low, period_ns high. The physical display's live presented refresh
 //              period in nanoseconds, bounded by its active mode. Sent at connection and when the
 //              effective rate changes so host ADPF targets follow thermal or power caps without
@@ -117,11 +119,14 @@ enum {
   kDisplayTimeline = 1u << 3,  // ask for Android deadline feedback with IDPT
   kDisplayMeasure = 1u << 4,   // ask for buffer readiness even without a timeline
   kDisplayColorApplied = 1u << 5,  // GPU display pass handles the guest's colour matrix
+  kDisplayHdr = 1u << 6,           // frame is BT.2020 ST.2084 PQ HDR10 content
   kDisplayReleaseFence = 1u << 0,
-  kDisplayShowingHidden = 1u << 0,    // of 'IDSH''s last word, as the three after it
+  kDisplayShowingHidden = 1u << 0,    // of 'IDSH''s last word, as the five after it
   kDisplayTellsGlassTimes = 1u << 1,
   kDisplayPacesFrames = 1u << 2,
   kDisplayDefersColor = 1u << 3,
+  kDisplayReportsTargetHdr = 1u << 4,
+  kDisplayTargetHdr = 1u << 5,
 };
 
 enum { kDisplayVersion = 1 };

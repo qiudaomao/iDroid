@@ -1,0 +1,527 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Wed, 30 Dec 2026 18:27:33 +0800
+Subject: [PATCH] display: add async GPU peak-radiance probe for extended-sRGB
+ RGhA frames
+
+Add a sparse 128x128 peak-radiance probe rendered into a 16x16 RGBA16Float target (displayHdrPeakFragment) with a single in-flight async readback so hosts can distinguish true HDR highlights from SDR content rendered into an EDR layer.
+
+Upstream-Status: Pending
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |   6 +
+ crates/reims-vgpu-c/src/window.rs             |  13 +
+ .../metallibs/metallibs.toml                  |   2 +-
+ .../metallibs/shaders.metallib                | Bin 56975 -> 61387 bytes
+ .../reims-vgpu-vulkan/src/gpu/shaders.metal   |  20 ++
+ crates/reims-vgpu/src/graphics.rs             |   4 +-
+ crates/reims-vgpu/src/graphics/sink.rs        | 280 +++++++++++++++++-
+ crates/reims-vgpu/src/lib.rs                  |   4 +-
+ 8 files changed, 322 insertions(+), 7 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 063f22c84cf5df65a44e23f404dbba8449953822..f2dc22dbb9179885273dd308de7e2051a27e7013 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1085,6 +1085,12 @@ typedef void (*RvgAndroidPresentHdrFn)(void *ctx, uint64_t present_id, int64_t t
+ /* Registers or clears the per-present HDR encoding callback for Android display frames. */
+ void rvg_android_set_present_hdr_callback(RvgAndroidPresentHdrFn cb, void *ctx);
+ 
++/* Enables or disables the sparse async GPU peak-radiance probe on extended-sRGB RGhA frames. */
++void rvg_android_set_hdr_probe(bool enabled);
++
++/* Returns the latest measured peak RGB value from the async HDR probe (-1.0f if unavailable). */
++float rvg_android_last_hdr_peak(void);
++
+ // Registers (or clears, if NULL or `present == NULL`) the direct Android `AHardwareBuffer`
+ // presentation sink for the next display window. On non-Android hosts it does nothing.
+ //
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index b5d487631d11ddae70c96f4946cb8fa13cf4c26c..94a02d376d02cca129190ce9b8414ce56d321dae 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -560,5 +560,18 @@ pub unsafe extern "C" fn rvg_android_set_present_hdr_callback(
+     })
+ }
+ 
++/// Enables or disables the sparse async GPU peak-radiance probe on extended-sRGB RGhA frames.
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_set_hdr_probe(enabled: bool) {
++    ffi::export(|| {
++        reims_vgpu::set_hdr_probe(enabled);
++    })
++}
++
++/// Returns the latest measured peak RGB value from the async HDR probe (`-1.0` if unavailable).
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_last_hdr_peak() -> f32 {
++    ffi::export(reims_vgpu::last_hdr_peak)
++}
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/reims-vgpu-vulkan/metallibs/metallibs.toml b/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
+index 1642adf7350291b4cd9a94a45cc061b8abf7fdbe..606461e919716ecc5d8db29ed2a36b9fdd19ac5d 100644
+--- a/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
++++ b/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
+@@ -1,6 +1,6 @@
+ # The metallibs beside this file and the sha256 of the commands and sources each was
+ # built from (cargo xtask metallibs; reims-vgpu-vulkan/build.rs).
+-"shaders.metallib" = "acb0360fea6b1198279d8a8aef4999c3133167fe70dbc9647a279e79846b15ad"
++"shaders.metallib" = "407ac9e16926ba09a5211c9566f2eb57efc76512ca71fa165b96192297d0534e"
+ "gpu_check.metallib" = "3dcf4b3ab94389a61f4dc982fb9a3c67711326562483c4565652bd8c9258cdb4"
+ "rounding.metallib" = "b74e50e152b0128f7243f1bb53107d2de846215cd736f954ffda2e98591c6fe0"
+ "ycbcr_probe.metallib" = "17bdb088f98a05a51d5a4095d966f529ead04965cb8878117761592910b43155"
+diff --git a/crates/reims-vgpu-vulkan/metallibs/shaders.metallib b/crates/reims-vgpu-vulkan/metallibs/shaders.metallib
+index 810e16be9ef289cd2ed1d3fb75134e57e117fc8c..59f553520db4937378f4563716af49e5517a823b 100644
+GIT binary patch
+delta 1487
+zcmZ8hZA=q)7=P}i*DKU{E!7=R;Gk+MV!hUvAeqvFK&QC0QZt#!JccbYd8q}-j30U}
+zZ;k7)dg#d9Ciph|GBy2Tj3&SsGo$<9CQg@a;HH_`J}8OF*az+Yccn4$NuK<k=lA^X
+zp6BkK`yanWOwSVaJ3X}(n23W0Ae0LPOg{z1_M`xE)v4g<A|6=e|9maqL8l7hUnyL2
+zt^P47?W1&6&iw(Gx8Y!QprNVN+tvx5dRG+&nA1_`<iNkzSoU9H*U3v}eNA-4Ik4J&
+zi~a3%e<Bh;`AB`(zh~#Ry7y=pW~9@qP107?erY4c;I6Nw-!WE7sG9ZZG1JIQDW!eX
+z2YO*~(lq*Kl+r)cq?DwX_!afdFL05OZmEm#vxM|e{UNqWs-;c%+!<-Ud+j?uwlVgZ
+z$v$9btA8}OCmtpBV{c{ZUi`#jd}NO9Ajgdut2NOl+`k-AZ7;39(A=ZDoHJs$(PzGB
+z_@2OunXjN)nZV5gw8iiL(1-=+=p?doxC9H>Gqp&%>;)}ipUf4Ao8TVss<EY@85OtQ
+z7Z~g+%uweUQ8l`Wo026<Q+i?Gl|CkBJRwk%w^0if!mO}R!PT<Vxgmzl>gzVk{j;w7
+zo$4c3iLwP%yzO!)CJpqfb;fgpFt`ra_8qvCr{`54Z;-yclONoc!2k{*%9p_yslEJM
+zI3ohOH;@XoN^tJZd{;$^DC3X=@K|MW*RX|C1enZ-8g^HRJcVH#N>V#fD^60Oi4int
+zJ+}n0w)`POwyri7)vT(SA}fzox$s`s8;|Rji@3_ot+e9yhLXZlRV?XvmfRvP#C4HU
+z)k-GMM1Q^^%oLhvw=K-9HqmzwSW&h<%xp#(0!O^<lRP}wj(TK~H6;wf9OPs*Y#*lS
+zdt)?wi<9JJklT#g8%ZGwq=R``O-#{thMYfs+c^32VZrVtg%Zd6FOn}G%_N_;mtaVv
+zCK%FT)K2M<?$A<1{ObcHamdN@Cl4}E7l3&l06kw2ifV4h+*A*>9FZ+8U9Fau_IAIe
+z^>9b0KhWM3@OE?ntRX$F-encVqZ55|2Bb4lv@R?>EO@|r`a_|@mnMo*@=vo#*7!&H
+z4o2(I3UGIvcj@M_m^NLW$st+iT=@=r!fO8;Ek=1uZjc+Hc>Y&r2xAjA+QGZ5rQ_Kw
+zvFt=K*(5|+b{ie;4SE8M5DO)Z-G<1xu`(9HC~2YbnV5_?>Uub~_K2VI@RYz&v)@tY
+zH5lK=43D#6k!qxgoG5ElZeb2`q=`~1Q)ZYM2X$zjlgMkMx7-D-FFRVqT1z7gnVEDs
+z9YsD(G<3{iPKaX~gCJZloFn)lFB{=F3ecGYu$QVS>s|XzwsTavbHh+@711g4Y5^)y
+zs3!(Fw3>=|P>SW`T9xxhSvi2SsA5E(g<O8=GAg!Mmt(b58Z$NPP_!DkjPid(uK*}R
+zaW3*Srup57dlPvY(|il!<WH8yG%qgl3QA+sYiJu{(Bwy@D;M(fUONXHngbSJLr3R6
+zUu(lh7Rj2(H_KFGds~+`&}s2meCutN4omZT+bbp7qkyH$CSALkh1-16teuxOT9(HT
+IUR<&He|;>N7ytkO
+
+delta 180
+zcmX?opSgc8bEI#Gj}v1969Xp$L!&eUGeiG91~7<#Pz?QS5XO5bod6a0XNNFg{Pj@&
+zgKH3Ro{f=DStg%iO_{uaRcmqtTc%I|R40rs*gDyPO=7YgtKj56Y=J^B3t{wyBVg%r
+R_9L6UIrhxmynLIAB><ndB7Xn?
+
+diff --git a/crates/reims-vgpu-vulkan/src/gpu/shaders.metal b/crates/reims-vgpu-vulkan/src/gpu/shaders.metal
+index 63ed14218e1282542a6daf4a2afa0bc77d2d7c3c..24d57dcc13de411d9e01bb20f039c9859e86b6ce 100644
+--- a/crates/reims-vgpu-vulkan/src/gpu/shaders.metal
++++ b/crates/reims-vgpu-vulkan/src/gpu/shaders.metal
+@@ -80,6 +80,26 @@ fragment float4 displayPresentHdrPqFragment(PresentVertex in [[stage_in]],
+                   1.0f);
+ }
+ 
++// Sparse 128x128 peak-radiance probe rendered into a 16x16 RGBA16Float target: each fragment
++// covers a 1/16 x 1/16 tile and samples an 8x8 sub-grid of the extended-sRGB RGhA frame so the
++// host can distinguish true HDR highlights (> 1.15) from SDR content rendered into an EDR layer.
++fragment float4 displayHdrPeakFragment(PresentVertex in [[stage_in]],
++                                       texture2d<float> frame [[texture(0)]]) {
++    float2 tile_origin = floor(clamp(in.tex, 0.0f, 0.9999f) * 16.0f) / 16.0f;
++    float peak = 0.0f;
++    for (int dy = 0; dy < 8; ++dy) {
++        for (int dx = 0; dx < 8; ++dx) {
++            float2 uv = tile_origin + (float2(float(dx) + 0.5f, float(dy) + 0.5f) / 128.0f);
++            float3 c = frame.sample(frame_sampler, uv).rgb;
++            float m = max(c.r, max(c.g, c.b));
++            if (isfinite(m)) {
++                peak = max(peak, m);
++            }
++        }
++    }
++    return float4(peak, 0.0f, 0.0f, 1.0f);
++}
++
+ // ---- The graphics device's display pipe colour ----
+ 
+ // The display pipe's colour (reims-vgpu's graphics/color.rs, written by graphics/sink.rs): the
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 23cf104ba73443abfd3311fcd6cedd8e58f583bb..dcfeb42ad029c232163074a7519933e860ab1cb8 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -186,7 +186,9 @@ use crate::graphics::device_info::device_info;
+ use crate::graphics::fault_walk::HostObject;
+ use crate::graphics::present::{Drawing, LetGo, PresentAnswers, PresentQueue};
+ pub use crate::graphics::read::DisplayFrame;
+-pub use crate::graphics::sink::{last_present_hdr_pq, set_hdr_scale_nits};
++pub use crate::graphics::sink::{
++    last_hdr_peak, last_present_hdr_pq, set_hdr_probe, set_hdr_scale_nits,
++};
+ use crate::graphics::read::DisplayRead;
+ use crate::graphics::slow_answers::{
+     CloseFrees, CloseMarks, Freed, ReleaseMarks, Split, answering, writing_back,
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 3d4ba18324c2bf9687610c3cd4999a3d9a3c1084..2f347c3621a4ee6fc9c793f8cda035402d7cf255 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -675,6 +675,89 @@ fn pq_nits_for(surface_fmt: u64, drawable_fmt: u64) -> Option<f32> {
+     }
+ }
+ 
++struct HdrProbeState {
++    enabled: bool,
++    generation: u64,
++    last_peak: f32,
++}
++
++static HDR_PROBE_STATE: Mutex<HdrProbeState> = Mutex::new(HdrProbeState {
++    enabled: false,
++    generation: 0,
++    last_peak: -1.0,
++});
++
++/// Enables or disables the sparse GPU HDR peak-radiance probe. Every state transition advances
++/// `generation` and resets `last_peak` to `-1.0` so late completions from an earlier enable
++/// session cannot publish a stale HDR sample into a subsequent SDR session.
++pub fn set_hdr_probe(enabled: bool) {
++    let mut state = HDR_PROBE_STATE.lock();
++    if state.enabled != enabled {
++        state.enabled = enabled;
++        state.generation = state.generation.wrapping_add(1);
++        state.last_peak = -1.0;
++    } else if !enabled {
++        state.last_peak = -1.0;
++    }
++}
++
++/// Returns the latest measured peak RGB value from the async HDR probe (`-1.0` if unavailable).
++pub fn last_hdr_peak() -> f32 {
++    HDR_PROBE_STATE.lock().last_peak
++}
++
++fn current_hdr_probe_generation() -> Option<u64> {
++    let state = HDR_PROBE_STATE.lock();
++    state.enabled.then_some(state.generation)
++}
++
++fn publish_hdr_peak(probe_gen: u64, peak: f32) {
++    let mut state = HDR_PROBE_STATE.lock();
++    if state.enabled && state.generation == probe_gen {
++        state.last_peak = peak;
++    }
++}
++
++fn f16_to_f32(h: u16) -> f32 {
++    let sign = u32::from((h >> 15) & 1) << 31;
++    let exp = u32::from((h >> 10) & 0x1f);
++    let mant = u32::from(h & 0x03ff);
++    let bits = if exp == 0 {
++        if mant == 0 {
++            sign
++        } else {
++            let mut e: i32 = -14;
++            let mut m = mant;
++            while (m & 0x0400) == 0 {
++                m <<= 1;
++                e -= 1;
++            }
++            m &= 0x03ff;
++            let f_exp = u32::try_from(e + 127).unwrap_or(0);
++            sign | (f_exp << 23) | (m << 13)
++        }
++    } else if exp == 0x1f {
++        sign | 0x7f80_0000 | (mant << 13)
++    } else {
++        sign | ((exp + 112) << 23) | (mant << 13)
++    };
++    f32::from_bits(bits)
++}
++
++struct HdrPeakProbe<P: Platform> {
++    texture: P::Texture,
++    buffer: P::Buffer,
++    in_flight: Arc<AtomicBool>,
++}
++
++struct ProbeGuard(Arc<AtomicBool>);
++
++impl Drop for ProbeGuard {
++    fn drop(&mut self) {
++        self.0.store(false, Ordering::Release);
++    }
++}
++
+ /// What a pass of the display draws, and so the pipeline it takes ([`Converter::pipeline`]).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Drawn {
+@@ -682,6 +765,8 @@ enum Drawn {
+     Frame,
+     /// Extended-sRGB RGhA frame encoded to BT.2020 ST.2084 PQ for native HDR10 scanout.
+     HdrPq,
++    /// Sparse 128×128 peak-radiance probe into a 16×16 RGBA16Float target.
++    HdrPeak,
+     /// What it shows, through the display pipe's colour.
+     Color,
+     /// What it shows, through the colour's matrix alone.
+@@ -700,6 +785,7 @@ impl Drawn {
+         match self {
+             Drawn::Frame => "reims-vgpu.display-present",
+             Drawn::HdrPq => "reims-vgpu.display-present-hdr-pq",
++            Drawn::HdrPeak => "reims-vgpu.display-hdr-peak",
+             Drawn::Color | Drawn::Matrix | Drawn::Table => "reims-vgpu.display-pipe-color",
+             Drawn::Cursor => "reims-vgpu.display-cursor",
+             Drawn::Overlay => "reims-vgpu.display-overlay",
+@@ -712,6 +798,7 @@ impl Drawn {
+ const VERTEX: &str = "displayPresentVertex";
+ const MATRIX_VERTEX: &str = "displayPipeMatrixVertex";
+ const HDR_PQ_FRAGMENT: &str = "displayPresentHdrPqFragment";
++const HDR_PEAK_FRAGMENT: &str = "displayHdrPeakFragment";
+ const FRAGMENTS: [&str; 4] = [
+     "displayPresentFragment",
+     "displayPipeColorFragment",
+@@ -733,9 +820,13 @@ struct Converter<P: Platform> {
+     fragments: [P::Function; 4],
+     /// Lazily loaded [`HDR_PQ_FRAGMENT`] so non-HDR initialization makes no extra shader calls.
+     hdr_pq_fragment: Mutex<Option<P::Function>>,
++    /// Lazily loaded [`HDR_PEAK_FRAGMENT`] so non-HDR initialization makes no extra shader calls.
++    hdr_peak_fragment: Mutex<Option<P::Function>>,
+     /// Cached 16-byte uniform buffer `[scale_nits, 0, 0, 0]` for `displayPresentHdrPqFragment`,
+     /// replaced whenever `scale_nits` bits change so in-flight GPU passes never race.
+     hdr_pq_params: Mutex<(u32, Option<P::Buffer>)>,
++    /// Lazily allocated 16×16 RGBA16Float target + 2048-byte readback buffer for HDR peak probing.
++    hdr_peak_probe: Mutex<Option<HdrPeakProbe<P>>>,
+     /// The pipelines made so far.
+     pipelines: Mutex<Vec<MadePipeline<P>>>,
+     /// The strip's positions, float4 × 4.
+@@ -767,13 +858,18 @@ impl<P: Platform> Converter<P> {
+         };
+         let made = match drawn {
+             Drawn::Frame => plain(&self.vertex, frame),
+-            Drawn::HdrPq => {
++            Drawn::HdrPq | Drawn::HdrPeak => {
+                 drop(pipelines);
++                let (slot, name) = if drawn == Drawn::HdrPq {
++                    (&self.hdr_pq_fragment, HDR_PQ_FRAGMENT)
++                } else {
++                    (&self.hdr_peak_fragment, HDR_PEAK_FRAGMENT)
++                };
+                 let frag = {
+-                    let mut slot = self.hdr_pq_fragment.lock();
++                    let mut slot = slot.lock();
+                     if slot.is_none() {
+                         let library = device.new_shader_library().ok().flatten()?;
+-                        *slot = library.new_function(HDR_PQ_FRAGMENT);
++                        *slot = library.new_function(name);
+                     }
+                     slot.as_ref()?.clone_ref()
+                 };
+@@ -1772,6 +1868,11 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                 }
+             };
+             if let Some(drawn) = drawn {
++                if from == 115 && to == 115
++                    && let Some(probe_gen) = current_hdr_probe_generation()
++                {
++                    self.encode_hdr_peak_probe(&drawn, read, probe_gen);
++                }
+                 return Some((drawn, Some(hold)));
+             }
+             self.presented.refuse_draw(from, to);
+@@ -2315,13 +2416,163 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                         function(matrix)?,
+                     ],
+                     hdr_pq_fragment: Mutex::new(None),
++                    hdr_peak_fragment: Mutex::new(None),
+                     hdr_pq_params: Mutex::new((0, None)),
++                    hdr_peak_probe: Mutex::new(None),
+                     pipelines: Mutex::default(),
+                 })
+             },
+         )
+     }
+ 
++    /// Encodes an advisory 16×16 sparse HDR peak-radiance probe on `command_buffer` reading
++    /// `surface` (extended-sRGB `RGBA16Float`). At most one probe runs in flight at a time; probe
++    /// failures never affect the caller's display frame.
++    fn encode_hdr_peak_probe(
++        &self,
++        command_buffer: &P::CommandBuffer,
++        surface: &P::Texture,
++        probe_gen: u64,
++    ) {
++        if current_hdr_probe_generation() != Some(probe_gen) {
++            return;
++        }
++        let Some(converter) = self.converter() else {
++            return;
++        };
++        let Some(pipeline) = converter.pipeline(&self.device, Drawn::HdrPeak, 115) else {
++            return;
++        };
++        const SIDE: u64 = 16;
++        const BYTES_PER_ROW: u64 = SIDE * 8;
++        const TOTAL_BYTES: u64 = BYTES_PER_ROW * SIDE;
++        let (texture, buffer, in_flight) = {
++            let mut slot = converter.hdr_peak_probe.lock();
++            if slot.is_none() {
++                let descriptor = self.platform.texture_descriptor(&TextureDesc {
++                    pixel_format: 115,
++                    width: SIDE,
++                    height: SIDE,
++                    usage: TABLE_USAGE,
++                    resource_options: Some(PRIVATE),
++                    ..TextureDesc::default()
++                });
++                let Some(texture) = self.device.new_texture(&descriptor) else {
++                    return;
++                };
++                let Some(buffer) = self.device.new_buffer_of_length(TOTAL_BYTES, 0) else {
++                    return;
++                };
++                *slot = Some(HdrPeakProbe {
++                    texture,
++                    buffer,
++                    in_flight: Arc::new(AtomicBool::new(false)),
++                });
++            }
++            let Some(probe) = slot.as_ref() else {
++                return;
++            };
++            (
++                probe.texture.clone_ref(),
++                probe.buffer.clone_ref(),
++                Arc::clone(&probe.in_flight),
++            )
++        };
++        if in_flight.swap(true, Ordering::AcqRel) {
++            return;
++        }
++        let guard = ProbeGuard(in_flight);
++        let Some(encoder) = self.open_pass(command_buffer, &texture, LOAD_ACTION_DONT_CARE) else {
++            return;
++        };
++        let encoder = Open::new(encoder, end_render::<P>);
++        let viewport = MtlViewport {
++            origin_x: 0.0,
++            origin_y: 0.0,
++            width: 16.0,
++            height: 16.0,
++            znear: 0.0,
++            zfar: 1.0,
++        };
++        let mut ok = true;
++        for cmd in [
++            RenderCmd::SetRenderPipelineState {
++                pipeline_state: Some(&pipeline),
++            },
++            RenderCmd::SetViewport { viewport },
++            RenderCmd::SetVertexBuffer {
++                buffer: Some(&converter.positions),
++                offset: 0,
++                index: 0,
++            },
++            RenderCmd::SetVertexBuffer {
++                buffer: Some(&converter.coordinates),
++                offset: 0,
++                index: 1,
++            },
++            RenderCmd::SetFragmentTexture {
++                texture: Some(surface),
++                index: 0,
++            },
++            RenderCmd::primitives(TRIANGLE_STRIP, 0, 4),
++        ] {
++            if !encoder.get().encode(cmd).recorded() {
++                ok = false;
++            }
++        }
++        encoder.end();
++        if !ok {
++            return;
++        }
++        let Some(blit) = command_buffer.blit_encoder() else {
++            return;
++        };
++        let blit = Open::new(blit, end_blit::<P>);
++        let copied = blit
++            .get()
++            .encode(BlitCmd::CopyTextureToBuffer {
++                source_texture: Some(&texture),
++                source_slice: 0,
++                source_level: 0,
++                source_origin: MtlOrigin::new(0, 0, 0),
++                source_size: MtlSize::new(SIDE, SIDE, 1),
++                destination_buffer: Some(&buffer),
++                destination_offset: 0,
++                destination_bytes_per_row: BYTES_PER_ROW,
++                destination_bytes_per_image: TOTAL_BYTES,
++                options: None,
++            })
++            .recorded();
++        blit.end();
++        if !copied {
++            return;
++        }
++        command_buffer.add_completed_handler(Box::new(move |info: CompletedInfo| {
++            let _guard = guard;
++            if info.status != CommandBufferStatus::COMPLETED
++                || current_hdr_probe_generation() != Some(probe_gen)
++            {
++                return;
++            }
++            let contents: *const u8 = buffer.contents().as_ptr();
++            if contents.is_null() {
++                return;
++            }
++            // SAFETY: `buffer` is `TOTAL_BYTES` (2048) bytes of shared memory whose contents
++            // remain mapped while it lives, and the GPU pass that wrote them has completed.
++            let pixels = unsafe { std::slice::from_raw_parts(contents, 2048) };
++            let mut max_peak = 0.0f32;
++            for i in 0..256 {
++                let h = u16::from_le_bytes([pixels[i * 8], pixels[i * 8 + 1]]);
++                let v = f16_to_f32(h);
++                if v.is_finite() && v > max_peak {
++                    max_peak = v;
++                }
++            }
++            publish_hdr_peak(probe_gen, max_peak);
++        }));
++    }
++
+     /// Clears all of `texture` to opaque black, in a render pass of `command_buffer` with no
+     /// draw; refused where the platform refuses the pass.
+     fn clear(&self, command_buffer: &P::CommandBuffer, texture: &P::Texture) -> Encoded {
+@@ -5873,4 +6124,27 @@ mod tests {
+         assert_eq!(pq_nits_for(80, 115), None);
+         assert_eq!(pq_nits_for(115, 80), None);
+     }
++
++    #[test]
++    fn hdr_probe_discards_late_completion_after_disable_and_reenable() {
++        set_hdr_probe(false);
++        assert_eq!(last_hdr_peak(), -1.0);
++        set_hdr_probe(true);
++        let gen1 = current_hdr_probe_generation().expect("probe enabled");
++        set_hdr_probe(false);
++        set_hdr_probe(true);
++        let gen2 = current_hdr_probe_generation().expect("probe re-enabled");
++        assert_ne!(gen1, gen2);
++        // Late completion from gen1 must not poison gen2.
++        publish_hdr_peak(gen1, 3.5);
++        assert_eq!(last_hdr_peak(), -1.0);
++        // Current generation completion is published.
++        publish_hdr_peak(gen2, 0.9);
++        assert_eq!(last_hdr_peak(), 0.9);
++        // Disabling resets peak to -1.0 and ignores completions while disabled.
++        set_hdr_probe(false);
++        assert_eq!(last_hdr_peak(), -1.0);
++        publish_hdr_peak(gen2, 2.5);
++        assert_eq!(last_hdr_peak(), -1.0);
++    }
+ }
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 26d210c0e1e9dad9c87d0001f4bd0a353a6d39e4..c0546020a632ea99f249cfecac022ad8fd6d3965 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -53,8 +53,8 @@ pub use graphics::{
+     AndroidPresentHdrFn, DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice,
+     GraphicsRaiseFn, GraphicsRouteDoorbellFn, GraphicsVideo, GraphicsVideoSession, GuestArch,
+     GuestSetsClockFn, LET_GO_BOUND, PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane,
+-    last_present_hdr_pq, set_android_present_hdr_callback, set_hdr_scale_nits,
+-    wait_android_hdr_swapchain,
++    last_hdr_peak, last_present_hdr_pq, set_android_present_hdr_callback, set_hdr_probe,
++    set_hdr_scale_nits, wait_android_hdr_swapchain,
+ };
+ #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
+ pub use graphics::{VideoLanding, video_landing_check};

@@ -527,6 +527,7 @@ class Host {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
       rvg_android_set_native_window(display->window());
+      rvg_android_set_present_hdr_callback(&DisplayOut::present_hdr_trampoline, display);
       const RvgAndroidAhbSink ahb_sink = display->ahb_sink();
       // The native window is also the fallback if auto cannot present directly.
       // Only the sink is optional. The Shared pool and queue selection are independent.
@@ -926,6 +927,23 @@ class Host {
             }
           }
           rp.result = valid ? set_display_color(m) : kIOReturnBadArgument;
+          break;
+        }
+        case gpulink::kSetEdrHeadroom: {
+          if (rq.scalars_in != 1 && rq.scalars_in != 2) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
+          const float h = rq.in[0] > 65536u
+                              ? std::min(16.0f, static_cast<float>(rq.in[0]) / 65536.0f)
+                              : 1.0f;
+          if (rq.scalars_in >= 2 && rq.in[1] > 0) {
+            const float nits = std::clamp(static_cast<float>(rq.in[1]) / 65536.0f, 100.0f, 1000.0f);
+            edr_nits_sdr_.store(nits, std::memory_order_release);
+          }
+          edr_controlled_.store(true, std::memory_order_release);
+          edr_headroom_.store(h, std::memory_order_release);
+          rp.result = kIOReturnSuccess;
           break;
         }
         case gpulink::kSurfaceRam:
@@ -2738,6 +2756,10 @@ class Host {
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
+          {
+            std::lock_guard<std::mutex> shold(surface_lock_);
+            surface_pixel_formats_[texture.iosurface_id] = texture.desc.pixel_format;
+          }
           constexpr uint32_t kShaderRead = 1;
           if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, texture.iosurface_id, gone))
             return kIOReturnAborted;  // no view was posted
@@ -2884,6 +2906,12 @@ class Host {
           if (h.size == 0 || h.size != rgfxSubmitBatchSize(h.type) || h.size > size - at)
             return kIOReturnBadArgument;
           if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
+          if (h.type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && h.size >= sizeof(RgfxTextureFromIOSurface)) {
+            RgfxTextureFromIOSurface texture;
+            memcpy(&texture, struct_in + at, sizeof texture);
+            std::lock_guard<std::mutex> shold(surface_lock_);
+            surface_pixel_formats_[texture.iosurface_id] = texture.desc.pixel_format;
+          }
           at += h.size;
         }
         if (g_trace)
@@ -4749,6 +4777,7 @@ class Host {
       }
     }
     cpu_written_surfaces_.erase(surface);
+    surface_pixel_formats_.erase(surface);
     return kIOReturnSuccess;
   }
 
@@ -4997,10 +5026,83 @@ class Host {
     stage.locked();
     if (epoch != hide_epoch_.load(std::memory_order_relaxed) || surface == refused_surface_)
       return kIOReturnUnsupported;
+    bool hdr_active = false;
+    const bool host_hdr = display_out_->hdr_enabled();
+    const bool edr_ctrl = edr_controlled_.load(std::memory_order_acquire);
+    const float edr = edr_headroom_.load(std::memory_order_acquire);
+    const bool edr_wants = host_hdr && edr_ctrl && (edr > 1.25f);
+    uint32_t pf = 0;
+    {
+      std::lock_guard<std::mutex> shold(surface_lock_);
+      auto fit = surface_pixel_formats_.find(surface);
+      pf = fit != surface_pixel_formats_.end() ? fit->second : 0;
+    }
+    if (!host_hdr) {
+      // SDR Android display or non-HDR swapchain (e.g. PanVK): force SDR pass-through even for
+      // tvOS RGhA (115) surfaces so unconverted pixels are never labelled BT.2020 PQ.
+      rvg_android_set_hdr_probe(false);
+      hdr_content_active_ = false;
+      hdr_suppressed_logged_ = false;
+      rvg_android_set_hdr_scale_nits(-1.0f);
+    } else if (edr_ctrl) {
+      // iOS OLED FP16 RGhA (115) is Apple kCGColorSpaceExtendedSRGB normalized to 1.0 = live
+      // NitsSDR (~203 nits from SwapEnd). Only engage BT.2020 ST.2084 PQ when the sparse GPU
+      // peak-radiance probe confirms actual extended-range pixels (> 1.15), so SDR video players
+      // that raise EDR headroom without HDR pixels stay on pure ADATASPACE_SRGB.
+      float peak = -1.0f;
+      if (pf == 115) {
+        rvg_android_set_hdr_probe(edr_wants);
+        if (!edr_wants) {
+          hdr_content_active_ = false;
+          hdr_suppressed_logged_ = false;
+        } else {
+          peak = rvg_android_last_hdr_peak();
+          const auto now = std::chrono::steady_clock::now();
+          if (peak > 1.15f) {
+            hdr_content_active_ = true;
+            hdr_content_last_high_ = now;
+            hdr_suppressed_logged_ = false;
+          } else if (hdr_content_active_ && peak >= 0.0f && peak <= 1.08f &&
+                     (now - hdr_content_last_high_ >= std::chrono::milliseconds(2500))) {
+            hdr_content_active_ = false;
+          } else if (!hdr_content_active_ && peak >= 0.0f && !hdr_suppressed_logged_) {
+            hdr_suppressed_logged_ = true;
+            say("the display: OLED HDR PQ suppressed for SDR content (edr=%.2fx peak=%.2f <= 1.15, staying SRGB)",
+                edr, peak);
+          }
+        }
+        hdr_active = edr_wants && hdr_content_active_;
+      } else {
+        rvg_android_set_hdr_probe(false);
+        hdr_content_active_ = false;
+        hdr_suppressed_logged_ = false;
+        hdr_active = edr_wants;
+      }
+      const float nits_sdr = edr_nits_sdr_.load(std::memory_order_acquire);
+      rvg_android_set_hdr_scale_nits(hdr_active ? (pf == 115 ? nits_sdr : edr * nits_sdr) : -1.0f);
+      static bool s_logged_pq_init = false;
+      static bool s_logged_pq_active = false;
+      static float s_logged_pq_nits = 0.0f;
+      if (!s_logged_pq_init || hdr_active != s_logged_pq_active ||
+          (hdr_active && std::abs(nits_sdr - s_logged_pq_nits) >= 10.0f)) {
+        s_logged_pq_init = true;
+        s_logged_pq_active = hdr_active;
+        s_logged_pq_nits = nits_sdr;
+        say("the display: OLED HDR PQ %s (edr=%.2fx peak=%.2f nits_sdr=%.1f pf=%u)",
+            hdr_active ? "on" : "off", edr, peak, nits_sdr, pf);
+      }
+    } else {
+      // tvOS (and non-EDR): MTLPixelFormatRGBA16Float (115) is extended-range HDR10 at 100 nits.
+      rvg_android_set_hdr_probe(false);
+      hdr_active = (pf == 115);
+      rvg_android_set_hdr_scale_nits(0.0f);
+    }
     // Stage display colour before noting and posting the present so SwapImages binds the exact
     // baked matrix that reims-vgpu will render for this frame (immune to later presents or PanVK
-    // acquire-fence waits overwriting a shared colour slot).
-    const DisplayColorState frame_color = sync_display_color_locked();
+    // acquire-fence waits overwriting a shared colour slot). Leave `hdr` false here; `note_drawn`
+    // and `present_ahb` promote it only if the renderer actually encoded BT.2020 PQ into FP16.
+    DisplayColorState frame_color = sync_display_color_locked();
+    frame_color.hdr = false;
     display_out_->note_presented(swap, not_before_ns, frame_color);
     const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
@@ -5025,7 +5127,8 @@ class Host {
     if (drawn) {
       // No image queued from now on is an earlier present's: the display tells the frames'
       // swaps by that.
-      display_out_->note_drawn(swap);
+      const bool actual_hdr = host_hdr && rvg_android_last_present_hdr_pq();
+      display_out_->note_drawn(swap, actual_hdr);
       *copied = 1;
     } else {
       // Its picture may be drawn yet, after the next present is posted: the display then cannot
@@ -5584,6 +5687,7 @@ class Host {
   std::condition_variable surface_changed_;
   size_t surface_retire_waiters_ = 0;  // under surface_lock_
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
+  std::unordered_map<uint32_t, uint32_t> surface_pixel_formats_;  // IOSurfaceID -> MTLPixelFormat
   // Selector 8 only knows the offset. Map nodes stay put from successful creation
   // through any refused releases, until the device accepts the release.
   std::unordered_map<uint64_t, SurfaceBlock*> surfaces_by_offset_;
@@ -5632,7 +5736,13 @@ class Host {
   FrameHint frame_hint_{say, g_guest_work_hint};
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };
   std::atomic<uint64_t> hide_epoch_{0};  // advanced under present_lock_, sampled before waiting
+  std::atomic<bool> edr_controlled_{false};  // true once ikernel drives EDR via kSetEdrHeadroom
+  std::atomic<float> edr_headroom_{1.0f};    // live iOS OLED EDR headroom from kSetEdrHeadroom
+  std::atomic<float> edr_nits_sdr_{203.0f};  // live iOS OLED NitsSDR baseline from kSetEdrHeadroom
   std::mutex present_lock_;  // all below; held over a present's post, and under no other lock
+  bool hdr_content_active_ = false;
+  std::chrono::steady_clock::time_point hdr_content_last_high_{};
+  bool hdr_suppressed_logged_ = false;
   std::condition_variable copy_changed_;
   std::vector<SurfaceReturn> present_evictions_;  // deferred idle evictions from first-present promotion
   std::map<uint64_t, CopyState> copies_;  // one entry per caller waiting for its own draw
@@ -6149,6 +6259,12 @@ int main(int argc, char** argv) {
   host.set_present_drawn_ms(present_wait_ms);
   if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
   if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20, reader_only)) return 1;
+  bool display_hdr_fp16 = false;
+  if (relay && display.hdr_requested()) {
+    display_hdr_fp16 = rvg_android_wait_hdr_swapchain(2000);
+    if (!display_hdr_fp16) display.disable_hdr_capability();
+  }
+  say("the display: HDR FP16 scanout %s", display_hdr_fp16 ? "confirmed" : "unavailable");
   started.store(true);
   std::thread([dump_set] {
     for (int sig;;)

@@ -72,3 +72,6 @@ rt_platform-expose-probed-linear-render-target-plane.patch
 decode-pass-verified-two-plane-exclusive-spans-only-.patch
 Declare-escaped-non-coherent-Shared-pool-blocks-to-r.patch
 bundle-name-the-tensors-error-domain-by-its-string.patch
+swapchain-allow-opt-in-R16G16B16A16_SFLOAT-for-AHB-a.patch
+display-encode-extended-sRGB-RGhA-frames-to-BT.2020-.patch
+display-add-async-GPU-peak-radiance-probe-for-extend.patch

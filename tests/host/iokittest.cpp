@@ -278,6 +278,7 @@ bool color_matrix(const float m[9], uint64_t generation) {
   color_gen_history.emplace_back(generation, m[8]);
   return true;
 }
+void set_edr_headroom(float, float) {}
 }  // namespace gpu
 
 static int g_changed_calls = 0;       // the panel link's own pictures
@@ -507,6 +508,7 @@ namespace scaler {
 static int transfers;
 int32_t method(uint32_t, const std::string&) { ++transfers; return 0; }
 bool knows(const iosurface::Props&) { return false; }
+bool knows_overlay_source(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 
