@@ -477,6 +477,34 @@ public class GpuDriverTest {
                 Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
         if (edrPinned != device.ios() || compOff != device.ios())
             throw new AssertionError("SDR HDR env for " + device + "/" + attempt.probe);
+        if (device == Device.PHONE) {
+            List<String> hdrOpts = new java.util.ArrayList<>();
+            Gpu.addRenderingEnvironment(hdrOpts, device, attempt, true);
+            boolean hdrEdrPinned = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISPLAY_EDR_HEADROOM=1.0")) >= 0;
+            boolean hdrCompOff = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISABLE_HDR_DISPLAY_COMPENSATION=1")) >= 0;
+            boolean hdrFp16 = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_FORCE_FP16_FRAMEBUFFER=1")) >= 0;
+            boolean hdrNoRefl = java.util.Collections.indexOfSubList(hdrOpts,
+                    Arrays.asList("--system-env", "CA_DISABLE_REFLECTION_COMPENSATION=1")) >= 0;
+            if (hdrEdrPinned || !hdrCompOff || !hdrFp16 || !hdrNoRefl)
+                throw new AssertionError("phone HDR boot env mismatch");
+            // Effective-probe and driver gating: Probe.APPS, Probe.SERVICES, and PanVK stay SDR;
+            // an adapter attempt promoted to Probe.YES enables HDR.
+            Gpu.Attempt sysYes = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+            Gpu.Attempt sysApps = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+            Gpu.Attempt adaptApps = new Gpu.Attempt(Gpu.Driver.SYSTEM, false, true, Gpu.Probe.APPS);
+            Gpu.Attempt panvkYes = new Gpu.Attempt(Gpu.Driver.PANVK, false, false, Gpu.Probe.YES);
+            if (!Gpu.supportsGuestHdr(Device.PHONE, sysYes, Gpu.Probe.YES, true)
+                    || Gpu.supportsGuestHdr(Device.PHONE, sysApps, Gpu.Probe.APPS, true)
+                    || !Gpu.supportsGuestHdr(Device.PHONE, adaptApps, Gpu.Probe.YES, true)
+                    || Gpu.supportsGuestHdr(Device.PHONE, panvkYes, Gpu.Probe.YES, true)
+                    || !Gpu.supportsGuestHdr(Device.TV, sysYes, Gpu.Probe.YES, true)
+                    || Gpu.supportsGuestHdr(Device.TV, sysYes, Gpu.Probe.YES, false)
+                    || Gpu.supportsGuestHdr(Device.PAD, sysYes, Gpu.Probe.YES, true))
+                throw new AssertionError("supportsGuestHdr gating mismatch");
+        }
     }
 
     private static void checkHostIsolation(File log) throws Exception {

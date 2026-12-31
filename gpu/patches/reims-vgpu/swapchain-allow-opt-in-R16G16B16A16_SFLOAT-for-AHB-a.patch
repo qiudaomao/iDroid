@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Wed, 30 Dec 2026 18:26:20 +0800
+Subject: [PATCH] swapchain: allow opt-in R16G16B16A16_SFLOAT for AHB and
+ Vulkan swapchains
+
+Upstream-Status: Pending
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ .../src/rt_platform/ahb_swapchain.rs          | 121 +++++++++++++-----
+ .../src/rt_platform/texture.rs                |   1 +
+ crates/reims-vgpu-vulkan/src/swapchain.rs     |  11 +-
+ 3 files changed, 100 insertions(+), 33 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+index 4e9265b7148bc34802229d4034530196684e5f4a..de60033c299441b3eb5d5496dd6e51a338cb8371 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/ahb_swapchain.rs
+@@ -63,6 +63,16 @@ const RELEASE_POLL_WAIT: Duration = Duration::from_millis(50);
+ 
+ /// `AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM`.
+ const AHB_FORMAT_R8G8B8A8_UNORM: u32 = 1;
++/// `AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT`.
++const AHB_FORMAT_R16G16B16A16_FLOAT: u32 = 22;
++
++fn format_name(format: vk::Format) -> &'static str {
++    match format {
++        vk::Format::R8G8B8A8_UNORM => "R8G8B8A8_UNORM",
++        vk::Format::R16G16B16A16_SFLOAT => "R16G16B16A16_SFLOAT",
++        _ => "unknown",
++    }
++}
+ /// `AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER` (`AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT`).
+ const AHB_USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
+ 
+@@ -360,16 +370,61 @@ impl RtAhbSwapchain {
+             android::external_memory_android_hardware_buffer::Device::new(instance, &vk_dev);
+         let sem_fd_api = khr::external_semaphore_fd::Device::new(instance, &vk_dev);
+ 
+-        // Compute supported VkImageUsageFlags for R8G8B8A8_UNORM optimal tiling.
+-        // SAFETY: live instance and physical device.
+-        let fmt_props = unsafe {
+-            instance.get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_UNORM)
++        let want_hdr =
++            std::env::var_os("IDROID_HDR_SWAPCHAIN").as_deref() == Some(std::ffi::OsStr::new("1"));
++        let (ahb_format, vk_format, fmt_props) = if want_hdr {
++            // SAFETY: live instance and physical device.
++            let hdr_props = unsafe {
++                instance.get_physical_device_format_properties(
++                    physical,
++                    vk::Format::R16G16B16A16_SFLOAT,
++                )
++            };
++            if hdr_props
++                .optimal_tiling_features
++                .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
++            {
++                (
++                    AHB_FORMAT_R16G16B16A16_FLOAT,
++                    vk::Format::R16G16B16A16_SFLOAT,
++                    hdr_props,
++                )
++            } else {
++                log::warn!(
++                    target: TARGET,
++                    "R16G16B16A16_SFLOAT lacks COLOR_ATTACHMENT optimal tiling; falling back to R8G8B8A8_UNORM"
++                );
++                // SAFETY: live instance and physical device.
++                let sdr_props = unsafe {
++                    instance.get_physical_device_format_properties(
++                        physical,
++                        vk::Format::R8G8B8A8_UNORM,
++                    )
++                };
++                (
++                    AHB_FORMAT_R8G8B8A8_UNORM,
++                    vk::Format::R8G8B8A8_UNORM,
++                    sdr_props,
++                )
++            }
++        } else {
++            // SAFETY: live instance and physical device.
++            let sdr_props = unsafe {
++                instance
++                    .get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_UNORM)
++            };
++            (
++                AHB_FORMAT_R8G8B8A8_UNORM,
++                vk::Format::R8G8B8A8_UNORM,
++                sdr_props,
++            )
+         };
+         let optimal = fmt_props.optimal_tiling_features;
+         if !optimal.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+-            return Err(Refused(
+-                "R8G8B8A8_UNORM lacks COLOR_ATTACHMENT optimal tiling".into(),
+-            ));
++            return Err(Refused(format!(
++                "{} lacks COLOR_ATTACHMENT optimal tiling",
++                format_name(vk_format)
++            )));
+         }
+         let mut img_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+         if optimal.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+@@ -383,22 +438,25 @@ impl RtAhbSwapchain {
+         }
+         img_usage &= USAGE;
+ 
+-        // Allow an sRGB sibling view on the AHB images when supported for every image usage so
+-        // display colour matrices can run in hardware linear RGB (sRGB sampler decode + sRGB ROP
+-        // encode) with zero LUT lookups in the fragment shader.
+-        // SAFETY: live instance and physical device.
+-        let srgb_props = unsafe {
+-            instance.get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_SRGB)
++        // Allow an sRGB sibling view on R8G8B8A8_UNORM AHB images when supported for every image
++        // usage so display colour matrices can run in hardware linear RGB (sRGB sampler decode +
++        // sRGB ROP encode) with zero LUT lookups in the fragment shader. FP16 has no sRGB sibling.
++        let mut srgb_mutable = if vk_format == vk::Format::R8G8B8A8_UNORM {
++            // SAFETY: live instance and physical device.
++            let srgb_props = unsafe {
++                instance.get_physical_device_format_properties(physical, vk::Format::R8G8B8A8_SRGB)
++            };
++            let srgb_opt = srgb_props.optimal_tiling_features;
++            srgb_opt.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
++                && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
++                    || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_SRC))
++                && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
++                    || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_DST))
++                && (!img_usage.contains(vk::ImageUsageFlags::SAMPLED)
++                    || srgb_opt.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE))
++        } else {
++            false
+         };
+-        let srgb_opt = srgb_props.optimal_tiling_features;
+-        let srgb_mutable_ok = srgb_opt.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+-            && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+-                || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_SRC))
+-            && (!img_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+-                || srgb_opt.contains(vk::FormatFeatureFlags::TRANSFER_DST))
+-            && (!img_usage.contains(vk::ImageUsageFlags::SAMPLED)
+-                || srgb_opt.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE));
+-        let mut srgb_mutable = srgb_mutable_ok;
+ 
+         // Query the Vulkan driver's required/preferred AHardwareBuffer usage flags (e.g. UBWC /
+         // AFBC compression flags) via standard VkAndroidHardwareBufferUsageANDROID, unless the
+@@ -409,7 +467,7 @@ impl RtAhbSwapchain {
+                 .handle_type(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+             let mut fmt_list = vk::ImageFormatListCreateInfo::default().view_formats(&srgb_formats);
+             let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
+-                .format(vk::Format::R8G8B8A8_UNORM)
++                .format(vk_format)
+                 .ty(vk::ImageType::TYPE_2D)
+                 .tiling(vk::ImageTiling::OPTIMAL)
+                 .usage(img_usage)
+@@ -466,8 +524,7 @@ impl RtAhbSwapchain {
+         let mut slots = Vec::with_capacity(count);
+ 
+         let result: Result<(), Refused> = (|| {
+-            let descriptor =
+-                texture::drawable_descriptor(vk::Format::R8G8B8A8_UNORM, sink.width, sink.height);
++            let descriptor = texture::drawable_descriptor(vk_format, sink.width, sink.height);
+             let reached = texture::reaches(descriptor.usage, descriptor.pixel_format);
+ 
+             let cb_alloc = vk::CommandBufferAllocateInfo::default()
+@@ -482,7 +539,7 @@ impl RtAhbSwapchain {
+                 width: sink.width,
+                 height: sink.height,
+                 layers: 1,
+-                format: AHB_FORMAT_R8G8B8A8_UNORM,
++                format: ahb_format,
+                 usage: alloc_usage,
+                 stride: 0,
+                 rfu0: 0,
+@@ -527,10 +584,11 @@ impl RtAhbSwapchain {
+                     }
+                     (ahb_props.allocation_size, ahb_props.memory_type_bits)
+                 };
+-                if ahb_fmt.format != vk::Format::R8G8B8A8_UNORM {
++                if ahb_fmt.format != vk_format {
+                     unsafe { AHardwareBuffer_release(ahb) };
+                     return Err(Refused(format!(
+-                        "AHB format mismatch: expected R8G8B8A8_UNORM, got {}",
++                        "AHB format mismatch: expected {}, got {}",
++                        format_name(vk_format),
+                         ahb_fmt.format.as_raw()
+                     )));
+                 }
+@@ -552,7 +610,7 @@ impl RtAhbSwapchain {
+                     let mut img_info = vk::ImageCreateInfo::default()
+                         .push_next(&mut ext_img)
+                         .image_type(vk::ImageType::TYPE_2D)
+-                        .format(vk::Format::R8G8B8A8_UNORM)
++                        .format(vk_format)
+                         .extent(vk::Extent3D {
+                             width: sink.width,
+                             height: sink.height,
+@@ -642,7 +700,7 @@ impl RtAhbSwapchain {
+                         &descriptor,
+                         tex_index,
+                         image,
+-                        vk::Format::R8G8B8A8_UNORM,
++                        vk_format,
+                         img_usage,
+                         view_formats,
+                     )
+@@ -787,10 +845,11 @@ impl RtAhbSwapchain {
+ 
+         log::info!(
+             target: TARGET,
+-            "a window's AHB ring presents directly, {} images ({}x{}) of R8G8B8A8_UNORM (srgb_views={})",
++            "a window's AHB ring presents directly, {} images ({}x{}) of {} (srgb_views={})",
+             count,
+             sink.width,
+             sink.height,
++            format_name(vk_format),
+             srgb_mutable
+         );
+ 
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index 5ecb548e0ffedc79a46401a0608de91d8106356e..9d6ae4e5d6cc9541c3c03af9b4ad42cecae12304 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -1157,6 +1157,7 @@ pub(super) fn drawable_descriptor(
+     height: u32,
+ ) -> rt::TextureDescriptor {
+     let pixel_format = match format {
++        vk::Format::R16G16B16A16_SFLOAT => rt::PixelFormat::RGBA16Float,
+         vk::Format::R8G8B8A8_UNORM => rt::PixelFormat::RGBA8Unorm,
+         vk::Format::A2R10G10B10_UNORM_PACK32 => rt::PixelFormat::BGR10A2Unorm,
+         vk::Format::A2B10G10R10_UNORM_PACK32 => rt::PixelFormat::RGB10A2Unorm,
+diff --git a/crates/reims-vgpu-vulkan/src/swapchain.rs b/crates/reims-vgpu-vulkan/src/swapchain.rs
+index fbb15afc8838253e2a62d19ab8bd875f9257ea80..10aae0d81046c81305bcd4991dffd31e54ea3840 100644
+--- a/crates/reims-vgpu-vulkan/src/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/swapchain.rs
+@@ -285,12 +285,19 @@ pub(crate) const FORMATS: [vk::Format; 4] = [
+ /// The colour space the compositor reads them in.
+ pub(crate) const COLOR_SPACE: vk::ColorSpaceKHR = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+ 
+-/// The format a swapchain over a surface that offers `offered` has: the first of [`FORMATS`] it
+-/// offers in [`COLOR_SPACE`]; `None` where it offers none of them.
++/// The format a swapchain over a surface that offers `offered` has: when `IDROID_HDR_SWAPCHAIN=1`
++/// is set and the surface offers `R16G16B16A16_SFLOAT` in [`COLOR_SPACE`], take that for extended
++/// dynamic range presentation; otherwise the first of [`FORMATS`] it offers in [`COLOR_SPACE`];
++/// `None` where it offers none of them.
+ pub(crate) fn format_of(offered: &[vk::SurfaceFormatKHR]) -> Option<vk::Format> {
+     let offers = |format: &vk::Format| {
+         (offered.iter()).any(|o| o.format == *format && o.color_space == COLOR_SPACE)
+     };
++    if std::env::var_os("IDROID_HDR_SWAPCHAIN").as_deref() == Some(std::ffi::OsStr::new("1"))
++        && offers(&vk::Format::R16G16B16A16_SFLOAT)
++    {
++        return Some(vk::Format::R16G16B16A16_SFLOAT);
++    }
+     FORMATS.into_iter().find(offers)
+ }
+ 

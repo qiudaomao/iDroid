@@ -47,18 +47,19 @@ constexpr size_t kSrcRect = 0x28;
 // whole surface.
 constexpr size_t kDstRect = 0x60;
 
-enum class Kind { kNone, kRgb32, kYuv8, kYuv10 };
+enum class Kind { kNone, kRgb32, kRgba16f, kYuv8, kYuv10 };
 
 struct Format {
   Kind kind = Kind::kNone;
   bool full_range = true;
-  int r = 0, g = 0, b = 0, a = 0;  // byte of each component, in a 32-bit pixel
+  int r = 0, g = 0, b = 0, a = 0;  // byte/component index of each channel
 };
 
 Format format_of(uint32_t f) {
   switch (f) {
     case fourcc("BGRA"): return {Kind::kRgb32, true, 2, 1, 0, 3};
     case fourcc("RGBA"): return {Kind::kRgb32, true, 0, 1, 2, 3};
+    case fourcc("RGhA"): return {Kind::kRgba16f, true, 0, 1, 2, 3};
     case 0x20:           return {Kind::kRgb32, true, 1, 2, 3, 0};  // kCVPixelFormatType_32ARGB
     case fourcc("420v"): return {Kind::kYuv8, false};
     case fourcc("420f"): return {Kind::kYuv8, true};
@@ -74,8 +75,39 @@ inline uint32_t unit10(uint16_t word) {  // the code is the word's high 10 bits
   const uint32_t c = word >> 6;
   return c << 6 | c >> 4;
 }
+inline uint32_t unit_f16(uint16_t h) {
+  const uint32_t sign = (h >> 15) & 1u;
+  const uint32_t exp = (h >> 10) & 0x1fu;
+  const uint32_t mant = h & 0x03ffu;
+  if (sign || (exp == 0x1fu && mant != 0)) return 0;  // negative or NaN -> 0
+  if (exp == 0x1fu) return 65535;                      // +Inf -> 1.0
+  float v;
+  if (exp == 0) {
+    if (!mant) return 0;
+    v = std::ldexp(static_cast<float>(mant), -24);
+  } else {
+    v = std::ldexp(static_cast<float>(1024u + mant), static_cast<int>(exp) - 25);
+  }
+  if (v <= 0.0f) return 0;
+  if (v >= 1.0f) return 65535;
+  return uint32_t(std::lround(v * 65535.0f));
+}
+inline uint16_t code_f16(uint32_t u) {
+  if (u == 0) return 0;
+  if (u >= 65535) return 0x3c00u;  // 1.0 in binary16
+  float v = static_cast<float>(u) / 65535.0f;
+  uint32_t bits;
+  memcpy(&bits, &v, 4);
+  const int e = int((bits >> 23) & 0xffu) - 127 + 15;
+  const uint32_t mant = bits & 0x7fffffu;
+  if (e <= 0) return uint16_t(((mant | 0x800000u) >> (14 - e)));
+  if (e >= 31) return 0x3c00u;
+  return uint16_t((uint32_t(e) << 10) | ((mant + 0x1000u) >> 13));
+}
 inline uint8_t code8(uint32_t u) { return uint8_t((u * 255 + 32768) >> 16); }
 inline uint16_t code10(uint32_t u) { return uint16_t(((u * 1023 + 32768) >> 16) << 6); }
+
+enum class Texel { kU8, kU10, kF16 };
 
 struct Plane {
   uint8_t* p;
@@ -107,9 +139,11 @@ bool rows_fit(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t row, uin
 bool knows(const iosurface::Props& p) {
   const Format f = format_of(p.pixel_format);
   if (f.kind == Kind::kNone || !p.width || !p.height || p.width > 16384 || p.height > 16384) return false;
-  if (f.kind == Kind::kRgb32)
-    return p.plane_count == 0 && p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
-           rows_fit(p.offset, p.bytes_per_row, p.height, p.width * 4, p.alloc_size);
+  if (f.kind == Kind::kRgb32 || f.kind == Kind::kRgba16f) {
+    const uint64_t bpe = f.kind == Kind::kRgba16f ? 8 : 4;
+    return p.plane_count == 0 && p.bytes_per_element == bpe && p.element_width == 1 && p.element_height == 1 &&
+           rows_fit(p.offset, p.bytes_per_row, p.height, p.width * bpe, p.alloc_size);
+  }
   // Two planes, linear: luma of one component, chroma of two at half the width and height.
   const uint64_t unit = f.kind == Kind::kYuv10 ? 2 : 1;
   if (p.plane_count != 2) return false;
@@ -138,24 +172,29 @@ Image image_of(const iosurface::Props& p, const uint8_t* base) {
       m.pl[i] = {b + p.planes[i].offset, p.planes[i].bytes_per_row, i ? (m.w + 1) / 2 : m.w, i ? (m.h + 1) / 2 : m.h,
                  p.planes[i].bytes_per_element};
   } else {
-    m.pl[0] = {b + p.offset, p.bytes_per_row, m.w, m.h, 4};  // IOSurfaceOffset: its pixel (0, 0)
+    m.pl[0] = {b + p.offset, p.bytes_per_row, m.w, m.h, m.f.kind == Kind::kRgba16f ? 8 : 4};  // IOSurfaceOffset: its pixel (0, 0)
   }
   return m;
 }
 
-// One component of the texel at `q`: byte `at` of it, or for 10 bits word `at`.
-inline uint32_t texel(const uint8_t* q, int at, bool ten) {
-  if (ten) {
+// One component of the texel at `q`: byte `at` of it, or for 10-bit/FP16 word `at`.
+inline uint32_t texel(const uint8_t* q, int at, Texel fmt) {
+  if (fmt == Texel::kU10) {
     uint16_t w;
     memcpy(&w, q + 2 * at, 2);
     return unit10(w);
+  }
+  if (fmt == Texel::kF16) {
+    uint16_t w;
+    memcpy(&w, q + 2 * at, 2);
+    return unit_f16(w);
   }
   return unit8(q[at]);
 }
 
 // Bilinear, at (fx, fy) in 16.16 with the texels' centres on whole numbers, held to the
 // plane's edges: the components `at[0..n)` of the texel.
-inline void sample(const Plane& p, int32_t fx, int32_t fy, const int* at, int n, bool ten, uint32_t* out) {
+inline void sample(const Plane& p, int32_t fx, int32_t fy, const int* at, int n, Texel fmt, uint32_t* out) {
   int x0 = fx >> 16, y0 = fy >> 16;
   const uint32_t ax = (uint32_t(fx) >> 8) & 0xff, ay = (uint32_t(fy) >> 8) & 0xff;
   int x1 = x0 + 1, y1 = y0 + 1;
@@ -163,15 +202,15 @@ inline void sample(const Plane& p, int32_t fx, int32_t fy, const int* at, int n,
   y0 = std::clamp(y0, 0, p.h - 1), y1 = std::clamp(y1, 0, p.h - 1);
   const uint8_t* q00 = p.p + uint64_t(y0) * p.stride + uint64_t(x0) * p.bpe;
   if (!ax && !ay) {
-    for (int c = 0; c < n; ++c) out[c] = texel(q00, at[c], ten);
+    for (int c = 0; c < n; ++c) out[c] = texel(q00, at[c], fmt);
     return;
   }
   const uint8_t* q01 = p.p + uint64_t(y0) * p.stride + uint64_t(x1) * p.bpe;
   const uint8_t* q10 = p.p + uint64_t(y1) * p.stride + uint64_t(x0) * p.bpe;
   const uint8_t* q11 = p.p + uint64_t(y1) * p.stride + uint64_t(x1) * p.bpe;
   for (int c = 0; c < n; ++c) {
-    const uint32_t top = (texel(q00, at[c], ten) * (256 - ax) + texel(q01, at[c], ten) * ax) >> 8;
-    const uint32_t bottom = (texel(q10, at[c], ten) * (256 - ax) + texel(q11, at[c], ten) * ax) >> 8;
+    const uint32_t top = (texel(q00, at[c], fmt) * (256 - ax) + texel(q01, at[c], fmt) * ax) >> 8;
+    const uint32_t bottom = (texel(q10, at[c], fmt) * (256 - ax) + texel(q11, at[c], fmt) * ax) >> 8;
     out[c] = (top * (256 - ay) + bottom * ay) >> 8;
   }
 }
@@ -391,8 +430,8 @@ struct PlaneCopy {
       const int32_t ly = int32_t(y.y0 + y.dyy * row), cy = int32_t(uv.y0 + uv.dyy * row);
       for (int x = x0; x < x1; ++x, q += 4) {
         uint32_t in[3];
-        sample(luma, int32_t(lx), ly, at, 1, ten, in);
-        sample(chroma, int32_t(cx), cy, at, 2, ten, in + 1);
+        sample(luma, int32_t(lx), ly, at, 1, ten ? Texel::kU10 : Texel::kU8, in);
+        sample(chroma, int32_t(cx), cy, at, 2, ten ? Texel::kU10 : Texel::kU8, in + 1);
         lx += y.dxx, cx += uv.dxx;
         q[dst.r] = code8(apply(matrix, 0, in));
         q[dst.g] = code8(apply(matrix, 1, in));
@@ -418,7 +457,7 @@ void copy_yuv8_rows(void* ctx, int first, int last) {
     int64_t px = w.x0 + w.dyx * row, py = w.y0 + w.dyy * row;
     for (int x = c.x0; x < c.x1; ++x, px += w.dxx, py += w.dxy) {
       uint32_t in[n];
-      sample(src, int32_t(px), int32_t(py), at, n, false, in);
+      sample(src, int32_t(px), int32_t(py), at, n, Texel::kU8, in);
       for (int i = 0; i < n; ++i) line[n * x + i] = code8(in[i]);
     }
   }
@@ -530,7 +569,7 @@ void copy_rows(void* ctx, int first, int last) {
   const Image& s = *c.s;
   const Image& d = *c.d;
   const Csc& k = *c.k;
-  if (s.yuv() && !d.yuv() && !c.walk[0].dxy && !c.walk[1].dxy) {
+  if (s.yuv() && !d.yuv() && d.f.kind == Kind::kRgb32 && !c.walk[0].dxy && !c.walk[1].dxy) {
     if (s.ten()) c.yuv_to_rgb<true>(first, last);
     else c.yuv_to_rgb<false>(first, last);
     return;
@@ -539,6 +578,8 @@ void copy_rows(void* ctx, int first, int last) {
   static constexpr int kYuvAt[2] = {0, 1};
   const int rgb_at[4] = {s.f.r, s.f.g, s.f.b, s.f.a};
   const int d_at[4] = {d.f.r, d.f.g, d.f.b, d.f.a};
+  const Texel s_tex = s.f.kind == Kind::kRgba16f ? Texel::kF16 : s.ten() ? Texel::kU10 : Texel::kU8;
+  const bool dst_f16 = d.f.kind == Kind::kRgba16f;
   for (int row = first; row < last; ++row) {
     uint8_t* line = out.p + uint64_t(c.y0 + row) * out.stride;
     int64_t px[2], py[2];
@@ -547,26 +588,48 @@ void copy_rows(void* ctx, int first, int last) {
     for (int x = c.x0; x < c.x1; ++x) {
       uint32_t in[4] = {0, 32768, 32768, 65535};
       if (s.yuv()) {
-        if (c.read[0]) sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), kYuvAt, 1, s.ten(), in);
-        if (c.read[1]) sample(s.pl[1], int32_t(px[1]), int32_t(py[1]), kYuvAt, 2, s.ten(), in + 1);
+        if (c.read[0]) sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), kYuvAt, 1, s_tex, in);
+        if (c.read[1]) sample(s.pl[1], int32_t(px[1]), int32_t(py[1]), kYuvAt, 2, s_tex, in + 1);
       } else {
-        sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), rgb_at, 4, false, in);
+        sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), rgb_at, 4, s_tex, in);
       }
       for (int i = 0; i < 2; ++i) px[i] += c.walk[i].dxx, py[i] += c.walk[i].dxy;
       uint8_t* q = line + uint64_t(x) * out.bpe;
       // The layer over a video may be clear over most of the picture. Transparent
-      // black leaves all four bytes alone, and an opaque sample replaces them.
+      // black leaves all four components alone, and an opaque sample replaces them.
       if (c.over && in[3] != 65535) {
         if (!(in[0] | in[1] | in[2] | in[3])) continue;
         const uint32_t keep = 65535 - in[3];
-        for (int i = 0; i < 3; ++i)
-          q[d_at[i]] = code8(std::min<uint32_t>(65535, apply(k, i, in) + (unit8(q[d_at[i]]) * keep + 32767) / 65535));
-        q[d_at[3]] = code8(std::min<uint32_t>(65535, in[3] + (unit8(q[d_at[3]]) * keep + 32767) / 65535));
+        if (dst_f16) {
+          for (int i = 0; i < 3; ++i) {
+            uint16_t dw;
+            memcpy(&dw, q + 2 * d_at[i], 2);
+            const uint16_t ow = code_f16(std::min<uint32_t>(65535, apply(k, i, in) + (unit_f16(dw) * keep + 32767) / 65535));
+            memcpy(q + 2 * d_at[i], &ow, 2);
+          }
+          uint16_t da;
+          memcpy(&da, q + 2 * d_at[3], 2);
+          const uint16_t oa = code_f16(std::min<uint32_t>(65535, in[3] + (unit_f16(da) * keep + 32767) / 65535));
+          memcpy(q + 2 * d_at[3], &oa, 2);
+        } else {
+          for (int i = 0; i < 3; ++i)
+            q[d_at[i]] = code8(std::min<uint32_t>(65535, apply(k, i, in) + (unit8(q[d_at[i]]) * keep + 32767) / 65535));
+          q[d_at[3]] = code8(std::min<uint32_t>(65535, in[3] + (unit8(q[d_at[3]]) * keep + 32767) / 65535));
+        }
       } else if (!d.yuv()) {
-        q[d_at[0]] = code8(apply(k, 0, in));
-        q[d_at[1]] = code8(apply(k, 1, in));
-        q[d_at[2]] = code8(apply(k, 2, in));
-        q[d_at[3]] = code8(in[3]);
+        if (dst_f16) {
+          for (int i = 0; i < 3; ++i) {
+            const uint16_t ow = code_f16(apply(k, i, in));
+            memcpy(q + 2 * d_at[i], &ow, 2);
+          }
+          const uint16_t oa = code_f16(in[3]);
+          memcpy(q + 2 * d_at[3], &oa, 2);
+        } else {
+          q[d_at[0]] = code8(apply(k, 0, in));
+          q[d_at[1]] = code8(apply(k, 1, in));
+          q[d_at[2]] = code8(apply(k, 2, in));
+          q[d_at[3]] = code8(in[3]);
+        }
       } else if (c.plane == 0) {
         const uint32_t v = apply(k, 0, in);
         if (d.ten()) {

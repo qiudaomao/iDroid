@@ -59,7 +59,7 @@ struct Layer {
   // their buffers (told_any: whether one has; both guarded by g_lock).
   int told_any;
   struct Look {
-    int has_buffer, visible, placed;
+    int has_buffer, hdr, visible, placed;
     float alpha;
     ARect source, dest;
     int32_t transform;
@@ -98,6 +98,7 @@ static int g_on_screen;                       // a frame of this client's is the
 static int g_layer_shown;                     // the layer's buffer has completed its first transaction
                                               // (since the host last hid it)
 static int g_hidden;                          // the host hid the layer until its next frame
+static int g_hdr;                             // current frame is BT.2020 ST.2084 PQ HDR10
 static const float kIdentityColor[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 static int g_color_applied;                   // current frame carries kDisplayColorApplied
 static float g_baked_color[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -216,6 +217,39 @@ static void hint_init_for_tid(int32_t tid) {
 // The layer's frame rate goes with the next transaction where it changed (g_lock held).
 // Prefer Android 12's ASurfaceTransaction_setFrameRateWithChangeStrategy so the panel holds
 // iOS's rate (e.g. 120 Hz) even when the picture stands still; fall back to Android 11's call.
+static void set_hdr_state(ASurfaceTransaction* t, int hdr) {
+  static void (*set_smpte2086)(ASurfaceTransaction*, ASurfaceControl*, const struct AHdrMetadata_smpte2086*);
+  static void (*set_cta861_3)(ASurfaceTransaction*, ASurfaceControl*, const struct AHdrMetadata_cta861_3*);
+  static void (*set_headroom)(ASurfaceTransaction*, ASurfaceControl*, float);
+  static int looked;
+  if (!looked) {
+    looked = 1;
+    set_smpte2086 = (void (*)(ASurfaceTransaction*, ASurfaceControl*, const struct AHdrMetadata_smpte2086*))
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setHdrMetadata_smpte2086");
+    set_cta861_3 = (void (*)(ASurfaceTransaction*, ASurfaceControl*, const struct AHdrMetadata_cta861_3*))
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setHdrMetadata_cta861_3");
+    set_headroom = (void (*)(ASurfaceTransaction*, ASurfaceControl*, float))
+        dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setDesiredHdrHeadroom");
+  }
+  if (hdr) {
+    static const struct AHdrMetadata_smpte2086 kSmpte = {
+        {0.708f, 0.292f}, {0.170f, 0.797f}, {0.131f, 0.046f}, {0.3127f, 0.3290f},
+        1000.0f, 0.0001f,
+    };
+    static const struct AHdrMetadata_cta861_3 kCta = {1000.0f, 400.0f};
+    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_BT2020_PQ);
+    if (set_smpte2086) set_smpte2086(t, g_layer->control, &kSmpte);
+    if (set_cta861_3) set_cta861_3(t, g_layer->control, &kCta);
+    if (set_headroom) set_headroom(t, g_layer->control, 0.0f);
+  } else {
+    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
+    if (set_smpte2086) set_smpte2086(t, g_layer->control, NULL);
+    if (set_cta861_3) set_cta861_3(t, g_layer->control, NULL);
+    if (set_headroom) set_headroom(t, g_layer->control, 1.0f);
+  }
+  LOGI("display link: layer HDR %s", hdr ? "BT.2020 PQ" : "SRGB");
+}
+
 static void set_rate(ASurfaceTransaction* t) {
   static void (*set_strategy)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t, int8_t);
   static void (*set_compat)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t);
@@ -961,6 +995,7 @@ static void clip_panel(struct Look* look) {
 static void look_now(struct Look* look) {
   memset(look, 0, sizeof *look);
   look->has_buffer = g_on_screen;
+  look->hdr = g_on_screen && g_hdr;
   look->visible = g_shown && g_on_screen && !g_hidden && g_alpha > 0;
   if (look->visible) look->alpha = g_alpha;
   if (g_on_screen && g_width > 0 && g_height > 0) {
@@ -980,7 +1015,9 @@ static void set_look(ASurfaceTransaction* t) {
   look_now(&look);
   if (look.has_buffer) {
     ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
+    if (!g_layer->told_any || !g_layer->told.has_buffer || look.hdr != g_layer->told.hdr) {
+      set_hdr_state(t, look.hdr);
+    }
   }
   if (look.placed) ASurfaceTransaction_setGeometry(t, g_layer->control, &look.source, &look.dest, look.transform);
   ASurfaceTransaction_setVisibility(t, g_layer->control,
@@ -1073,6 +1110,7 @@ static void populate_and_apply_locked(ASurfaceTransaction* t, struct PendingTx* 
     }
     g_on_screen = 1;
     g_hidden = 0;
+    g_hdr = (tx->flags & kDisplayHdr) != 0;
     g_color_applied = (tx->flags & kDisplayColorApplied) != 0;
     if (g_color_applied && tx->baked_color) {
       memcpy(g_baked_color, tx->baked_color, sizeof g_baked_color);
@@ -1187,6 +1225,7 @@ static void serve(int fd) {
   g_on_screen = 0;
   g_layer_shown = 0;
   g_hidden = 0;
+  g_hdr = 0;
   g_color_applied = 0;
   memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
   const int color_changed_start = take_color_applied_change_locked();
@@ -1289,6 +1328,7 @@ static void serve(int fd) {
         if (fence >= 0) close(fence);
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
+        g_hdr = 0;
         g_layer_shown = 0;
         g_color_applied = 0;
         memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
@@ -1373,6 +1413,7 @@ static void serve(int fd) {
   if (!had_buffer) g_on_screen = 0;
   g_layer_shown = 0;
   g_hidden = 0;
+  g_hdr = 0;
   g_color_applied = 0;
   memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);
   // The size stays: it is the guest's panel, which a new host draws the same, and a panel laid
@@ -1607,6 +1648,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     g_on_screen = 0;
     g_layer_shown = 0;
     g_hidden = 0;
+    g_hdr = 0;
     g_color_applied = 0;
     g_told_color_applied = 0;
     memcpy(g_baked_color, kIdentityColor, sizeof g_baked_color);

@@ -117,6 +117,7 @@ enum {
   kDisplayTimeline = 1u << 3,  // ask for Android deadline feedback with IDPT
   kDisplayMeasure = 1u << 4,   // ask for buffer readiness even without a timeline
   kDisplayColorApplied = 1u << 5,  // GPU display pass handles the guest's colour matrix
+  kDisplayHdr = 1u << 6,           // frame is BT.2020 ST.2084 PQ HDR10 content
   kDisplayReleaseFence = 1u << 0,
   kDisplayShowingHidden = 1u << 0,    // of 'IDSH''s last word, as the three after it
   kDisplayTellsGlassTimes = 1u << 1,

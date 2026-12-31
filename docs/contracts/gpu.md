@@ -34,7 +34,7 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
   connection when `kOpen` advertises `kOpenOneWay`, optionally upgraded via
   `kAttachShmRpc` [v1] or `kAttachShmRpcWatch` [v2] to a shared-memory SPSC RPC ring in
   `kernel/gpu_shm_rpc.h` when `kOpen` advertises `kOpenShmRpc` / `kOpenShmRpcWatch`),
-  magic `IGLK`, operations 1 to 25 (`kernel/gpu_link.h`). `gpu_link.h` and `gpu_shm_rpc.h`
+  magic `IGLK`, operations 1 to 26 (`kernel/gpu_link.h`). `gpu_link.h` and `gpu_shm_rpc.h`
   include no `ikernel` header, so a host builds against them alone.
 
   When `kOpen` returns `kOpenOneWay` in `out[0]`, the client keeps a dedicated ordered
@@ -95,8 +95,15 @@ is built and is tested: [gpu/README.md](../../gpu/README.md).
   The guest's display colour matrix (`IOMobileFramebufferSetMatrix`)
   also reaches the host over `kDisplayColor` (op 24) so the presenter can apply it on linear
   RGB in its own display pass when the host backend defers display colour to the GPU layer
-  (`kDisplayDefersColor` / `kDisplayColorApplied` in `kernel/display_link.h`). Without a
-  presenter, the host answers `kIOReturnUnsupported` and `ikernel` shows the surface's pages
+  (`kDisplayDefersColor` / `kDisplayColorApplied` in `kernel/display_link.h`).
+  When extended-range HDR is enabled (`--hdr-display` on supported OLED phone or tvOS boots),
+  the guest sends `kSetEdrHeadroom` (op 26, carrying 16.16 fixed-point `headroom` and optional `NitsSDR`) whenever
+  `SwapEnd` reports a change. On the display link, `kDisplayHdr` (`1 << 6` on `IDFR`) is set
+  only when HDR was requested, the buffer format is `R16G16B16A16_FLOAT`, and the renderer
+  actually encoded BT.2020 ST.2084 PQ (`rvg_android_last_present_hdr_pq()`); those frames clear
+  `kDisplayColorApplied`. RGBA8 fallbacks, SDR Android displays, PanVK's linear RGBA8 path, and
+  failed PQ pipeline fallbacks remain SDR with `kDisplayHdr` cleared and baked display colour
+  preserved. Without a presenter, the host answers `kIOReturnUnsupported` and `ikernel` shows the surface's pages
   itself, as copied frames on the panel link ([links.md](links.md)). A correct host backend
   needs only the second path. Where a compatible app explicitly reports no visible display
   surface (`kDisplayShowingHidden`), the host declines with `kPresentHidden` (`kPresent`

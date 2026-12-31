@@ -30,6 +30,8 @@ extern int g_glass_lead_us;
 // the swap asks for (kernel/frame_pace.h).
 extern bool g_frame_pace;
 extern bool g_adaptive_phase;
+// --hdr-display: the host display supports HDR scanout (enables OLED phone EDR/HDR).
+extern bool g_hdr_display;
 // --dynamic-island: the phone's device tree says it has a Dynamic Island (MobileGestalt's
 // DeviceSupportsDynamicIsland is IODeviceTree:/product's island-notch-location being nonzero),
 // so SpringBoard shows its own island in place of the notch.

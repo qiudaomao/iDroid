@@ -19,6 +19,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <initializer_list>
 #include <map>
 #include <mutex>
@@ -2844,6 +2845,28 @@ bool color_matrix(const float m[9], uint64_t generation) {
       return true;
     }
     memcpy(cur, g_color_next, sizeof cur);
+  }
+}
+
+void set_edr_headroom(float headroom, float nits_sdr) {
+  const uint32_t fp16_16 = headroom > 1.005f
+                               ? static_cast<uint32_t>(std::min(headroom, 16.0f) * 65536.0f + 0.5f)
+                               : 65536u;
+  const float nits_clamped = std::isfinite(nits_sdr) ? std::clamp(nits_sdr, 100.0f, 1000.0f) : 203.0f;
+  const uint32_t nits_fp16_16 = static_cast<uint32_t>(nits_clamped * 65536.0f + 0.5f);
+  static thread_local uint32_t sent_fp = 0u;
+  static thread_local uint32_t sent_nits_fp = 0u;
+  static thread_local int sent_pid = 0;
+  const int pid = getpid();
+  if (pid != sent_pid) {
+    sent_pid = pid;
+    sent_fp = 0u;
+    sent_nits_fp = 0u;
+  }
+  if (fp16_16 == sent_fp && nits_fp16_16 == sent_nits_fp) return;
+  if (display_call(gpulink::kSetEdrHeadroom, {fp16_16, nits_fp16_16}) == 0) {
+    sent_fp = fp16_16;
+    sent_nits_fp = nits_fp16_16;
   }
 }
 

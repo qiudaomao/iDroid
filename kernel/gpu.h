@@ -126,6 +126,9 @@ void event_signal(uint64_t name, uint64_t value);
 // (kernel/frame_pace.h). `*hidden` (where asked for): the host declined the picture because
 // the app explicitly has no visible display surface (kPresentHidden). `pace_hidden`: the
 // kernel is already pacing SwapEnd while hidden, so the host may use its steady hidden wait.
+// Sets the live iOS OLED EDR headroom (1.0 = SDR; > 1.0 = active EDR) and NitsSDR baseline
+// on the display swap thread.
+void set_edr_headroom(float headroom, float nits_sdr = 203.0f);
 bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0,
                      uint32_t swap = 0, uint64_t not_before_ns = 0, bool* hidden = nullptr,
                      bool pace_hidden = false);

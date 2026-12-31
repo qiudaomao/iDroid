@@ -1,0 +1,546 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Qiu Daomao <qiudaomao@gmail.com>
+Date: Wed, 30 Dec 2026 18:26:59 +0800
+Subject: [PATCH] display: encode extended-sRGB RGhA frames to BT.2020 ST.2084
+ PQ with dynamic scale
+
+Upstream-Status: Pending
+Signed-off-by: Qiu Daomao <qiudaomao@gmail.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |   8 +
+ crates/reims-vgpu-c/src/window.rs             |  16 ++
+ .../metallibs/metallibs.toml                  |   2 +-
+ .../metallibs/shaders.metallib                | Bin 51614 -> 56975 bytes
+ .../reims-vgpu-vulkan/src/gpu/shaders.metal   |  46 ++++
+ crates/reims-vgpu/src/graphics.rs             |   1 +
+ crates/reims-vgpu/src/graphics/sink.rs        | 217 +++++++++++++++---
+ crates/reims-vgpu/src/lib.rs                  |   2 +-
+ 8 files changed, 263 insertions(+), 29 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 050a190d53252cc37e8b02bd8797f61b892451d0..30b89217a38a750b99de5e6948264a58567648fa 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -1067,6 +1067,14 @@ void rvg_android_set_native_window(void *a_native_window);
+ // outside the renderer.
+ bool rvg_android_replace_native_window(void *a_native_window);
+ 
++/* Sets the dynamic HDR PQ luminance scale in nits for subsequent Android display presents
++ * (> 0.0f encodes BT.2020 PQ at that scale; < 0.0f forces SDR pass-through even for RGhA;
++ * 0.0f restores the default 100-nit PQ path for RGhA surfaces). */
++void rvg_android_set_hdr_scale_nits(float nits);
++
++/* Returns whether the most recent encoded Android display frame actually ran the BT.2020 PQ pass. */
++bool rvg_android_last_present_hdr_pq(void);
++
+ // Registers (or clears, if NULL or `present == NULL`) the direct Android `AHardwareBuffer`
+ // presentation sink for the next display window. On non-Android hosts it does nothing.
+ //
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index 4ded1285ac525472bfbb25915d4d91f9544de5d2..0f5e8335c44e8160424d54469ca01299b8f58692 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -506,5 +506,21 @@ pub unsafe extern "C" fn rvg_android_set_ahb_sink(sink: *const RvgAndroidAhbSink
+     })
+ }
+ 
++/// Sets the dynamic HDR PQ luminance scale in nits for subsequent Android display presents
++/// (`> 0.0` encodes BT.2020 PQ at that scale; `< 0.0` forces SDR pass-through even for RGhA;
++/// `0.0` restores the default 100-nit PQ path for RGhA surfaces).
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_set_hdr_scale_nits(nits: f32) {
++    ffi::export(|| {
++        reims_vgpu::set_hdr_scale_nits(nits);
++    })
++}
++
++/// Returns whether the most recent encoded Android display frame actually ran the BT.2020 PQ pass.
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_last_present_hdr_pq() -> bool {
++    ffi::export(reims_vgpu::last_present_hdr_pq)
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/reims-vgpu-vulkan/metallibs/metallibs.toml b/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
+index 6d8a6eda5ec921a6959ac626acaae50b088d028d..1642adf7350291b4cd9a94a45cc061b8abf7fdbe 100644
+--- a/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
++++ b/crates/reims-vgpu-vulkan/metallibs/metallibs.toml
+@@ -1,6 +1,6 @@
+ # The metallibs beside this file and the sha256 of the commands and sources each was
+ # built from (cargo xtask metallibs; reims-vgpu-vulkan/build.rs).
+-"shaders.metallib" = "6205865db0f9b03cc2dab188f7c4a4362328fe58adcf5628847fe728d1159727"
++"shaders.metallib" = "acb0360fea6b1198279d8a8aef4999c3133167fe70dbc9647a279e79846b15ad"
+ "gpu_check.metallib" = "3dcf4b3ab94389a61f4dc982fb9a3c67711326562483c4565652bd8c9258cdb4"
+ "rounding.metallib" = "b74e50e152b0128f7243f1bb53107d2de846215cd736f954ffda2e98591c6fe0"
+ "ycbcr_probe.metallib" = "17bdb088f98a05a51d5a4095d966f529ead04965cb8878117761592910b43155"
+diff --git a/crates/reims-vgpu-vulkan/metallibs/shaders.metallib b/crates/reims-vgpu-vulkan/metallibs/shaders.metallib
+index 2d433e6ba46cfbb3c5c8234693cb8245a0bc0c50..810e16be9ef289cd2ed1d3fb75134e57e117fc8c 100644
+GIT binary patch
+delta 3802
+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
+P(<3y&qYFH^bHnXF9Q_BL
+
+delta 1350
+zcmeC*%RFx~bEI#Gj}v1969Xp$L!&eU6T`fd3}6rep&0(LLKtyusN&nu_<ZaT`3Z+0
+zH21_vErrWUD>QEF>Q81}JKrzDgsDYoYuV)*@$9#qB~yw&%kZ&HVilRVJygM)bI%9W
+zIqL$OHcyE#T9qanmHlaAtlM{yeXkY<Pfuw*F<FN(N8#iGMHh`f91rhbJbFj3WLcND
+z{J90sHreK+&hS33tTSiv<Q<F!3f?Yj)BikL$o%JB`0<H5EK0(!C*SY%JG(r2%T!_I
+zkguhaJ(yAyj`*DEP&>5TLQKCw_V=m=o=?1UyF6T-+Ac=jk8}SS7Bl$_Q<eflKxQ)k
+z!<}y5E<4)xpMQU5$MdwCi^Wg*-|%rvOGs-EnjFTQtB~&hYei8<LG(hY%p&<SOqT-I
+zz5mL$NQG^(=8qFAr9U5^{FpgM!AzBD?zi@r{N{cU{^2=&@@8qjm;GW;@_k|475rHL
+z+1knZEOwLaSPeA(&WwKRqNuT1R&4qm{mfYl4@%$r7g_$LFYchk-;gcRdcH2fQ5*~h
+z#3ysGnoT~#YO1iH?Zd&0Qm<1NO(hQJylL&-|GY_OTXXhZedA+BhKVmvO;%(R5%Pe<
+z2Lp^&SUC9}qr~KRHa(3K0aAq%HfnsHmwnCB=GeSXmEqrAuG!AXdHhzT$KLVY5{QKY
+zLX$PwWSAN@fc3p*+p>8*dpk4Zgw6UFJQ*i9@a$n^+RT`>h-veEej!FNBL$7z)RM%U
+zv{YSVBLgF2Jxe1aJ(J1&s`ocP6MWCf4B`Z)N-`R4{v_Q1H)W4P2h5b`$~a9~%&&@U
+zfR5fNxB(8vYhVWSo8dHIa=+J(&G{Bp97xV!b36h!MZ|3b%#?IboThB<_hLeJ$GYGc
+zxCtQ<Eie<Rqj8!53XaLo1VuJai`~JF<d*Ez_e`*WU6L8a$g=r=<~nBFVVXKQrY3Q7
+zXWldxBtvY9t>Df%P@ci428o^1RbqHzCv|g7%_=q|Q<R&9A*RGJPM+Fc$Eda`YcbR2
+z?Oj~B4B0GyOptN&i=O|?FjIiE!RD}~CM;ktg)?q`w2Frj=%@Fq_u=vr*pSI9W_N9l
+z+c=9GW)Lv3i0*ZTI47KO@}`3efS&rFxrAx+_aivN7-*CQvWH5}?1FlTiBWiS-=+2V
+X-SDEvWAmEp8{sC10X+lFNyrocw&Txl
+
+diff --git a/crates/reims-vgpu-vulkan/src/gpu/shaders.metal b/crates/reims-vgpu-vulkan/src/gpu/shaders.metal
+index 79d7d19376bfe8f276ff5850715543f2fa9fa07f..63ed14218e1282542a6daf4a2afa0bc77d2d7c3c 100644
+--- a/crates/reims-vgpu-vulkan/src/gpu/shaders.metal
++++ b/crates/reims-vgpu-vulkan/src/gpu/shaders.metal
+@@ -34,6 +34,52 @@ fragment float4 displayPresentFragment(PresentVertex in [[stage_in]],
+     return frame.sample(frame_sampler, in.tex);
+ }
+ 
++// Extended sRGB (kCGColorSpaceExtendedSRGB) -> linear BT.709 (* props.scale_nits)
++// -> ITU-R BT.2087 linear BT.2020 -> SMPTE ST.2084 PQ [0, 1] for native HDR10 scanout.
++static float srgb_ext_to_linear(float v) {
++    float a = fabs(v);
++    float lin = (a <= 0.04045f) ? (a / 12.92f) : pow((a + 0.055f) / 1.055f, 2.4f);
++    return (v < 0.0f) ? -lin : lin;
++}
++
++static float linear_nits_to_pq(float nits) {
++    if (nits <= 0.0f) {
++        return 0.0f;
++    }
++    float y = min(nits / 10000.0f, 1.0f);
++    const float m1 = 2610.0f / 16384.0f;
++    const float m2 = 2523.0f / 32.0f;
++    const float c1 = 3424.0f / 4096.0f;
++    const float c2 = 2413.0f / 128.0f;
++    const float c3 = 2392.0f / 128.0f;
++    float ym = pow(y, m1);
++    return pow((c1 + c2 * ym) / (1.0f + c3 * ym), m2);
++}
++
++struct DisplayHdrPqProperties {
++    float scale_nits;
++    float _pad0;
++    float _pad1;
++    float _pad2;
++};
++
++fragment float4 displayPresentHdrPqFragment(PresentVertex in [[stage_in]],
++                                            texture2d<float> frame [[texture(0)]],
++                                            constant DisplayHdrPqProperties &props [[buffer(0)]]) {
++    float3 c = frame.sample(frame_sampler, in.tex).rgb;
++    float3 lin709 = float3(srgb_ext_to_linear(c.r),
++                           srgb_ext_to_linear(c.g),
++                           srgb_ext_to_linear(c.b)) * props.scale_nits;
++    float3 lin2020 = float3(
++        0.6274040f * lin709.r + 0.3292820f * lin709.g + 0.0433136f * lin709.b,
++        0.0690970f * lin709.r + 0.9195400f * lin709.g + 0.0113612f * lin709.b,
++        0.0163916f * lin709.r + 0.0880132f * lin709.g + 0.8955950f * lin709.b);
++    return float4(linear_nits_to_pq(lin2020.r),
++                  linear_nits_to_pq(lin2020.g),
++                  linear_nits_to_pq(lin2020.b),
++                  1.0f);
++}
++
+ // ---- The graphics device's display pipe colour ----
+ 
+ // The display pipe's colour (reims-vgpu's graphics/color.rs, written by graphics/sink.rs): the
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index d444ac6274b09c2652c90afaf43954f89c6f5c13..b2097a29cc4f6929cce9aa308038387c825f7c68 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -186,6 +186,7 @@ use crate::graphics::device_info::device_info;
+ use crate::graphics::fault_walk::HostObject;
+ use crate::graphics::present::{Drawing, LetGo, PresentAnswers, PresentQueue};
+ pub use crate::graphics::read::DisplayFrame;
++pub use crate::graphics::sink::{last_present_hdr_pq, set_hdr_scale_nits};
+ use crate::graphics::read::DisplayRead;
+ use crate::graphics::slow_answers::{
+     CloseFrees, CloseMarks, Freed, ReleaseMarks, Split, answering, writing_back,
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 3be4d37c99319deb677bd31f312dbdced1d9e606..392c32916b2eb7447e09de5c9ac423dfe312fbd6 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -197,7 +197,7 @@
+ //! first draw: where it does not, a draw reads one flag and makes and encodes nothing of this.
+ 
+ use std::sync::Arc;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::time::Duration;
+ 
+ use reims_vgpu_graphics::Scanout;
+@@ -616,11 +616,65 @@ const SCANOUT_TEXTURE_USAGE: u64 = 0x1;
+ /// `MTLResourceStorageModeShared`, the CPU's pages.
+ const IMPORT_OPTIONS: u64 = 0;
+ 
++/// Optional dynamic HDR PQ scale in nits (`f32::to_bits`), set by the Android host when iOS
++/// OLED EDR is active. Zero uses the default (tvOS RGhA 100-nit reference white; other surfaces
++/// pass through unchanged). Negative forces SDR pass-through even for RGhA (iOS OLED SDR idle).
++static HDR_SCALE_NITS: AtomicU32 = AtomicU32::new(0);
++/// Whether the most recent encoded display frame used `displayPresentHdrPqFragment`.
++static LAST_PRESENT_HDR_PQ: AtomicBool = AtomicBool::new(false);
++
++/// Returns whether the most recent encoded display frame actually ran the BT.2020 PQ pass.
++pub fn last_present_hdr_pq() -> bool {
++    LAST_PRESENT_HDR_PQ.load(Ordering::Acquire)
++}
++
++/// Sets the HDR PQ luminance scale in nits for subsequent display presents:
++/// `> 0.0` encodes BT.2020 PQ with that scale, `< 0.0` forces SDR pass-through, `0.0` uses default.
++pub fn set_hdr_scale_nits(nits: f32) {
++    let bits = if !nits.is_finite() || nits == 0.0 {
++        0
++    } else if nits < 0.0 {
++        (-1.0f32).to_bits()
++    } else {
++        nits.to_bits()
++    };
++    HDR_SCALE_NITS.store(bits, Ordering::Release);
++}
++
++fn hdr_scale_nits() -> f32 {
++    let bits = HDR_SCALE_NITS.load(Ordering::Acquire);
++    if bits == 0 {
++        0.0
++    } else {
++        f32::from_bits(bits)
++    }
++}
++
++/// Returns the BT.2020 PQ luminance scale in nits when presenting `surface_fmt` onto `drawable_fmt`:
++/// `> 0.0` override = iOS OLED active HDR; `< 0.0` override = iOS OLED SDR idle; `0.0` = tvOS default.
++fn pq_nits_for(surface_fmt: u64, drawable_fmt: u64) -> Option<f32> {
++    if drawable_fmt != 115 {
++        return None;
++    }
++    let override_nits = hdr_scale_nits();
++    if override_nits > 0.0 {
++        Some(override_nits)
++    } else if override_nits < 0.0 {
++        None
++    } else if surface_fmt == 115 {
++        Some(100.0f32)
++    } else {
++        None
++    }
++}
++
+ /// What a pass of the display draws, and so the pipeline it takes ([`Converter::pipeline`]).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Drawn {
+     /// What the display shows, through no colour.
+     Frame,
++    /// Extended-sRGB RGhA frame encoded to BT.2020 ST.2084 PQ for native HDR10 scanout.
++    HdrPq,
+     /// What it shows, through the display pipe's colour.
+     Color,
+     /// What it shows, through the colour's matrix alone.
+@@ -638,6 +692,7 @@ impl Drawn {
+     fn label(self) -> &'static str {
+         match self {
+             Drawn::Frame => "reims-vgpu.display-present",
++            Drawn::HdrPq => "reims-vgpu.display-present-hdr-pq",
+             Drawn::Color | Drawn::Matrix | Drawn::Table => "reims-vgpu.display-pipe-color",
+             Drawn::Cursor => "reims-vgpu.display-cursor",
+             Drawn::Overlay => "reims-vgpu.display-overlay",
+@@ -649,6 +704,7 @@ impl Drawn {
+ /// fragment shader samples the surface without loading any buffers.
+ const VERTEX: &str = "displayPresentVertex";
+ const MATRIX_VERTEX: &str = "displayPipeMatrixVertex";
++const HDR_PQ_FRAGMENT: &str = "displayPresentHdrPqFragment";
+ const FRAGMENTS: [&str; 4] = [
+     "displayPresentFragment",
+     "displayPipeColorFragment",
+@@ -668,6 +724,11 @@ struct Converter<P: Platform> {
+     matrix_vertex: P::Function,
+     /// [`FRAGMENTS`].
+     fragments: [P::Function; 4],
++    /// Lazily loaded [`HDR_PQ_FRAGMENT`] so non-HDR initialization makes no extra shader calls.
++    hdr_pq_fragment: Mutex<Option<P::Function>>,
++    /// Cached 16-byte uniform buffer `[scale_nits, 0, 0, 0]` for `displayPresentHdrPqFragment`,
++    /// replaced whenever `scale_nits` bits change so in-flight GPU passes never race.
++    hdr_pq_params: Mutex<(u32, Option<P::Buffer>)>,
+     /// The pipelines made so far.
+     pipelines: Mutex<Vec<MadePipeline<P>>>,
+     /// The strip's positions, float4 × 4.
+@@ -699,6 +760,29 @@ impl<P: Platform> Converter<P> {
+         };
+         let made = match drawn {
+             Drawn::Frame => plain(&self.vertex, frame),
++            Drawn::HdrPq => {
++                drop(pipelines);
++                let frag = {
++                    let mut slot = self.hdr_pq_fragment.lock();
++                    if slot.is_none() {
++                        let library = device.new_shader_library().ok().flatten()?;
++                        *slot = library.new_function(HDR_PQ_FRAGMENT);
++                    }
++                    slot.as_ref()?.clone_ref()
++                };
++                let made = plain(&self.vertex, &frag)
++                    .ok()
++                    .flatten()
++                    .filter(|p| p.finish().is_ok())?;
++                let mut pipelines = self.pipelines.lock();
++                if let Some((_, existing)) =
++                    pipelines.iter().find(|(key, _)| *key == (drawn, format))
++                {
++                    return Some(existing.clone_ref());
++                }
++                pipelines.push(((drawn, format), made.clone_ref()));
++                return Some(made);
++            }
+             Drawn::Color => plain(&self.vertex, color),
+             Drawn::Matrix => plain(&self.matrix_vertex, matrix),
+             Drawn::Table => plain(&self.vertex, table),
+@@ -1649,23 +1733,35 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                 );
+                 return None;
+             };
+-            let matrix = color.and_then(|(changes, color)| {
+-                texel_aligned_1to1(frame, (texture.width(), texture.height()), place)
+-                    .then(|| self.linear_srgb_matrix(*changes, color))
+-                    .flatten()
+-            });
+-            let srgb = matrix.as_ref().and_then(|matrix| {
+-                Some((
+-                    matrix,
+-                    view.srgb_of(&surface)?,
+-                    texture.srgb_drawable_view()?,
+-                ))
+-            });
+-            let drawn = match srgb {
+-                Some((matrix, read, target)) => {
+-                    self.encode_over(Some(matrix), read, &target, place, recorded, before_encode)
++            // Active HDR10 BT.2020 PQ frames must run `displayPresentHdrPqFragment` even if a
++            // display colour matrix is currently staged. Only bypass display colour when the PQ
++            // pipeline is actually available; otherwise fall through to the SDR/colour path.
++            let hdr_pq_ready = pq_nits_for(from, to).is_some()
++                && self
++                    .converter()
++                    .and_then(|c| c.pipeline(&self.device, Drawn::HdrPq, to))
++                    .is_some();
++            let drawn = if hdr_pq_ready {
++                self.encode_over(None, read, texture, place, recorded, before_encode)
++            } else {
++                let matrix = color.and_then(|(changes, color)| {
++                    texel_aligned_1to1(frame, (texture.width(), texture.height()), place)
++                        .then(|| self.linear_srgb_matrix(*changes, color))
++                        .flatten()
++                });
++                let srgb = matrix.as_ref().and_then(|matrix| {
++                    Some((
++                        matrix,
++                        view.srgb_of(&surface)?,
++                        texture.srgb_drawable_view()?,
++                    ))
++                });
++                match srgb {
++                    Some((matrix, read, target)) => {
++                        self.encode_over(Some(matrix), read, &target, place, recorded, before_encode)
++                    }
++                    None => self.encode_over(color, read, texture, place, recorded, before_encode),
+                 }
+-                None => self.encode_over(color, read, texture, place, recorded, before_encode),
+             };
+             if let Some(drawn) = drawn {
+                 return Some((drawn, Some(hold)));
+@@ -1732,21 +1828,69 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+         };
+         let Some(color) = color else {
+             let converter = self.converter()?;
++            let mut hdr_pq_buffer: Option<P::Buffer> = None;
++            let mut pipeline: Option<P::RenderPipeline> = None;
++            if let Some(scale_nits) = pq_nits_for(surface.pixel_format(), texture.pixel_format()) {
++                let bits = scale_nits.to_bits();
++                let buf = {
++                    let cache = converter.hdr_pq_params.lock();
++                    if cache.0 == bits {
++                        cache.1.as_ref().map(Handle::clone_ref)
++                    } else {
++                        drop(cache);
++                        let floats = [scale_nits, 0.0f32, 0.0f32, 0.0f32];
++                        let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
++                        let made = self.buffer_of(&bytes);
++                        if let Some(ref b) = made {
++                            let mut cache = converter.hdr_pq_params.lock();
++                            *cache = (bits, Some(b.clone_ref()));
++                        }
++                        made
++                    }
++                };
++                if let (Some(p), Some(b)) = (
++                    converter.pipeline(&self.device, Drawn::HdrPq, texture.pixel_format()),
++                    buf,
++                ) {
++                    hdr_pq_buffer = Some(b);
++                    pipeline = Some(p);
++                }
++            }
++            let used_hdr_pq = hdr_pq_buffer.is_some();
++            let pipeline = match pipeline {
++                Some(p) => p,
++                None => converter.pipeline(&self.device, Drawn::Frame, texture.pixel_format())?,
++            };
++            let mut binds = vec![RenderCmd::SetFragmentTexture {
++                texture: Some(surface),
++                index: 0,
++            }];
++            if let Some(ref buf) = hdr_pq_buffer {
++                binds.push(RenderCmd::SetFragmentBuffer {
++                    buffer: Some(buf),
++                    offset: 0,
++                    index: 0,
++                });
++            }
+             let strip = Strip {
+                 converter: &converter,
+-                pipeline: &converter.pipeline(
+-                    &self.device,
+-                    Drawn::Frame,
+-                    texture.pixel_format(),
+-                )?,
+-                binds: vec![RenderCmd::SetFragmentTexture {
+-                    texture: Some(surface),
+-                    index: 0,
+-                }],
++                pipeline: &pipeline,
++                binds,
+             };
+-            self.strip_pass(&command_buffer, texture, place, strip, recorded)?;
++            let before_recorded = *recorded;
++            if self
++                .strip_pass(&command_buffer, texture, place, strip, recorded)
++                .is_none()
++            {
++                LAST_PRESENT_HDR_PQ.store(false, Ordering::Release);
++                return None;
++            }
++            let encoded_ok = used_hdr_pq
++                && (recorded.recorded() || !before_recorded.recorded());
++            LAST_PRESENT_HDR_PQ.store(encoded_ok, Ordering::Release);
+             return Some(command_buffer);
+         };
++        LAST_PRESENT_HDR_PQ.store(false, Ordering::Release);
+         let table = self.color_table(&command_buffer, color, surface, texture, place.image());
+         let table = table.as_ref();
+         self.encode_color_draw(
+@@ -2162,6 +2306,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                         function(table)?,
+                         function(matrix)?,
+                     ],
++                    hdr_pq_fragment: Mutex::new(None),
++                    hdr_pq_params: Mutex::new((0, None)),
+                     pipelines: Mutex::default(),
+                 })
+             },
+@@ -2171,6 +2317,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+     /// Clears all of `texture` to opaque black, in a render pass of `command_buffer` with no
+     /// draw; refused where the platform refuses the pass.
+     fn clear(&self, command_buffer: &P::CommandBuffer, texture: &P::Texture) -> Encoded {
++        LAST_PRESENT_HDR_PQ.store(false, Ordering::Release);
+         match self.open_pass(command_buffer, texture, LOAD_ACTION_CLEAR) {
+             Some(encoder) => encoder.encode(RenderCmd::EndEncoding),
+             None => Encoded::REFUSED,
+@@ -5702,4 +5849,20 @@ mod tests {
+         });
+         assert!(!texel_aligned_1to1(frame, (1170, 2544), clamped));
+     }
++
++    #[test]
++    fn pq_nits_for_respects_drawable_format_and_override() {
++        // RGBA8 drawable fallback must never select PQ even for format-115 source.
++        set_hdr_scale_nits(203.0);
++        assert_eq!(pq_nits_for(115, 80), None);
++        assert_eq!(pq_nits_for(115, 115), Some(203.0));
++        // Negative override forces SDR pass-through even on 115 -> 115.
++        set_hdr_scale_nits(-1.0);
++        assert_eq!(pq_nits_for(115, 115), None);
++        // Zero override uses tvOS 100-nit default only when both source and drawable are 115.
++        set_hdr_scale_nits(0.0);
++        assert_eq!(pq_nits_for(115, 115), Some(100.0));
++        assert_eq!(pq_nits_for(80, 115), None);
++        assert_eq!(pq_nits_for(115, 80), None);
++    }
+ }
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 748f2087dfcd9d4a742475316e25187a21a86369..d26e45944b68cded6493717c121c1808a40828b0 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -52,7 +52,7 @@ pub use graphics::gpu_check::run as check_gpu;
+ pub use graphics::{
+     DisplayFrame, GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn,
+     GraphicsRouteDoorbellFn, GraphicsVideo, GraphicsVideoSession, GuestArch, GuestSetsClockFn,
+-    LET_GO_BOUND, PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane,
++    LET_GO_BOUND, PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane, last_present_hdr_pq, set_hdr_scale_nits,
+ };
+ #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
+ pub use graphics::{VideoLanding, video_landing_check};

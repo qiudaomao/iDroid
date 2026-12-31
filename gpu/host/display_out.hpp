@@ -62,6 +62,9 @@ class DisplayOut {
     width_ = width, height_ = height, relay_ = relay;
     const char* drv = getenv("IDROID_VULKAN_DRIVER_NAME");
     panvk_ = drv && strcmp(drv, "libvulkan_panfrost.so") == 0;
+    const char* hdr_env = getenv("IDROID_HDR_DISPLAY");
+    hdr_requested_ = !panvk_ && hdr_env && strcmp(hdr_env, "1") == 0;
+    if (hdr_requested_) setenv("IDROID_HDR_SWAPCHAIN", "1", 1);
     reader_ = make_reader(&window_);
     if (!reader_) return false;
     const pid_t parent = display_socket::direct_parent(getenv("IDROID_DISPLAY_DIRECT"), relay.c_str());
@@ -73,6 +76,9 @@ class DisplayOut {
   ANativeWindow* window() const { return window_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
+  bool hdr_requested() const { return hdr_requested_; }
+  using HdrEncodedFn = bool (*)();
+  void set_hdr_encoded_fn(HdrEncodedFn fn) { hdr_encoded_fn_ = fn; }
   RvgAndroidAhbSink ahb_sink() {
     RvgAndroidAhbSink sink = {};
     sink.struct_size = sizeof sink;
@@ -165,10 +171,10 @@ class DisplayOut {
   }
 
   // The present of `swap` saw its picture drawn: no frame queued from now on is an earlier
-  // present's (swap_images.hpp).
-  void note_drawn(uint32_t swap) {
+  // present's (swap_images.hpp). `actual_hdr` is true only when the renderer actually encoded PQ.
+  void note_drawn(uint32_t swap, bool actual_hdr = false) {
     std::lock_guard<std::mutex> hold(lock_);
-    if (swap) presents_.drawn(swap, mono_ns());
+    if (swap) presents_.drawn(swap, mono_ns(), actual_hdr && hdr_requested_);
   }
 
   // A swap whose frame the screen has shown: when the panel lit it (CLOCK_MONOTONIC nanoseconds;
@@ -245,8 +251,21 @@ class DisplayOut {
            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN)
         : (AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY);
     AImageReader* reader = nullptr;
-    media_status_t result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
-                                                      AIMAGE_FORMAT_RGBA_8888, usage, max_images_, &reader);
+    media_status_t result = AMEDIA_ERROR_UNSUPPORTED;
+    if (hdr_requested_) {
+      // Try FP16 AImageReader for extended-range HDR10 BT.2020 PQ fallback (AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT = 0x16).
+      result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+                                         static_cast<int32_t>(AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT),
+                                         usage, max_images_, &reader);
+      if (result != AMEDIA_OK || !reader) {
+        say_("the display: FP16 image reader unavailable (%d); falling back to RGBA8", result);
+        reader = nullptr;
+      }
+    }
+    if (!reader) {
+      result = AImageReader_newWithUsage(static_cast<int32_t>(width_), static_cast<int32_t>(height_),
+                                         AIMAGE_FORMAT_RGBA_8888, usage, max_images_, &reader);
+    }
     if (result != AMEDIA_OK || !reader) {
       say_("the display: no image reader (%d)", result);
       return nullptr;
@@ -498,7 +517,14 @@ class DisplayOut {
       ok = send(link_, &p, sizeof p, MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof p);
     }
     if (ok) {
-      const bool color_applied = defers_color_.load(std::memory_order_acquire) && frame_color.applied;
+      AHardwareBuffer_Desc desc = {};
+      AHardwareBuffer_describe(buffer, &desc);
+      // Only label a frame as BT.2020 PQ when HDR was requested, the renderer reported PQ
+      // encoding, and the actual AHardwareBuffer format is RGBA16F.
+      const bool frame_hdr =
+          hdr_requested_ && frame_color.hdr && desc.format == AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT;
+      const bool color_applied =
+          !frame_hdr && defers_color_.load(std::memory_order_acquire) && frame_color.applied;
       if (color_applied) {
         if (!sent_color_valid_ || memcmp(sent_color_, frame_color.matrix, sizeof sent_color_) != 0) {
           DisplayColorPacket cp = {};
@@ -519,7 +545,8 @@ class DisplayOut {
                                (release_fences_ ? kDisplayReleaseFences : 0u) | (awaited ? kDisplayGlassTime : 0u) |
                                (awaited && sure && (feedback_ & idroid::gpulink::kTimeline) ? kDisplayTimeline : 0u) |
                                (awaited && sure && (feedback_ & idroid::gpulink::kTransit) ? kDisplayMeasure : 0u) |
-                               (color_applied ? kDisplayColorApplied : 0u)};
+                               (color_applied ? kDisplayColorApplied : 0u) |
+                               (frame_hdr ? kDisplayHdr : 0u)};
         iovec iov = {&p, sizeof p};
         msghdr msg = {};
         msg.msg_iov = &iov;
@@ -651,6 +678,16 @@ class DisplayOut {
     bool sure = false;
     DisplayColorState frame_color;
     const uint32_t swap = presents_.image(queued_ns, mono_ns(), &not_before_ns, &sure, &frame_color);
+    if (buffer && hdr_requested_) {
+      AHardwareBuffer_Desc desc = {};
+      AHardwareBuffer_describe(buffer, &desc);
+      const bool encoded = frame_color.hdr_known ? frame_color.hdr : (hdr_encoded_fn_ && hdr_encoded_fn_());
+      const bool actual_hdr = desc.format == AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT && encoded;
+      frame_color.hdr = actual_hdr;
+      if (actual_hdr) frame_color.applied = false;
+    } else {
+      frame_color.hdr = false;
+    }
     if (link_ < 0 || retired_ || !showing_ || hidden_ || !buffer) {
       ++dropped_;
       hold.unlock();
@@ -713,6 +750,16 @@ class DisplayOut {
       AImage_deleteAsync(image, fence);
       ++dropped_;
       return;
+    }
+    if (buffer && hdr_requested_) {
+      AHardwareBuffer_Desc desc = {};
+      AHardwareBuffer_describe(buffer, &desc);
+      const bool encoded = frame_color.hdr_known ? frame_color.hdr : (hdr_encoded_fn_ && hdr_encoded_fn_());
+      const bool actual_hdr = desc.format == AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT && encoded;
+      frame_color.hdr = actual_hdr;
+      if (actual_hdr) frame_color.applied = false;
+    } else {
+      frame_color.hdr = false;
     }
     const uint64_t id = buffer_id_locked(source, buffer);
     if (!id) {
@@ -992,6 +1039,10 @@ class DisplayOut {
   uint32_t width_ = 0, height_ = 0;
   std::string relay_;
   bool panvk_ = false;
+  // Excluded on PanVK because Mali COMPOSER_OVERLAY selects AFBC/tiled layouts that SurfaceFlinger
+  // displays black, forcing linear RGBA8 CPU_READ_OFTEN buffers that cannot scan out FP16 PQ.
+  bool hdr_requested_ = false;
+  HdrEncodedFn hdr_encoded_fn_ = &rvg_android_last_present_hdr_pq;
   ANativeWindow* window_ = nullptr;  // initial window, for graphics device creation only
   DisplayGate gate_;
   DisplayPace pace_;
