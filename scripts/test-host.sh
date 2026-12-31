@@ -324,7 +324,7 @@ if [ -x "$CXX" ]; then
   link_test bsdproctest    tests/host/bsdproctest.cpp "$OBJ/bsd_proc.o"
   link_test procstatparsetest tests/host/procstatparsetest.cpp
   link_test backlighttest tests/host/backlighttest.cpp
-  link_test pathtest       tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
+  link_test pathtest       -Wl,--wrap=symlink tests/host/pathtest.cpp "$OBJ/path.o" "$OBJ/darwin.o"
   link_test wifibandtest   tests/host/wifibandtest.cpp
   link_test credtest       tests/host/credtest.cpp "$OBJ/cred.o"
   link_test darwintest     tests/host/darwintest.cpp "$OBJ/darwin.o"
