@@ -102,6 +102,8 @@ final class OrientationLockSyncState {
     // The pending lock is iPadOS's own, put back facing the panel's way (respring, reattach):
     // the window keeps its orientation meanwhile, and Android's setting stays synced.
     private boolean restoringLock;
+    // Quarter-turn (0..3) held while activityMode() is MODE_LOCKED_CURRENT; -1 if unset.
+    private int lockedQuarterTurns = -1;
     // Sent: until when a report that differs is taken for one from before the command; 0 once
     // that window is over with no report at all (iOS's first report settles it).
     // Scheduled: until when it is due with its echo window. Unsent: 0.
@@ -166,9 +168,22 @@ final class OrientationLockSyncState {
         return hasPendingPush && !restoringLock ? -1 : (androidLocked ? 1 : 0);
     }
 
+    int lockedQuarterTurns() {
+        return activityMode() == MODE_LOCKED_CURRENT ? lockedQuarterTurns : -1;
+    }
+
+    void setLockedQuarterTurns(int quarterTurns) {
+        if (activityMode() == MODE_LOCKED_CURRENT && quarterTurns >= 0) {
+            lockedQuarterTurns = quarterTurns & 3;
+        } else {
+            lockedQuarterTurns = -1;
+        }
+    }
+
     Decision onFreshBoot(boolean currentAndroidLocked) {
         guestReady = false;
         androidLocked = currentAndroidLocked;
+        lockedQuarterTurns = -1;
         setPending(currentAndroidLocked);
         bootHomeAhead = true;
         return noPush();
@@ -194,6 +209,7 @@ final class OrientationLockSyncState {
         bootHomeAhead = false;
         guestReady = false;
         androidLocked = currentAndroidLocked;
+        lockedQuarterTurns = -1;
         clearPending();
         effectiveLocked = guestReport == 1;  // what iOS has, Control Center's choice included
         // Which way iPadOS's lock faces is not known here, and the window may face another
@@ -346,22 +362,26 @@ final class OrientationLockSyncState {
     private Decision push(long nowMs, boolean orientationSettled) {
         pushSent = false;
         clearWaits();
+        int mode = activityMode();
+        if (mode != MODE_LOCKED_CURRENT) lockedQuarterTurns = -1;
         if (isPad && pendingPushLocked) {
             // Lifted now, set once iOS has confirmed the lift and, when the panel is not
             // upright, the panel has re-sent its orientation; at the latest at the fallback.
             awaitingLift = true;
             awaitingOrientation = !orientationSettled;
             pendingPushDeadlineMs = nowMs + IPAD_ORIENTATION_FALLBACK_MS + PUSH_ECHO_WINDOW_MS;
-            return new Decision(activityMode(), true, true, IPAD_ORIENTATION_FALLBACK_MS, true);
+            return new Decision(mode, true, true, IPAD_ORIENTATION_FALLBACK_MS, true);
         }
         pendingPushDeadlineMs = nowMs + PUSH_ECHO_WINDOW_MS;
-        return new Decision(activityMode(), true, pendingPushLocked, 0L, false);
+        return new Decision(mode, true, pendingPushLocked, 0L, false);
     }
 
     /** A tablet lock whose lift and resync are done: set after the settle time. */
     private Decision lockAfterSettle(long nowMs, boolean resyncFirst) {
+        int mode = activityMode();
+        if (mode != MODE_LOCKED_CURRENT) lockedQuarterTurns = -1;
         pendingPushDeadlineMs = nowMs + IPAD_ORIENTATION_SETTLE_MS + PUSH_ECHO_WINDOW_MS;
-        return new Decision(activityMode(), true, pendingPushLocked, IPAD_ORIENTATION_SETTLE_MS, false, resyncFirst);
+        return new Decision(mode, true, pendingPushLocked, IPAD_ORIENTATION_SETTLE_MS, false, resyncFirst);
     }
 
     private void clearWaits() {
@@ -418,6 +438,8 @@ final class OrientationLockSyncState {
     }
 
     private Decision noPush() {
-        return new Decision(activityMode(), false, false, 0L, false);
+        int mode = activityMode();
+        if (mode != MODE_LOCKED_CURRENT) lockedQuarterTurns = -1;
+        return new Decision(mode, false, false, 0L, false);
     }
 }

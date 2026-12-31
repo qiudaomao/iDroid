@@ -668,10 +668,47 @@ public final class OrientationLockSyncTest {
         testReattach();
         testDiagnosticState();
         testParseReport();
+        testLockedQuarterTurnsPersistence();
         if (failures != 0) {
             System.err.println(failures + " OrientationLockSyncTest failure(s)");
             System.exit(1);
         }
         System.out.println("OrientationLockSyncTest: ok");
+    }
+
+    private static void testLockedQuarterTurnsPersistence() {
+        OrientationLockSyncState s = synced(true, true, 100L);
+        check(s.activityMode() == CURRENT && s.lockedQuarterTurns() == -1,
+                "synced locked iPad starts without a stored quarter-turn");
+        s.setLockedQuarterTurns(1);
+        check(s.lockedQuarterTurns() == 1, "stores active landscape quarter-turn while locked");
+
+        // Activity recreation during the same boot resumes the existing state machine.
+        OrientationLockSyncState.Decision resume = s.onResumeRunning(true, 1, true, 2000L);
+        check(resume.activityMode == CURRENT && s.lockedQuarterTurns() == 1,
+                "locked quarter-turn survives Activity recreation in same boot");
+
+        // Guest unlock clears the stored turn; re-locking starts unset.
+        OrientationLockSyncState.Decision guestUnlock = s.onGuestReport(false, 2500L);
+        check(guestUnlock.activityMode == OVERRIDE && s.lockedQuarterTurns() == -1,
+                "guest unlock clears stored quarter-turn");
+        s.setLockedQuarterTurns(3);
+        check(s.lockedQuarterTurns() == -1, "ignores stored quarter-turn while unlocked");
+
+        // Android unlock also clears a stored turn.
+        OrientationLockSyncState s2 = synced(true, true, 100L);
+        s2.setLockedQuarterTurns(3);
+        s2.onAndroidChanged(false, true, 2000L);
+        check(s2.lockedQuarterTurns() == -1, "Android unlock clears stored quarter-turn");
+
+        // Fresh boot and reattach both clear any stored turn.
+        OrientationLockSyncState s3 = synced(true, true, 100L);
+        s3.setLockedQuarterTurns(1);
+        s3.onFreshBoot(true);
+        check(s3.lockedQuarterTurns() == -1, "fresh boot clears stored quarter-turn");
+        OrientationLockSyncState s4 = synced(true, true, 100L);
+        s4.setLockedQuarterTurns(1);
+        s4.onReattach(true, 1, 1);
+        check(s4.lockedQuarterTurns() == -1, "reattach clears stored quarter-turn");
     }
 }

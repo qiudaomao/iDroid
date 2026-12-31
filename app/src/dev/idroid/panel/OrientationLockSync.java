@@ -96,6 +96,23 @@ final class OrientationLockSync {
         return initialRequestedOrientation();
     }
 
+    int lockedQuarterTurns() {
+        synchronized (STATE_LOCK) {
+            if (sharedState != null && syncedDevice == device) {
+                return sharedState.lockedQuarterTurns();
+            }
+        }
+        return -1;
+    }
+
+    void setLockedQuarterTurns(int quarterTurns) {
+        synchronized (STATE_LOCK) {
+            if (sharedState != null && syncedDevice == device) {
+                sharedState.setLockedQuarterTurns(quarterTurns);
+            }
+        }
+    }
+
     @SuppressWarnings("deprecation")  // FileObserver(File, int) requires API 29
     void start() {
         Uri uri = Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION);
