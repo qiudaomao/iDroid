@@ -569,6 +569,196 @@ public final class AvcProtocolTest {
                 || AvcProtocol.nextCarPlayPtsUs(35_333L, 2_000_000L) != 285_333L) {
             throw new AssertionError("nextCarPlayPtsUs");
         }
+        // AV1 standalone invisible frame synthesis (AOM AV1 §5.5.1 / §5.9.2 / §7.20):
+        // Test against real Las Vegas av1C + sequence header and PKT[1] OBU[0] header bytes.
+        byte[] lvAv1c = hex("810d4c000a0f0000006aefbfe1bcc2fd5091009040");
+        byte[] lvKey = hex("0a0f0000006aefbfe1bcc2fd509100904032021000");
+        byte[] lvInvSlot1 = hex("320728083020000014"); // oh=16, show=0, refresh=0x02 (slot 1)
+        byte[] lvInvSlot2 = hex("320728083040000014"); // refresh=0x04 (slot 2)
+        byte[] lvInvSlot3 = hex("320728083080000014"); // refresh=0x08 (slot 3)
+        byte[] lvMulti = hex("32072808302000001432021000"); // [show=0, show=1] YouTube style
+        byte[] lvShowExist = hex("1a01b8");
+        ByteBuffer av1Buf = ByteBuffer.allocate(512);
+        av1Buf.putInt(0x49414f31).putInt(3840).putInt(2160);
+        av1Buf.putInt(lvAv1c.length).put(lvAv1c);
+        sample(av1Buf, 1, lvKey);
+        sample(av1Buf, 2, lvInvSlot1);
+        sample(av1Buf, 3, lvInvSlot2);
+        sample(av1Buf, 4, lvInvSlot3);
+        sample(av1Buf, 5, lvMulti);
+        sample(av1Buf, 6, lvShowExist);
+        av1Buf.flip();
+        int av1Magic = av1Buf.getInt();
+        AvcProtocol av1Stream = new AvcProtocol(
+                new DataInputStream(new ByteArrayInputStream(av1Buf.array(), 4, av1Buf.limit() - 4)),
+                av1Magic, false);
+        submit(av1Stream, 1, lvKey);
+        if (av1Stream.packetRevealed() != 0) throw new AssertionError("visible keyframe modified");
+        submit(av1Stream, 2, concat(lvInvSlot1, hex("1a0198")));
+        if (av1Stream.packetRevealed() != 1 || av1Stream.lastRevealSlot() != 1)
+            throw new AssertionError("slot 1 reveal mismatch");
+        submit(av1Stream, 3, concat(lvInvSlot2, hex("1a01a8")));
+        if (av1Stream.packetRevealed() != 2 || av1Stream.lastRevealSlot() != 2)
+            throw new AssertionError("slot 2 reveal mismatch");
+        submit(av1Stream, 4, concat(lvInvSlot3, hex("1a01b8")));
+        if (av1Stream.packetRevealed() != 3 || av1Stream.lastRevealSlot() != 3)
+            throw new AssertionError("slot 3 reveal mismatch");
+        submit(av1Stream, 5, lvMulti);
+        submit(av1Stream, 6, lvShowExist);
+        if (av1Stream.packetRevealed() != 3)
+            throw new AssertionError("visible/show_existing packets must stay untouched");
+
+        // Edge case: obu_has_size_field == 0 -> upgrade header byte to |= 0x02, insert LEB128 size, append suffix.
+        byte[] noSizeInv = hex("3028083020000014"); // hdr=0x30 (type=6, has_size=0), payload=7 bytes
+        ByteBuffer noSizeBuf = ByteBuffer.allocate(256);
+        noSizeBuf.putInt(0x49414f31).putInt(3840).putInt(2160).putInt(lvAv1c.length).put(lvAv1c);
+        sample(noSizeBuf, 1, noSizeInv);
+        noSizeBuf.flip();
+        int m2 = noSizeBuf.getInt();
+        AvcProtocol noSizeStream = new AvcProtocol(
+                new DataInputStream(new ByteArrayInputStream(noSizeBuf.array(), 4, noSizeBuf.limit() - 4)),
+                m2, false);
+        submit(noSizeStream, 1, concat(lvInvSlot1, hex("1a0198")));
+
+        // Edge case: obu_extension_flag == 1 -> preserve ext byte in 4-byte suffix 1e <ext> 01 98.
+        byte[] extInv = hex("362a0728083020000014"); // hdr=0x36 (type=6, ext=1, has_size=1), ext=0x2a
+        ByteBuffer extBuf = ByteBuffer.allocate(256);
+        extBuf.putInt(0x49414f31).putInt(3840).putInt(2160).putInt(lvAv1c.length).put(lvAv1c);
+        sample(extBuf, 1, extInv);
+        extBuf.flip();
+        int m3 = extBuf.getInt();
+        AvcProtocol extStream = new AvcProtocol(
+                new DataInputStream(new ByteArrayInputStream(extBuf.array(), 4, extBuf.limit() - 4)),
+                m3, false);
+        submit(extStream, 1, concat(extInv, hex("1e2a0198")));
+
+        // Edge case: frame_id_numbers_present_flag == 1 -> encode display_frame_id == current_frame_id.
+        // Build minimal seq header: profile=0, still=0, red=0, timing=0, idd=0, op_cnt=0, idc=0, lvl=0,
+        // fw_bits=0, fh_bits=0, w=0, h=0, fid_present=1, delta_m2=0 (len=2), add_m1=0 (len=1 -> fidLen=3),
+        // skip 7 (0), enable_oh=0, choose_sct=0, force_sct=0.
+        // Bits: 000(3) 0(1) 0(1) 0(1) 0(1) 00000(5) 000000000000(12) 00000(5) 0000(4) 0000(4) 0(1) 0(1)
+        //       1(1@bit39) 0000(4) 000(3) 0000000(7) 0(1) 0(1) 0(1) = 57 bits
+        byte[] fidSeqPayload = new byte[]{0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
+        AvcProtocol.Av1Seq fidSeq = new AvcProtocol.Av1Seq();
+        fidSeq.parse(fidSeqPayload, 0, fidSeqPayload.length);
+        // Frame: ft=1, sf=0, showable=1, er=0, dis_cdf=0, fid=0b101(5), fso=0, prim_ref=000, refresh=0x04(slot 2)
+        // Bits: 0 01 0 1 0 0 101 0 000 0000 0100 -> 0010_1001 0100_0000 0001_0000 -> 29 40 10
+        byte[] fidFrame = hex("3203294010");
+        byte[] fidSuffix = AvcProtocol.av1RevealSuffix(fidFrame, fidFrame.length, fidSeq, new int[4]);
+        // Expected payload: 1 010 101 1 -> 0xab => 1a 01 ab
+        if (!Arrays.equals(fidSuffix, hex("1a01ab"))) {
+            throw new AssertionError("AV1 frame_id reveal mismatch: " + Arrays.toString(fidSuffix));
+        }
+
+        // Edge case: invisible KEY_FRAME (ft=0, show=0) must stay untouched even with full refresh
+        // (0xff), because AV1 permits showing a keyframe via show_existing_frame only once.
+        byte[] invKeyPartial = hex("3203080001");
+        AvcProtocol.Av1Seq lvSeq = new AvcProtocol.Av1Seq();
+        lvSeq.parseObus(lvAv1c, 4, lvAv1c.length - 4);
+        if (AvcProtocol.av1RevealSuffix(invKeyPartial, invKeyPartial.length, lvSeq, new int[4]) != null) {
+            throw new AssertionError("partial-refresh invisible KEY_FRAME must not be revealed");
+        }
+        // Full-refresh hidden KEY_FRAME (ft=0, sf=0, showable=1, oh=16, refresh=0xff):
+        // Bits: 0(sef) 00(ft) 0(sf) 1(showable) 0(er) 0(dis_cdf) 0(fso) 000010000(oh) 11111111(refresh)
+        // Wait: on lvSeq enableOrderHint=1, ohBits=8 (from lvAv1c): 0000_1000 0_1111111 1_0000000 -> 08 08 7f 80
+        // Build via explicit frame header: b0=0x08 (00001000), oh=0x10 (8 bits), refresh=0xff -> 08 10 ff (wait: 16 bits+8=24)
+        byte[] invKeyFull = hex("32030800ff");
+        byte[] invKeyFullSef = hex("1a0188");
+        if (AvcProtocol.av1RevealSuffix(invKeyFull, invKeyFull.length, lvSeq, new int[4]) != null) {
+            throw new AssertionError("full-refresh invisible KEY_FRAME must not be revealed");
+        }
+        ByteBuffer kfBuf = ByteBuffer.allocate(256);
+        kfBuf.putInt(0x49414f31).putInt(3840).putInt(2160).putInt(lvAv1c.length).put(lvAv1c);
+        sample(kfBuf, 1, invKeyFull);
+        sample(kfBuf, 2, invKeyFullSef);
+        kfBuf.flip();
+        int kfMagic = kfBuf.getInt();
+        AvcProtocol kfStream = new AvcProtocol(
+                new DataInputStream(new ByteArrayInputStream(kfBuf.array(), 4, kfBuf.limit() - 4)),
+                kfMagic, false);
+        submit(kfStream, 1, invKeyFull);
+        submit(kfStream, 2, invKeyFullSef);
+        if (kfStream.packetRevealed() != 0)
+            throw new AssertionError("hidden KEY_FRAME + show_existing_frame must pass through untouched");
+
+        // Edge case: showable_frame == 0 on a hidden inter frame must stay untouched.
+        byte[] lvInvUnshowable = Arrays.copyOf(lvInvSlot1, lvInvSlot1.length);
+        lvInvUnshowable[2] = (byte) (lvInvUnshowable[2] & ~0x08);
+        if (AvcProtocol.av1RevealSuffix(lvInvUnshowable, lvInvUnshowable.length, lvSeq, new int[4]) != null) {
+            throw new AssertionError("showable_frame=0 inter frame must not be revealed");
+        }
+        ByteBuffer usBuf = ByteBuffer.allocate(256);
+        usBuf.putInt(0x49414f31).putInt(3840).putInt(2160).putInt(lvAv1c.length).put(lvAv1c);
+        sample(usBuf, 1, lvInvUnshowable);
+        usBuf.flip();
+        int usMagic = usBuf.getInt();
+        AvcProtocol usStream = new AvcProtocol(
+                new DataInputStream(new ByteArrayInputStream(usBuf.array(), 4, usBuf.limit() - 4)),
+                usMagic, false);
+        submit(usStream, 1, lvInvUnshowable);
+        if (usStream.packetRevealed() != 0)
+            throw new AssertionError("showable_frame=0 packet must pass through untouched");
+
+        // Edge case: reduced_still_picture_header == 1 must stay untouched.
+        byte[] redSeqPayload = new byte[]{0x08}; // 000 0 1 ...
+        AvcProtocol.Av1Seq redSeq = new AvcProtocol.Av1Seq();
+        redSeq.parse(redSeqPayload, 0, 1);
+        if (AvcProtocol.av1RevealSuffix(lvInvSlot1, lvInvSlot1.length, redSeq, new int[4]) != null) {
+            throw new AssertionError("reduced_still sequence must not be revealed");
+        }
+
+        // VP9 standalone invisible frame superframe synthesis (VP9 Spec §6.2 & Annex B).
+        // Real Night.Walk.in.Tokyo profile 2 invisible inter frame: b0=0x94, refresh=0x04 (slot 2).
+        // Bits: 10 0 1 0 1 0 0  0 00 00000100 -> 94 02 00 00 (refresh=0x04 shifted by 3 bits: 0_00_00000_100)
+        // Wait: 10(2) 0(pl) 1(ph) 0(sef) 1(ft) 0(sf) 0(er) | 0(intraOnly) 00(resetCtx) 00000100(refresh)
+        // Byte 0: 0x94, Byte 1: 000_00000 = 0x00, Byte 2: 100_00000 = 0x80 -> 94 00 80
+        byte[] vp9Prof2Inv = hex("940080");
+        byte[] vp9Prof0Inv = hex("840020"); // profile 0, refresh=0x01 (slot 0)
+        byte[] vp9Prof3Inv = hex("b20000"); // profile 3: 10110 010 | 0(er) 0(intraOnly) 00(reset) 00000001(refresh=1)...
+        // Exact profile 3: 10(2) 1(pl) 1(ph) 0(res) 0(sef) 1(ft) 0(sf) | 0(er) 0(intraOnly) 00(reset) 0000_1000(refresh=0x08 -> slot 3)
+        // Byte 0: 0xb2, Byte 1: 0000_0000 = 0x00, Byte 2: 1000_0000 = 0x80 -> b2 00 80
+        byte[] vp9Prof3InvFixed = hex("b20080");
+        byte[] vp9Visible = hex("960080");
+        byte[] vp9ShowExist = hex("9a");
+        byte[] vp9Superframe = hex("940080960080d90300000003000000d9");
+        ByteBuffer vp9Buf = ByteBuffer.allocate(512);
+        vp9Buf.putInt(0x49565039).putInt(3840).putInt(2160).putInt(0);
+        sample(vp9Buf, 1, vp9Prof2Inv);
+        sample(vp9Buf, 2, vp9Prof0Inv);
+        sample(vp9Buf, 3, vp9Prof3InvFixed);
+        sample(vp9Buf, 4, vp9Visible);
+        sample(vp9Buf, 5, vp9ShowExist);
+        sample(vp9Buf, 6, vp9Superframe);
+        vp9Buf.flip();
+        int vp9Magic = vp9Buf.getInt();
+        AvcProtocol vp9Stream = new AvcProtocol(
+                new DataInputStream(new ByteArrayInputStream(vp9Buf.array(), 4, vp9Buf.limit() - 4)),
+                vp9Magic, false);
+        submit(vp9Stream, 1, concat(vp9Prof2Inv, hex("9ad90300000001000000d9")));
+        if (vp9Stream.packetRevealed() != 1 || vp9Stream.lastRevealSlot() != 2)
+            throw new AssertionError("VP9 profile 2 slot 2 reveal mismatch");
+        submit(vp9Stream, 2, concat(vp9Prof0Inv, hex("88d90300000001000000d9")));
+        if (vp9Stream.packetRevealed() != 2 || vp9Stream.lastRevealSlot() != 0)
+            throw new AssertionError("VP9 profile 0 slot 0 reveal mismatch");
+        submit(vp9Stream, 3, concat(vp9Prof3InvFixed, hex("b4c0d90300000002000000d9")));
+        if (vp9Stream.packetRevealed() != 3 || vp9Stream.lastRevealSlot() != 3)
+            throw new AssertionError("VP9 profile 3 slot 3 reveal mismatch");
+        submit(vp9Stream, 4, vp9Visible);
+        submit(vp9Stream, 5, vp9ShowExist);
+        submit(vp9Stream, 6, vp9Superframe);
+        if (vp9Stream.packetRevealed() != 3)
+            throw new AssertionError("VP9 visible/show_existing/superframe must stay untouched");
+        // VP9 hidden keyframe requires the 24-bit 0x498342 sync code (Spec §6.2).
+        byte[] vp9KeyValid = hex("80498342");
+        byte[] vp9KeyTrunc = hex("8000");
+        byte[] vp9KeyBadSync = hex("80498343");
+        int[] vp9Slot = new int[1];
+        if (AvcProtocol.vp9RevealSuffix(vp9KeyValid, vp9KeyValid.length, vp9Slot) == null || vp9Slot[0] != 0)
+            throw new AssertionError("valid hidden VP9 keyframe must reveal slot 0");
+        if (AvcProtocol.vp9RevealSuffix(vp9KeyTrunc, vp9KeyTrunc.length, new int[1]) != null)
+            throw new AssertionError("truncated hidden VP9 keyframe must stay untouched");
+        if (AvcProtocol.vp9RevealSuffix(vp9KeyBadSync, vp9KeyBadSync.length, new int[1]) != null)
+            throw new AssertionError("VP9 keyframe with bad sync code must stay untouched");
         System.out.println("AvcProtocol OK");
     }
 }

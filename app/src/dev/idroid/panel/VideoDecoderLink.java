@@ -373,6 +373,7 @@ final class VideoDecoderLink implements Closeable {
         private byte[] pixels;
         private VideoFrames frames;
         private long delivered;
+        private boolean loggedReveal;
         private boolean outputEos, fullRange, semiPlanar, p010;
 
         void run(LocalSocket socket, DataInputStream in, int magic, AerialDecoder aerial)
@@ -441,6 +442,7 @@ final class VideoDecoderLink implements Closeable {
                 frames.close();
                 if (!stream.aerial) codec.release();
                 Log.i(TAG, name + " frames=" + delivered + " submitted=" + stream.submitted()
+                        + (stream.packetRevealed() > 0 ? " revealed=" + stream.packetRevealed() : "")
                         + " direct=" + frames.direct);
             }
             // The guest can open the next session as soon as it reads the EOS reply.
@@ -459,11 +461,18 @@ final class VideoDecoderLink implements Closeable {
                     throw new IOException("No codec input buffer");
             }
             boolean eos = size == 0;
+            long prevRevealed = stream.packetRevealed();
             if (eos) {
                 codec.queueInputBuffer(index, 0, 0, 0, EOS);
             } else {
                 long pts = stream.putSample(codec.getInputBuffer(index));
                 codec.queueInputBuffer(index, 0, size, pts, 0);
+            }
+            if (!loggedReveal && prevRevealed > 0) {
+                loggedReveal = true;
+                Log.i(TAG, (stream.vp9 ? "VP9" : "AV1")
+                        + " synthesized show_existing_frame for standalone invisible packet (sample "
+                        + stream.submitted() + ", slot=" + stream.lastRevealSlot() + ")");
             }
             // 普通请求只短等第一帧，后续取已就绪的输出。EOS 必须排空延迟帧。
             // MediaCodec may allocate its output buffers at the first IDR.
