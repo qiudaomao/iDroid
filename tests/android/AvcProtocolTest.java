@@ -51,9 +51,22 @@ public final class AvcProtocolTest {
         }
     }
 
+    private static int expectedRangeSample(int level, boolean ten, boolean uv, int rangeMode) {
+        if (rangeMode == AvcProtocol.RANGE_COPY) return level;
+        int max = ten ? 1023 : 255;
+        int lo = ten ? 64 : 16;
+        int span = (uv ? 224 : 219) * (ten ? 4 : 1);
+        if (rangeMode == AvcProtocol.RANGE_FULL_TO_VIDEO) {
+            return lo + (int) Math.round(level * span / (double) max);
+        }
+        if (level <= lo) return 0;
+        if (level >= lo + span) return max;
+        return ((level - lo) * max + span / 2) / span;
+    }
+
     // A cropped frame with no trailing padding, separate last Cr samples, a
     // gap between output planes, and all possible input levels in each plane.
-    private static void nativeFrame(boolean ten, boolean full, int pad) {
+    private static void nativeFrame(boolean ten, int rangeMode, int pad) {
         int w = 130, h = 64, step = ten ? 2 : 1, row = w * step;
         int ry = row + pad, ru = row + 2 * pad, rv = row + 3 * pad;
         int offset = row * h + 32, end = offset + row * h / 2;
@@ -76,24 +89,25 @@ public final class AvcProtocolTest {
                 int pos = r * (!uv ? ry : last ? rv : ru) + (last ? x - 1 : x) * step;
                 plane.put(pos, (byte) input);
                 if (ten) plane.put(pos + 1, (byte) (input >> 8));
-                int range = (uv ? 224 : 219) * (ten ? 4 : 1);
-                int scaled = (ten ? 64 : 16) + (int) Math.round(level * range / (double) max);
-                int value = !full ? input : ten ? scaled << 6 : scaled;
+                int scaled = expectedRangeSample(level, ten, uv, rangeMode);
+                int value = rangeMode == AvcProtocol.RANGE_COPY ? input : ten ? scaled << 6 : scaled;
                 int out = (uv ? offset : 0) + r * row + x * step;
                 expected[out] = (byte) value;
                 if (ten) expected[out + 1] = (byte) (value >> 8);
             }
         }
-        if (!AvcProtocol.packNative(dst, offset, y, ry, u, ru, v, rv, w, h, ten, full))
-            throw new AssertionError("native pack rejected valid input");
+        if (!AvcProtocol.packNativeRange(dst, offset, y, ry, u, ru, v, rv, w, h, ten, rangeMode))
+            throw new AssertionError("native pack rejected valid input mode=" + rangeMode);
         for (int i = 0; i < expected.length; i++)
-            if (expected[i] != dst.get(i)) throw new AssertionError("packed byte " + i);
+            if (expected[i] != dst.get(i)) throw new AssertionError("packed byte " + i + " mode=" + rangeMode);
         for (ByteBuffer b : new ByteBuffer[]{dst, y, u, v}) {
             b.limit(b.capacity() - (b == dst ? 2 : 1));
-            if (AvcProtocol.packNative(dst.slice(), offset, y.slice(), ry, u.slice(), ru, v.slice(), rv,
-                    w, h, ten, full)) throw new AssertionError("accepted short plane");
+            if (AvcProtocol.packNativeRange(dst.slice(), offset, y.slice(), ry, u.slice(), ru, v.slice(), rv,
+                    w, h, ten, rangeMode)) throw new AssertionError("accepted short plane");
             b.clear();
         }
+        if (AvcProtocol.packNativeRange(dst, offset, y, ry, u, ru, v, rv, w, h, ten, 3))
+            throw new AssertionError("accepted invalid range mode");
     }
 
     private static void videoRange() throws IOException {
@@ -115,6 +129,44 @@ public final class AvcProtocolTest {
             long expected = 16 + Math.round((original[i] & 255) * span / 255.0);
             if ((pixels[i] & 255) != expected) throw new AssertionError("420v level at " + i);
         }
+        if (AvcProtocol.rangeConversion(false, AvcProtocol.COLOR_RANGE_UNKNOWN) != AvcProtocol.RANGE_COPY
+                || AvcProtocol.rangeConversion(false, AvcProtocol.COLOR_RANGE_LIMITED) != AvcProtocol.RANGE_COPY
+                || AvcProtocol.rangeConversion(false, AvcProtocol.COLOR_RANGE_FULL) != AvcProtocol.RANGE_FULL_TO_VIDEO
+                || AvcProtocol.rangeConversion(true, AvcProtocol.COLOR_RANGE_UNKNOWN) != AvcProtocol.RANGE_COPY
+                || AvcProtocol.rangeConversion(true, AvcProtocol.COLOR_RANGE_FULL) != AvcProtocol.RANGE_COPY
+                || AvcProtocol.rangeConversion(true, AvcProtocol.COLOR_RANGE_LIMITED) != AvcProtocol.RANGE_VIDEO_TO_FULL)
+            throw new AssertionError("rangeConversion matrix");
+        byte[] lim8 = original.clone();
+        stream.convertRange(lim8, AvcProtocol.RANGE_VIDEO_TO_FULL);
+        for (int i = 0; i < lim8.length; i++) {
+            int expected = expectedRangeSample(original[i] & 255, false, i >= chroma, AvcProtocol.RANGE_VIDEO_TO_FULL);
+            if ((lim8[i] & 255) != expected) throw new AssertionError("420f level at " + i);
+        }
+        if ((lim8[16] & 255) != 0 || (lim8[235] & 255) != 255 || (lim8[0] & 255) != 0 || (lim8[255] & 255) != 255
+                || (lim8[chroma + 2 * 128] & 255) != 128 || (lim8[chroma + 2 * 240] & 255) != 255)
+            throw new AssertionError("420f anchors");
+        AvcProtocol stream10 = open(hevc(SPS10));
+        int luma10 = stream10.width * stream10.height;
+        byte[] lim10 = new byte[luma10 * 3];
+        ByteBuffer w10 = ByteBuffer.wrap(lim10).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < luma10; i++) w10.putShort(2 * i, (short) ((i & 1023) << 6));
+        for (int i = 0; i < luma10 / 2; i++) w10.putShort(2 * luma10 + 2 * i, (short) ((i & 1023) << 6));
+        stream10.convertRange(lim10, AvcProtocol.RANGE_VIDEO_TO_FULL);
+        for (int i = 0; i < luma10; i++) {
+            int got = (w10.getShort(2 * i) & 0xffff) >> 6;
+            int exp = expectedRangeSample(i & 1023, true, false, AvcProtocol.RANGE_VIDEO_TO_FULL);
+            if (got != exp) throw new AssertionError("xf20 luma at " + i);
+        }
+        for (int i = 0; i < luma10 / 2; i++) {
+            int got = (w10.getShort(2 * luma10 + 2 * i) & 0xffff) >> 6;
+            int exp = expectedRangeSample(i & 1023, true, true, AvcProtocol.RANGE_VIDEO_TO_FULL);
+            if (got != exp) throw new AssertionError("xf20 chroma at " + i);
+        }
+        if (((w10.getShort(2 * 64) & 0xffff) >> 6) != 0
+                || ((w10.getShort(2 * 940) & 0xffff) >> 6) != 1023
+                || ((w10.getShort(2 * luma10 + 2 * 512) & 0xffff) >> 6) != 512
+                || ((w10.getShort(2 * luma10 + 2 * 960) & 0xffff) >> 6) != 1023)
+            throw new AssertionError("xf20 anchors");
     }
 
     // x265 testsrc2 at 322x194: coded dimensions include a conformance window.
@@ -176,10 +228,68 @@ public final class AvcProtocolTest {
                 () -> AvcProtocol.encoderParameterSets(ByteBuffer.wrap(large), b));
     }
 
-    private static ByteBuffer hevc(String sps) {
-        ByteBuffer data = ByteBuffer.allocate(1024).putInt(0x49485631).putInt(322).putInt(194);
+    private static ByteBuffer hevcSized(int magic, int w, int h, String sps) {
+        ByteBuffer data = ByteBuffer.allocate(1024).putInt(magic).putInt(w).putInt(h);
         for (String nal : new String[]{"40010c", sps, "4401c172b46240"}) data.putInt(nal.length() / 2).put(hex(nal));
         return data;
+    }
+
+    private static void appendUe(StringBuilder bits, int value) {
+        int code = value + 1;
+        int len = 31 - Integer.numberOfLeadingZeros(code);
+        for (int i = 0; i < len; i++) bits.append('0');
+        for (int i = len; i >= 0; i--) bits.append(((code >> i) & 1) != 0 ? '1' : '0');
+    }
+
+    private static String buildMinimalHevcSps10(int w, int h, boolean fullRange) {
+        StringBuilder bits = new StringBuilder();
+        bits.append("00000000"); // vps=0, max_sub_layers=0, nesting=0
+        for (int i = 0; i < 12; i++) bits.append("00000000"); // profile_tier_level (96 bits)
+        appendUe(bits, 0); // sps_seq_parameter_set_id
+        appendUe(bits, 1); // chroma_format_idc = 4:2:0
+        appendUe(bits, w);
+        appendUe(bits, h);
+        bits.append('0'); // conformance_window_flag = 0
+        appendUe(bits, 2); // bit_depth_luma_minus8 = 2 (10-bit)
+        appendUe(bits, 2); // bit_depth_chroma_minus8 = 2 (10-bit)
+        appendUe(bits, 4); // log2_max_pic_order_cnt_lsb_minus4
+        bits.append('0'); // sps_sub_layer_ordering_info_present_flag
+        appendUe(bits, 1); appendUe(bits, 0); appendUe(bits, 0);
+        for (int i = 0; i < 6; i++) appendUe(bits, 0);
+        bits.append('0'); // scaling_list_enabled_flag
+        bits.append("00"); // amp, sao
+        bits.append('0'); // pcm_enabled_flag
+        appendUe(bits, 0); // num_short_term_ref_pic_sets
+        bits.append('0'); // long_term_ref_pics_present_flag
+        bits.append("00"); // temporal_mvp, strong_intra_smoothing
+        bits.append('1'); // vui_parameters_present_flag
+        bits.append('0'); // aspect_ratio_info_present_flag
+        bits.append('0'); // overscan_info_present_flag
+        bits.append('1'); // video_signal_type_present_flag
+        bits.append("101"); // video_format = 5 (unspecified)
+        bits.append(fullRange ? '1' : '0'); // video_full_range_flag
+        bits.append('0'); // colour_description_present_flag
+        bits.append('1'); // rbsp trailing stop bit
+        while (bits.length() % 8 != 0) bits.append('0');
+        byte[] rbsp = new byte[bits.length() / 8];
+        for (int i = 0; i < rbsp.length; i++)
+            rbsp[i] = (byte) Integer.parseInt(bits.substring(i * 8, i * 8 + 8), 2);
+        StringBuilder hex = new StringBuilder("4201");
+        int zeros = 0;
+        for (byte b : rbsp) {
+            int v = b & 255;
+            if (zeros == 2 && v <= 3) {
+                hex.append("03");
+                zeros = 0;
+            }
+            hex.append(String.format("%02x", v));
+            zeros = v == 0 ? zeros + 1 : 0;
+        }
+        return hex.toString();
+    }
+
+    private static ByteBuffer hevc(String sps) {
+        return hevcSized(0x49485631, 322, 194, sps);
     }
 
     private static void hevc() throws IOException {
@@ -188,8 +298,27 @@ public final class AvcProtocolTest {
         sample(data, 1, idr);
         AvcProtocol stream = open(data.putInt(0));
         byte[] config = hex("0000000140010c00000001" + SPS8 + "000000014401c172b46240");
-        if (!stream.hevc || stream.tenBit || !stream.csd0.equals(ByteBuffer.wrap(config)))
+        if (!stream.hevc || stream.tenBit || stream.keepFullRange
+                || !stream.csd0.equals(ByteBuffer.wrap(config)))
             throw new AssertionError("HEVC Main configuration");
+        AvcProtocol limitedWithFlag = open(hevc(SPS10).putInt(0, 0x49485631 | AvcProtocol.FULL_RANGE_FLAG));
+        if (!limitedWithFlag.tenBit || limitedWithFlag.keepFullRange)
+            throw new AssertionError("limited-range HEVC SPS flagged as full range");
+        String fullSps = buildMinimalHevcSps10(320, 192, true);
+        String limSps = buildMinimalHevcSps10(320, 192, false);
+        AvcProtocol fullStream = open(hevcSized(0x49485631 | AvcProtocol.FULL_RANGE_FLAG, 320, 192, fullSps));
+        if (!fullStream.tenBit || !fullStream.keepFullRange)
+            throw new AssertionError("full-range HEVC VUI not detected");
+        AvcProtocol legacyGuest = open(hevcSized(0x49485631, 320, 192, fullSps));
+        if (!legacyGuest.tenBit || legacyGuest.keepFullRange)
+            throw new AssertionError("full range enabled without guest capability bit");
+        AvcProtocol limStream = open(hevcSized(0x49485631 | AvcProtocol.FULL_RANGE_FLAG, 320, 192, limSps));
+        if (!limStream.tenBit || limStream.keepFullRange)
+            throw new AssertionError("limited-range VUI flagged as full range");
+        reject("full-range flag on AVC", IOException.class,
+                () -> open(header().putInt(0, 0x49415631 | AvcProtocol.FULL_RANGE_FLAG)));
+        reject("full-range flag on Aerial", IOException.class,
+                () -> open(hevcSized(0x49485632 | AvcProtocol.FULL_RANGE_FLAG, 320, 192, fullSps), true));
         submit(stream, 1, idr);
         if (stream.readSample() != 0 || stream.takeTag(1000) != 1) throw new AssertionError("HEVC EOS");
         stream.checkReply(true, false);
@@ -483,8 +612,9 @@ public final class AvcProtocolTest {
         if (args.length == 1) {
             System.load(args[0]);
             for (boolean ten : new boolean[]{false, true})
-                for (boolean full : new boolean[]{false, true})
-                    for (int pad : new int[]{0, 7}) nativeFrame(ten, full, pad);
+                for (int mode : new int[]{AvcProtocol.RANGE_COPY, AvcProtocol.RANGE_FULL_TO_VIDEO,
+                        AvcProtocol.RANGE_VIDEO_TO_FULL})
+                    for (int pad : new int[]{0, 7}) nativeFrame(ten, mode, pad);
         }
         hevc();
         hevcReplies();

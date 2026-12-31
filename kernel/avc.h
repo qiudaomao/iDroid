@@ -9,10 +9,30 @@ namespace idroid::avc {
 // Bit 5 was the unfenced surface protocol. Reject it on mixed-version boots.
 inline constexpr unsigned kAvc = 1, kHevc = 2, kAerial = 4, kVp9 = 8, kAv1 = 16, kSurfaces = 64;
 inline constexpr unsigned kVideo = kAvc | kHevc | kVp9 | kAv1;
+inline constexpr uint32_t kFullRangeProbe = 0x49484630u;  // IHF0
+inline constexpr uint32_t kFullRangeFlag = 0x00800000u;
+inline constexpr uint32_t k420v = 0x34323076u, k420f = 0x34323066u;
+inline constexpr uint32_t kX420 = 0x78343230u, kXf20 = 0x78663230u;
 // Reject the old unqualified acknowledgement (1) on a mixed-version reattach.
 constexpr bool admitted(uint8_t reply, unsigned codec) {
   return (codec & kVideo) && (reply & ~(kVideo | kAerial | kSurfaces)) == 0x80 &&
          (reply & codec) == codec;
+}
+constexpr uint32_t header_magic(unsigned codec, bool aerial, bool surfaces, bool full_range) {
+  uint32_t magic = aerial ? 0x49485632u : codec == kHevc ? 0x49485631u : codec == kVp9 ? 0x49565039u
+                   : codec == kAv1 ? 0x49414f31u : 0x49415631u;
+  if (surfaces) magic |= 0x80000000u;
+  if (codec == kHevc && !aerial && full_range) magic |= kFullRangeFlag;
+  return magic;
+}
+constexpr bool valid_status(unsigned codec, bool full_range, uint32_t status) {
+  if (status == 0) return true;
+  if (status == 10) return codec != kAvc;
+  if (status == 1 || status == 11) return codec == kHevc && full_range;
+  return false;
+}
+constexpr uint32_t pixel_format_for_status(uint32_t status) {
+  return status == 11 ? kXf20 : status == 10 ? kX420 : status == 1 ? k420f : k420v;
 }
 inline unsigned requested = 0;
 inline std::atomic<unsigned> registered{0};

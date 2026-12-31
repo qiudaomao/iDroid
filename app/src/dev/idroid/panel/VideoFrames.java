@@ -118,13 +118,13 @@ final class VideoFrames implements Closeable {
     // acknowledgement only after both planes have been written.
     void write(DataOutputStream out, int tag, ByteBuffer y, ByteBuffer uv, ByteBuffer cr)
             throws IOException, ErrnoException {
-        write(out, tag, y, uv, cr, null, false);
+        write(out, tag, y, uv, cr, null, AvcProtocol.RANGE_COPY);
     }
 
     // Raw decoder planes need packing or a range conversion. The destination
     // and any fence belong to this layer, just as for the Aerial scaler.
     void write(DataOutputStream out, int tag, ByteBuffer y, ByteBuffer uv, ByteBuffer cr,
-               Image.Plane[] raw, boolean fullRange) throws IOException, ErrnoException {
+               Image.Plane[] raw, int rangeMode) throws IOException, ErrnoException {
         out.writeInt(tag);
         int mode = stream.surfaces ? input.readUnsignedByte() : 0;
         FileDescriptor[] fds = stream.surfaces ? peer.getAncillaryFileDescriptors() : null;
@@ -158,10 +158,10 @@ final class VideoFrames implements Closeable {
                 }
                 if (raw == null) {
                     scale(dst, y, uv, cr);
-                } else if (!AvcProtocol.packNative(dst, inPlace ? offset : luma,
+                } else if (!AvcProtocol.packNativeRange(dst, inPlace ? offset : luma,
                         y.slice(), raw[0].getRowStride(), uv.slice(), raw[1].getRowStride(),
                         cr.slice(), raw[2].getRowStride(), width, height,
-                        stream.tenBit && !stream.aerial, fullRange)) {
+                        stream.tenBit && !stream.aerial, rangeMode)) {
                     throw new IOException("Invalid decoder planes");
                 }
                 if (!inPlace) {

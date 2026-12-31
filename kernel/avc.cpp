@@ -23,11 +23,10 @@ struct Video;
 void log_line(const char* msg, Size len);
 constexpr int kBadData = -12909, kUnsupported = -12910, kFailed = -12911, kEintr = 4;  // Darwin EINTR
 constexpr int kRetry = 1;  // idle peer closed before emitting; caller may reconnect once
-constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64, k420v = 0x34323076;
+constexpr unsigned kMaxBytes = 4 * 1024 * 1024, kCapacity = 64;
 constexpr unsigned kDoNotOutput = 2, kAsynchronous = 1, kDropped = 2;
 
 using Factory = int (*)(unsigned, Ref, Ref*);
-constexpr unsigned kX420 = 0x78343230;  // 10-bit video-range bi-planar YCbCr
 constexpr bool packet_codec(unsigned codec) { return codec == kVp9 || codec == kAv1; }
 
 template <class F>
@@ -299,15 +298,26 @@ struct Video {
     width = dim.width;
     height = dim.height;
     bool aerial = codec == kHevc && active.aerial;
-    unsigned magic = aerial ? 0x49485632 : codec == kHevc ? 0x49485631 : codec == kVp9 ? 0x49565039
-                     : codec == kAv1 ? 0x49414f31 : 0x49415631;
+    bool full_range = false;
+    bool keep_video_range = pixelFormat == k420v || pixelFormat == kX420;
+    if (codec == kHevc && !aerial && !keep_video_range) {
+      // Probe listener support for the full-range HEVC extension before sending 0x00800000;
+      // an older listener rejects IHF0 and closes the socket, so reconnect on legacy IHV1.
+      uint8_t ack = 0;
+      if (put(kFullRangeProbe) && readAll(&ack, 1) && ack == 1) {
+        full_range = true;
+      } else {
+        close();
+        if (cancelled() || !reconnect()) return false;
+      }
+    }
     surfaces = active.surfaces && api.CVPixelBufferGetIOSurface && api.IOSurfaceGetID && api.ioctl;
-    if (surfaces) magic |= 0x80000000u;
+    unsigned magic = header_magic(codec, aerial, surfaces, full_range);
     if (!put(magic) || !put(width) || !put(height)) return false;
     if (aerial && (!put(active.panel_width) || !put(active.panel_height))) return false;
     if (!(packet_codec(codec) ? sendRecord() : sendParameters())) return false;
     uint32_t status;
-    if (!get(status) || (status != 0 && !(codec != kAvc && status == 10))) return false;
+    if (!get(status) || !valid_status(codec, full_range, status)) return false;
     if (aerial) {
       uint32_t limit, w, h;
       if (status != 0 || !get(limit) || !limit || limit > 7 || (temporalLimit && temporalLimit != limit) ||
@@ -318,11 +328,11 @@ struct Video {
       width = w;
       height = h;
     }
-    // 重建会话时不能改变既有像素池的位深。P010 与 x420 的有效位均在高 10 位。
-    unsigned next = status == 10 ? kX420 : k420v;
+    // 重建会话时不能改变既有像素池的位深与色域范围。P010 与 x420/xf20 的有效位均在高 10 位。
+    unsigned next = pixel_format_for_status(status);
     if (pixelFormat && pixelFormat != next) return false;
     pixelFormat = next;
-    rowBytes = width * (pixelFormat == kX420 ? 2 : 1);
+    rowBytes = width * (pixelFormat == kX420 || pixelFormat == kXf20 ? 2 : 1);
     if (!scratch) scratch = static_cast<uint8_t*>(api.malloc(rowBytes * kChunkRows));
     return scratch != nullptr;
   }

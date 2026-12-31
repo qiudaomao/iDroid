@@ -239,15 +239,22 @@ survive losing its Android codec.
   asks the listener to check the open movie and reserve a decoder. A
   one-byte reply of 1 permits IHV2. Any other result leaves the guest
   factory in charge. Ordinary clients send their header immediately,
-  without scanning open files or starting a second decoder.
+  without scanning open files or starting a second decoder, except non-Aerial
+  HEVC sessions: when not preserving an already-established video-range pool
+  (`420v` or `x420`), they first send `IHF0` (`0x49484630`) to probe full-range
+  support. A one-byte reply of `1` enables header bit `0x00800000` (HEVC-only;
+  rejected on AVC, VP9, AV1, and Aerial). If an older listener closes the
+  connection on `IHF0`, the client reconnects and sends plain `IHV1`.
   Subsequent wire integers are big-endian 32-bit words.
   The header gives magic, width, height and length-prefixed parameter sets.
   IAV1 carries SPS/PPS for AVC. IHV1 carries VPS/SPS/PPS for HEVC. Optional
   prefix and suffix SEI entries in hvcC are skipped. IHV2 adds the panel
   dimensions before the HEVC parameter sets. IVP9 and IAO1 carry a single
-  optional vpcC or av1C record. The decoder replies with 0 for NV12 or
-  10 for P010. IHV2 also returns the highest accepted temporal ID plus
-  one and the output dimensions. Each request sends size, tag and Annex B
+  optional vpcC or av1C record. The decoder replies with `0` for `420v` (8-bit
+  video range), `1` for `420f` (8-bit full range), `10` for `x420` (10-bit
+  video range), or `11` for `xf20` (10-bit full range). `1` and `11` are only
+  valid when HEVC header bit `0x00800000` was negotiated. IHV2 also returns the
+  highest accepted temporal ID plus one and the output dimensions. Each request sends size, tag and Annex B
   bytes for AVC/HEVC or the original packet for VP9/AV1.
   Zero size drains the decoder. Each reply has zero or more
   tagged pictures and a zero terminator. Tags tie reordered output to the
@@ -262,8 +269,9 @@ survive losing its Android codec.
   close before returning the locked buffer to the guest.
   Mode 2 discards a decoded reference that needs no output buffer.
 * Fixed, even dimensions, 4:2:0, one set of parameters and four-byte NAL
-  lengths for AVC/HEVC. Eight-bit output uses the guest's 420v pool,
-  ten-bit output uses x420. The link supports an initial preview drain
+  lengths for AVC/HEVC. Eight-bit output uses the guest's `420v` pool (or
+  `420f` when full-range HEVC is negotiated via `IHF0`), and ten-bit output
+  uses `x420` (or `xf20` when full-range HEVC is negotiated). The link supports an initial preview drain
   and a fresh IDR, HEVC CRA or VP9/AV1 sync sample after a seek. When restarting on a CRA, the
   decoder skips RASL pictures that may need earlier references. During
   continuous playback it preserves those pictures. The link does not retain

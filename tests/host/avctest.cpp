@@ -97,6 +97,30 @@ void test_targets() {
         "macOS target provides create_session hook");
 }
 
+void test_full_range_negotiation() {
+  check(header_magic(kHevc, false, false, true) == (0x49485631u | kFullRangeFlag),
+        "HEVC full-range sets bit 23");
+  check(header_magic(kHevc, false, true, true) == (0x49485631u | 0x80000000u | kFullRangeFlag),
+        "HEVC full-range combines with surfaces bit");
+  check(header_magic(kHevc, true, false, true) == 0x49485632u,
+        "Aerial HEVC never sets full-range flag");
+  check(header_magic(kAvc, false, false, true) == 0x49415631u,
+        "AVC never sets full-range flag");
+  check(header_magic(kVp9, false, false, true) == 0x49565039u,
+        "VP9 never sets full-range flag");
+  check(header_magic(kAv1, false, false, true) == 0x49414f31u,
+        "AV1 never sets full-range flag");
+  check(valid_status(kHevc, true, 1) && valid_status(kHevc, true, 11),
+        "HEVC full-range accepts status 1 and 11");
+  check(!valid_status(kHevc, false, 1) && !valid_status(kHevc, false, 11),
+        "HEVC without probe rejects status 1 and 11");
+  check(!valid_status(kAvc, true, 1) && !valid_status(kAvc, true, 10) && !valid_status(kAvc, true, 11),
+        "AVC rejects status 1, 10, 11");
+  check(pixel_format_for_status(0) == k420v && pixel_format_for_status(1) == k420f &&
+            pixel_format_for_status(10) == kX420 && pixel_format_for_status(11) == kXf20,
+        "status maps to expected CVPixelBuffer fourcc");
+}
+
 }  // namespace
 
 int main() {
@@ -104,6 +128,7 @@ int main() {
   test_device_codec();
   test_mac_codecs_and_is_service();
   test_targets();
+  test_full_range_negotiation();
   if (g_failures) {
     fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

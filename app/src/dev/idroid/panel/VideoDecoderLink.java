@@ -202,6 +202,10 @@ final class VideoDecoderLink implements Closeable {
             if ((available & ~AvcProtocol.SURFACES) == 0x80) return;
             DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
             int magic = in.readInt();
+            if (magic == AvcProtocol.FULL_RANGE_PROBE) {
+                socket.getOutputStream().write(1);
+                magic = in.readInt();
+            }
             if (magic != AvcProtocol.AERIAL_REQUEST) {
                 new Session().run(socket, in, magic, null);
                 return;
@@ -386,7 +390,8 @@ final class VideoDecoderLink implements Closeable {
         private byte[] pixels;
         private VideoFrames frames;
         private long delivered;
-        private boolean outputEos, fullRange, semiPlanar, p010;
+        private int decoderRange = AvcProtocol.COLOR_RANGE_UNKNOWN;
+        private boolean outputEos, semiPlanar, p010;
 
         void run(LocalSocket socket, DataInputStream in, int magic, AerialDecoder aerial)
                 throws IOException, ErrnoException {
@@ -423,8 +428,8 @@ final class VideoDecoderLink implements Closeable {
                 if (!p010) packer = new CameraYuv(stream.width, stream.height, 0);
                 int layers = stream.aerial ? aerial.configure(stream) : 0;
                 Log.i(TAG, name + " decoder=" + codec.getName() + " output=" + frames.width + "x" + frames.height
-                        + " decodeOrder=" + decodeOrder);
-                out.writeInt(p010 ? 10 : 0);
+                        + " decodeOrder=" + decodeOrder + " keepFull=" + stream.keepFullRange);
+                out.writeInt(p010 ? (stream.keepFullRange ? 11 : 10) : (stream.keepFullRange ? 1 : 0));
                 if (stream.aerial) {
                     out.writeInt(layers);
                     out.writeInt(frames.width);
@@ -514,8 +519,14 @@ final class VideoDecoderLink implements Closeable {
             int index = codec.dequeueOutputBuffer(info, waitUs);
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 MediaFormat format = codec.getOutputFormat();
-                fullRange = format.containsKey(MediaFormat.KEY_COLOR_RANGE)
-                        && format.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL;
+                if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                    int cr = format.getInteger(MediaFormat.KEY_COLOR_RANGE);
+                    decoderRange = cr == MediaFormat.COLOR_RANGE_FULL ? AvcProtocol.COLOR_RANGE_FULL
+                            : cr == MediaFormat.COLOR_RANGE_LIMITED ? AvcProtocol.COLOR_RANGE_LIMITED
+                            : AvcProtocol.COLOR_RANGE_UNKNOWN;
+                } else {
+                    decoderRange = AvcProtocol.COLOR_RANGE_UNKNOWN;
+                }
                 if (!p010 && format.containsKey(MediaFormat.KEY_COLOR_FORMAT))
                     semiPlanar = isSemiPlanar(format);
                 return true;
@@ -523,12 +534,13 @@ final class VideoDecoderLink implements Closeable {
             if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER;
             outputEos = (info.flags & EOS) != 0;
             int tag;
+            int rangeMode = AvcProtocol.rangeConversion(stream.keepFullRange, decoderRange);
             try {
                 if (info.size == 0 || (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) return true;
                 if (stream.aerial && info.presentationTimeUs == 0) return true;
                 tag = stream.takeTag(info.presentationTimeUs);
                 try (Image image = codec.getOutputImage(index)) {
-                    if (sendOrPack(out, tag, image)) {
+                    if (sendOrPack(out, tag, image, rangeMode)) {
                         delivered++;
                         return true;
                     }
@@ -536,7 +548,7 @@ final class VideoDecoderLink implements Closeable {
             } finally {
                 codec.releaseOutputBuffer(index, false);
             }
-            stream.toVideoRange(pixels, fullRange);
+            stream.convertRange(pixels, rangeMode);
             int luma = stream.width * stream.height * (p010 ? 2 : 1);
             frames.write(out, tag, ByteBuffer.wrap(pixels, 0, luma),
                     ByteBuffer.wrap(pixels, luma, luma / 2), null);
@@ -544,7 +556,8 @@ final class VideoDecoderLink implements Closeable {
             return true;
         }
 
-        private boolean sendOrPack(DataOutputStream out, int tag, Image image) throws IOException, ErrnoException {
+        private boolean sendOrPack(DataOutputStream out, int tag, Image image, int rangeMode)
+                throws IOException, ErrnoException {
             int expected = p010 ? ImageFormat.YCBCR_P010 : ImageFormat.YUV_420_888;
             if (image == null || image.getFormat() != expected) {
                 if (p010) Log.w(TAG, "Decoder did not return readable P010");
@@ -564,7 +577,7 @@ final class VideoDecoderLink implements Closeable {
                 if (p[0].getPixelStride() != 2 || p[1].getPixelStride() != 4 || p[2].getPixelStride() != 4)
                     throw new IOException("Bad P010 pixel strides");
                 if (nativePlanes) {
-                    frames.write(out, tag, y, u, v, p, fullRange);
+                    frames.write(out, tag, y, u, v, p, rangeMode);
                     return true;
                 }
                 if (pixels == null) pixels = new byte[stream.width * stream.height * 3];
@@ -574,11 +587,11 @@ final class VideoDecoderLink implements Closeable {
             boolean nv12 = semiPlanar && p[0].getPixelStride() == 1
                     && CameraYuv.isInterleavedNv12(u, p[1].getRowStride(), p[1].getPixelStride(),
                             v, p[2].getRowStride(), p[2].getPixelStride(), stream.width, stream.height, DisplayLink.LOADED);
-            // Send tight, video-range NV12 directly before releasing the Image.
+            // Send tight, matching-range NV12 directly before releasing the Image.
             // The Cb view can end one byte before the last interleaved Cr.
             int row = stream.width, luma = row * stream.height, chroma = luma / 2;
-            if (nv12 && !fullRange && p[0].getRowStride() == row && p[1].getRowStride() == row
-                    && p[2].getRowStride() == row && y.remaining() >= luma
+            if (nv12 && rangeMode == AvcProtocol.RANGE_COPY && p[0].getRowStride() == row
+                    && p[1].getRowStride() == row && p[2].getRowStride() == row && y.remaining() >= luma
                     && u.remaining() >= chroma - 1 && v.remaining() >= chroma - 1) {
                 y.limit(y.position() + luma);
                 u.limit(u.position() + chroma - 1);
@@ -587,7 +600,7 @@ final class VideoDecoderLink implements Closeable {
                 return true;
             }
             if (nv12 && nativePlanes) {
-                frames.write(out, tag, y, u, v, p, fullRange);
+                frames.write(out, tag, y, u, v, p, rangeMode);
                 return true;
             }
             if (pixels == null) pixels = new byte[luma + chroma];

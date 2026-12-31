@@ -55,34 +55,67 @@ static void scale(uint8_t* dst, const uint8_t* src, int w, int h, int uv) {
   }
 }
 
-// Convert full range to 420v/x420 with the same integer rounding as AvcProtocol.
-// The spans are constant at each call site so clang can vectorize the loops.
+// Convert between full range and video range (420v/x420) with exact integer rounding
+// matching AvcProtocol. range_mode: 0 = copy, 1 = full->video, 2 = video->full.
+static inline uint16_t video_to_full10(uint16_t input, int chroma) {
+  const unsigned span = chroma ? 896u : 876u;
+  const unsigned half = chroma ? 448u : 438u;
+  unsigned v = input >> 6;
+  if (v <= 64u) return 0;
+  if (v >= 64u + span) return (uint16_t)(1023u << 6);
+  return (uint16_t)((((v - 64u) * 1023u + half) / span) << 6);
+}
+
+static inline uint8_t video_to_full8(uint8_t input, int chroma) {
+  const unsigned span = chroma ? 224u : 219u;
+  const unsigned half = chroma ? 112u : 109u;
+  unsigned v = input;
+  if (v <= 16u) return 0;
+  if (v >= 16u + span) return 255u;
+  return (uint8_t)(((v - 16u) * 255u + half) / span);
+}
+
 static inline void video_row(uint8_t* dst, const uint8_t* src, size_t bytes,
-    int ten, int full, int chroma) {
-  if (!full) {
+    int ten, int range_mode, int chroma) {
+  if (range_mode == 0) {
     memcpy(dst, src, bytes);
-  } else if (ten) {
-    const unsigned span = chroma ? 896 : 876;
-    for (size_t i = 0; i < bytes; i += 2) {
-      uint16_t input, output;
-      memcpy(&input, src + i, 2);
-      output = (uint16_t)((64 + ((input >> 6) * span + 511) / 1023) << 6);
-      memcpy(dst + i, &output, 2);
+  } else if (range_mode == 1) {
+    if (ten) {
+      const unsigned span = chroma ? 896u : 876u;
+      for (size_t i = 0; i < bytes; i += 2) {
+        uint16_t input, output;
+        memcpy(&input, src + i, 2);
+        output = (uint16_t)((64u + ((input >> 6) * span + 511u) / 1023u) << 6);
+        memcpy(dst + i, &output, 2);
+      }
+    } else {
+      const unsigned span = chroma ? 224u : 219u;
+      for (size_t i = 0; i < bytes; i++)
+        dst[i] = (uint8_t)(16u + (src[i] * span + 127u) / 255u);
     }
   } else {
-    const unsigned span = chroma ? 224 : 219;
-    for (size_t i = 0; i < bytes; i++)
-      dst[i] = (uint8_t)(16 + (src[i] * span + 127) / 255);
+    if (ten) {
+      for (size_t i = 0; i < bytes; i += 2) {
+        uint16_t input, output;
+        memcpy(&input, src + i, 2);
+        output = video_to_full10(input, chroma);
+        memcpy(dst + i, &output, 2);
+      }
+    } else {
+      for (size_t i = 0; i < bytes; i++)
+        dst[i] = video_to_full8(src[i], chroma);
+    }
   }
 }
 
 // The caller passes slices starting at the crop. Only the final Cr sample in
 // each row needs its own view, since the Cb buffer can end before that sample.
-JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_AvcProtocol_packNative(JNIEnv* env, jclass type,
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_AvcProtocol_packNativeRange(JNIEnv* env, jclass type,
     jobject dst, jint offset, jobject y, jint ry, jobject u, jint ru, jobject v, jint rv,
-    jint w, jint h, jboolean ten, jboolean full) {
+    jint w, jint h, jboolean ten, jint rangeMode) {
   (void)type;
-  if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || ((w | h) & 1)) return JNI_FALSE;
+  if (rangeMode < 0 || rangeMode > 2 || w <= 0 || h <= 0 || w > 4096 || h > 4096 || ((w | h) & 1))
+    return JNI_FALSE;
   const int unit = ten ? 2 : 1, row = w * unit, size = row * h;
   if (ry < row || ru < row || rv < row || offset < size ||
       (*env)->GetDirectBufferCapacity(env, dst) < (jlong)offset + size / 2 ||
@@ -96,18 +129,25 @@ JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_AvcProtocol_packNative(JNIEnv* 
   const uint8_t* pv = (*env)->GetDirectBufferAddress(env, v);
   if (!out || !py || !pu || !pv) return JNI_FALSE;
   if (ry == row) {
-    video_row(out, py, size, ten, full, 0);
+    video_row(out, py, size, ten, rangeMode, 0);
   } else {
     for (size_t i = 0; i < (size_t)h; i++)
-      video_row(out + i * row, py + i * ry, row, ten, full, 0);
+      video_row(out + i * row, py + i * ry, row, ten, rangeMode, 0);
   }
   out += offset;
   for (size_t i = 0; i < (size_t)h / 2; i++) {
-    video_row(out, pu + i * ru, row - unit, ten, full, 1);
-    video_row(out + row - unit, pv + i * rv + row - 2 * unit, unit, ten, full, 1);
+    video_row(out, pu + i * ru, row - unit, ten, rangeMode, 1);
+    video_row(out + row - unit, pv + i * rv + row - 2 * unit, unit, ten, rangeMode, 1);
     out += row;
   }
   return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_AvcProtocol_packNative(JNIEnv* env, jclass type,
+    jobject dst, jint offset, jobject y, jint ry, jobject u, jint ru, jobject v, jint rv,
+    jint w, jint h, jboolean ten, jboolean full) {
+  return Java_dev_idroid_panel_AvcProtocol_packNativeRange(
+      env, type, dst, offset, y, ry, u, ru, v, rv, w, h, ten, full ? 1 : 0);
 }
 
 JNIEXPORT jboolean JNICALL Java_dev_idroid_panel_CameraYuv_sameBytes(JNIEnv* env, jclass type,

@@ -26,6 +26,7 @@ headers are the normative text; this table is the index. All integers are little
 | Bluetooth | `--bluetooth-socket PATH` | see [architecture.md](../architecture.md#bluetooth-discovery-pairing-and-gatt) | discovery, pairing, GATT, audio | `kernel/bluetooth.h`, `bluetooth_audio.h` |
 | GPU | `--gpu SOCKET` | the GPU host | the Metal driver's calls, memory grants, swaps | `kernel/gpu_link.h`, [gpu.md](gpu.md) |
 | Display | none (abstract socket `idroid-display-<uid>`) | the host backend | GPU frames as buffer handles, with fences and timing | `kernel/display_link.h`, [gpu.md](gpu.md) |
+| Video decoder | `--avc-decoder`, `--hevc-decoder`, `--vp9-decoder`, `--av1-decoder` (`avc.sock` beside the root) | the host backend | compressed access units, `IHF0` full-range probe, decoded planes or surface copies | `kernel/avc.h`, [spikes/avplayer/README.md](../../spikes/avplayer/README.md) |
 
 ### What holds for every link
 

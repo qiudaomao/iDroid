@@ -581,6 +581,108 @@ void decode_error_paths_emit_once() {
   }
 
   puts("ok avc decode error paths emit once");
+
+int g_probe_acks = 0;
+bool g_probe_seen_this_conn = false;
+unsigned g_probe_sent = 0;
+unsigned g_magic_sent = 0;
+unsigned g_status_reply = 0;
+int g_reconnect_count = 0;
+
+void test_hevc_full_range_probe_and_reconnect() {
+  auto setup = [](Video& v) {
+    v = Video{};
+    v.fd = 1;
+    v.codec = kHevc;
+    v.format = &v;
+    v.api.malloc = malloc;
+    v.api.free = free;
+    v.api.CFRelease = [](Ref) {};
+    v.api.CMVideoFormatDescriptionGetDimensions = [](Ref) { return Dimensions{16, 16}; };
+    v.api.getParameterSet =
+        [](Ref, Size idx, const uint8_t** out, Size* sz, Size* count, int* nal) {
+          static const uint8_t vps[2] = {0x40, 0x01};
+          static const uint8_t sps[2] = {0x42, 0x01};
+          static const uint8_t pps[2] = {0x44, 0x01};
+          static const uint8_t* const all[3] = {vps, sps, pps};
+          if (count) *count = 3;
+          if (nal) *nal = 4;
+          if (out) *out = idx < 3 ? all[idx] : nullptr;
+          if (sz) *sz = idx < 3 ? 2 : 0;
+          return 0;
+        };
+    v.api.close = [](int) { return 0; };
+    v.api.open = [](const char*, int) {
+      ++g_reconnect_count;
+      g_probe_seen_this_conn = false;
+      return 2;
+    };
+    v.api.send = [](int, const void* src, Size n, int) -> long {
+      if (n == 4) {
+        const auto* b = static_cast<const uint8_t*>(src);
+        unsigned word = (unsigned(b[0]) << 24) | (unsigned(b[1]) << 16) |
+                        (unsigned(b[2]) << 8) | unsigned(b[3]);
+        if (word == kFullRangeProbe) {
+          ++g_probe_sent;
+          g_probe_seen_this_conn = true;
+        } else if (word == 0x49485631u || word == (0x49485631u | kFullRangeFlag)) {
+          g_magic_sent = word;
+        }
+      }
+      return static_cast<long>(n);
+    };
+    v.api.read = [](int, void* dst, Size n) -> long {
+      if (n == 1) {
+        if (g_probe_acks > 0) {
+          static_cast<uint8_t*>(dst)[0] = 1;
+          return 1;
+        }
+        return 0;  // Legacy listener closes on unknown IHF0 probe.
+      }
+      if (n == 4) {
+        auto* b = static_cast<uint8_t*>(dst);
+        b[0] = static_cast<uint8_t>(g_status_reply >> 24);
+        b[1] = static_cast<uint8_t>(g_status_reply >> 16);
+        b[2] = static_cast<uint8_t>(g_status_reply >> 8);
+        b[3] = static_cast<uint8_t>(g_status_reply);
+        return 4;
+      }
+      memset(dst, 0, n);
+      return static_cast<long>(n);
+    };
+  };
+
+  Video v{};
+  // Case A: listener acknowledges IHF0 -> negotiates full-range xf20.
+  setup(v);
+  g_probe_acks = 1;
+  g_probe_sent = g_magic_sent = g_reconnect_count = 0;
+  g_status_reply = 11;
+  assert(v.configure());
+  assert(g_probe_sent == 1 && g_magic_sent == (0x49485631u | kFullRangeFlag));
+  assert(v.pixelFormat == kXf20 && g_reconnect_count == 0);
+  finalize(&v);
+
+  // Case B: initial configure hits legacy listener -> reconnects on plain IHV1 -> x420.
+  setup(v);
+  g_probe_acks = 0;
+  g_probe_sent = g_magic_sent = g_reconnect_count = 0;
+  g_status_reply = 10;
+  assert(v.configure());
+  assert(g_probe_sent == 1 && g_reconnect_count == 1 && g_magic_sent == 0x49485631u);
+  assert(v.pixelFormat == kX420);
+
+  // Subsequent reconnect against a newer listener that acknowledges IHF0 must preserve kX420
+  // without sending IHF0 again.
+  g_probe_acks = 1;
+  g_probe_sent = g_magic_sent = g_reconnect_count = 0;
+  g_status_reply = 10;
+  v.fd = 1;
+  assert(v.configure());
+  assert(g_probe_sent == 0 && g_reconnect_count == 0 && g_magic_sent == 0x49485631u);
+  assert(v.pixelFormat == kX420);
+  finalize(&v);
+  puts("ok hevc full-range probe and reconnect");
 }
 }  // namespace
 
@@ -600,5 +702,7 @@ int main() {
   idle_disconnect_reconnect_preview_delta();
   idle_disconnect_delta_no_prime_emits_error();
   decode_error_paths_emit_once();
+
+  test_hevc_full_range_probe_and_reconnect();
   puts("ok packet seek after drain");
 }
