@@ -440,13 +440,13 @@ STUBS = {
             writtenTags.add(tag);
             out.writeInt(tag);
         }
-        void write(java.io.DataOutputStream out, int tag, java.nio.ByteBuffer y, java.nio.ByteBuffer uv, java.nio.ByteBuffer cr, android.media.Image.Plane[] raw, boolean fullRange) throws java.io.IOException {
-            imageRangeModes.add(fullRange ? 1 : 0);
+        void write(java.io.DataOutputStream out, int tag, java.nio.ByteBuffer y, java.nio.ByteBuffer uv, java.nio.ByteBuffer cr, android.media.Image.Plane[] raw, int rangeMode) throws java.io.IOException {
+            imageRangeModes.add(rangeMode);
             writtenTags.add(tag);
             out.writeInt(tag);
         }
-        void writeHardwareBuffer(java.io.DataOutputStream out, int tag, android.hardware.HardwareBuffer hb, int cl, int ct, boolean fullRange) throws java.io.IOException {
-            blockRangeModes.add(fullRange ? 1 : 0);
+        void writeHardwareBuffer(java.io.DataOutputStream out, int tag, android.hardware.HardwareBuffer hb, int cl, int ct, int rangeMode) throws java.io.IOException {
+            blockRangeModes.add(rangeMode);
             writtenTags.add(tag);
             out.writeInt(tag);
         }
@@ -574,7 +574,7 @@ public class VideoDecoderLinkLifecycleTest {
     }
 
     private static byte[] runPeer(File sockFile, java.io.InputStream in) throws Exception {
-        VideoDecoderLink link = new VideoDecoderLink(sockFile, false);
+        VideoDecoderLink link = new VideoDecoderLink(sockFile, false, false, 1);
         LocalSocket peer = new LocalSocket();
         peer.in = in;
         Method m = VideoDecoderLink.class.getDeclaredMethod("servePeer", LocalSocket.class);

@@ -335,7 +335,9 @@ Video make_mock_video(unsigned codec) {
     ++g_read_calls;
     if (fd == 1 && g_eof_read_on_fd1 && n == 4 && g_fd1_sample_reads++ >= 0) return 0;
     memset(dst, 0, n);
-    if (n == 4 && g_hevc_reply_tag > 0) {
+    if (n == 1) {
+      static_cast<uint8_t*>(dst)[0] = 1;  // Ack IHF0 probe so configure() doesn't reconnect.
+    } else if (n == 4 && g_hevc_reply_tag > 0) {
       static_cast<uint8_t*>(dst)[3] = static_cast<uint8_t>(g_hevc_reply_tag);
       g_hevc_reply_tag = 0;
     }
