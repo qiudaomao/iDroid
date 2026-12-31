@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.hardware.HardwareBuffer;
 import android.media.Image;
 import android.net.LocalSocket;
 import android.os.ParcelFileDescriptor;
@@ -50,6 +51,16 @@ final class VideoFrames implements Closeable {
     private static native ByteBuffer map(int fd, int length);
     private static native void unmap(ByteBuffer data);
     static native boolean reduce(ByteBuffer dst, ByteBuffer y, ByteBuffer u, ByteBuffer v, int width, int height);
+    static native boolean canPackHardwareBuffer(HardwareBuffer hb, int cropLeft, int cropTop,
+                                                int width, int height, boolean tenBit);
+    static native boolean packHardwareBufferRange(ByteBuffer dst, int offset, HardwareBuffer hb,
+                                                  int cropLeft, int cropTop, int width, int height,
+                                                  boolean tenBit, int rangeMode);
+
+    boolean canWriteHardwareBuffer(HardwareBuffer hb, int cropLeft, int cropTop) {
+        return DisplayLink.LOADED && hb != null
+                && canPackHardwareBuffer(hb, cropLeft, cropTop, width, height, stream.tenBit && !stream.aerial);
+    }
 
     @Override public void close() {
         if (mapped != null) {
@@ -119,6 +130,58 @@ final class VideoFrames implements Closeable {
     void write(DataOutputStream out, int tag, ByteBuffer y, ByteBuffer uv, ByteBuffer cr)
             throws IOException, ErrnoException {
         write(out, tag, y, uv, cr, null, AvcProtocol.RANGE_COPY);
+    }
+
+    // Direct HardwareBuffer output from MediaCodec block model (API 30+): locks the
+    // codec's GraphicBlock in place and packs straight into the mapped IOSurface RAM.
+    void writeHardwareBuffer(DataOutputStream out, int tag, HardwareBuffer hb,
+                             int cropLeft, int cropTop, int rangeMode)
+            throws IOException, ErrnoException {
+        out.writeInt(tag);
+        int mode = stream.surfaces ? input.readUnsignedByte() : 0;
+        FileDescriptor[] fds = stream.surfaces ? peer.getAncillaryFileDescriptors() : null;
+        try {
+            if (mode == 2) return;
+            FileDescriptor memory = null;
+            long start = 0;
+            int offset = luma;
+            if (mode != 0) {
+                if (mode != 1 || fds == null || fds.length != 2 || !OsConstants.S_ISFIFO(Os.fstat(fds[0]).st_mode))
+                    throw new IOException("Missing surface fence or memory");
+                memory = fds[1];
+                start = input.readInt();
+                offset = input.readInt();
+                check(memory, start, offset);
+                if (Os.read(fds[0], claim, 0, 1) != 1 || claim[0] != 1)
+                    throw new IOException("Cancelled surface write");
+            }
+            boolean inPlace = memory != null && mapped != null;
+            ByteBuffer dst;
+            if (inPlace) {
+                mapped.position((int) start);
+                dst = mapped.slice();
+            } else {
+                if (converted == null) converted = ByteBuffer.allocateDirect(luma + luma / 2);
+                converted.clear();
+                dst = converted;
+            }
+            if (!packHardwareBufferRange(dst, inPlace ? offset : luma, hb, cropLeft, cropTop,
+                    width, height, stream.tenBit && !stream.aerial, rangeMode)) {
+                throw new IOException("Invalid HardwareBuffer decoder planes");
+            }
+            if (!inPlace) {
+                dst.limit(luma);
+                plane(memory, dst, start);
+                dst.limit(dst.capacity());
+                plane(memory, dst, start + offset);
+            }
+        } finally {
+            if (fds != null) for (FileDescriptor fd : fds) Os.close(fd);
+        }
+        if (mode == 1) {
+            out.writeInt(1);
+            direct++;
+        }
     }
 
     // Raw decoder planes need packing or a range conversion. The destination

@@ -67,7 +67,11 @@ public final class AvcProtocolTest {
     // A cropped frame with no trailing padding, separate last Cr samples, a
     // gap between output planes, and all possible input levels in each plane.
     private static void nativeFrame(boolean ten, int rangeMode, int pad) {
-        int w = 130, h = 64, step = ten ? 2 : 1, row = w * step;
+        nativeFrameSized(130, 64, ten, rangeMode, pad);
+    }
+
+    private static void nativeFrameSized(int w, int h, boolean ten, int rangeMode, int pad) {
+        int step = ten ? 2 : 1, row = w * step;
         int ry = row + pad, ru = row + 2 * pad, rv = row + 3 * pad;
         int offset = row * h + 32, end = offset + row * h / 2;
         ByteBuffer y = ByteBuffer.allocateDirect(ry * (h - 1) + row);
@@ -615,6 +619,10 @@ public final class AvcProtocolTest {
                 for (int mode : new int[]{AvcProtocol.RANGE_COPY, AvcProtocol.RANGE_FULL_TO_VIDEO,
                         AvcProtocol.RANGE_VIDEO_TO_FULL})
                     for (int pad : new int[]{0, 7}) nativeFrame(ten, mode, pad);
+            // Exercise the 4-thread parallel packer (>= 2 MiB luma plane).
+            nativeFrameSized(1280, 864, true, AvcProtocol.RANGE_COPY, 0);
+            nativeFrameSized(1280, 864, true, AvcProtocol.RANGE_FULL_TO_VIDEO, 16);
+            nativeFrameSized(1280, 864, true, AvcProtocol.RANGE_VIDEO_TO_FULL, 16);
         }
         hevc();
         hevcReplies();

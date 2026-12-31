@@ -4,6 +4,7 @@ package dev.idroid.panel;
 
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
+import android.hardware.HardwareBuffer;
 import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -14,6 +15,8 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -30,13 +33,25 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /** Hardware video sessions on an app-private socket. */
 final class VideoDecoderLink implements Closeable {
     private static final String TAG = "iDroidVideo";
     private static final int EOS = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
     private static final int PAUSE_MS = 5 * 60 * 1000;
+    private static final int MAX_REPLAY_BYTES = 16 * 1024 * 1024;
+    static int maxReplayBytes = MAX_REPLAY_BYTES;
+    private static final Set<String> BLOCK_MODEL_UNSUPPORTED = ConcurrentHashMap.newKeySet();
+
+    static void clearBlockModelCacheForTest() {
+        BLOCK_MODEL_UNSUPPORTED.clear();
+    }
     private final File path;
     private final boolean mac;
     private final boolean surfaces;
@@ -268,6 +283,10 @@ final class VideoDecoderLink implements Closeable {
     }
 
     private static String select(MediaFormat format, String mime, boolean tenBit) {
+        String fallbackName = null;
+        boolean fallbackSemiPlanar = false;
+        int required = tenBit ? CodecCapabilities.COLOR_FormatYUVP010 :
+                CodecCapabilities.COLOR_FormatYUV420Flexible;
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || info.isAlias() || !info.isHardwareAccelerated() || info.isSoftwareOnly())
                 continue;
@@ -275,24 +294,34 @@ final class VideoDecoderLink implements Closeable {
                 if (!mime.equalsIgnoreCase(type)) continue;
                 CodecCapabilities caps = info.getCapabilitiesForType(type);
                 if (!caps.isFormatSupported(format)) continue;
-                int required = tenBit ? CodecCapabilities.COLOR_FormatYUVP010 :
-                        CodecCapabilities.COLOR_FormatYUV420Flexible;
                 boolean readable = false, semiPlanar = false;
                 for (int color : caps.colorFormats) {
                     if (color == required) readable = true;
                     if (color == CodecCapabilities.COLOR_FormatYUV420SemiPlanar) semiPlanar = true;
                 }
                 if (!readable) continue;
-                if (Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency))
-                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-                if (!tenBit && semiPlanar && format.containsKey(MediaFormat.KEY_WIDTH)) {
+                boolean lowLatency = Build.VERSION.SDK_INT >= 30
+                        && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency);
+                boolean useSemi = !tenBit && semiPlanar && format.containsKey(MediaFormat.KEY_WIDTH);
+                if (useSemi) {
                     format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
-                    if (!caps.isFormatSupported(format)) format.setInteger(MediaFormat.KEY_COLOR_FORMAT, required);
+                    useSemi = caps.isFormatSupported(format);
+                    format.setInteger(MediaFormat.KEY_COLOR_FORMAT, required);
                 }
-                return info.getName();
+                if (lowLatency) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                    if (useSemi) format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+                    return info.getName();
+                }
+                if (fallbackName == null) {
+                    fallbackName = info.getName();
+                    fallbackSemiPlanar = useSemi;
+                }
             }
         }
-        return null;
+        if (fallbackName != null && fallbackSemiPlanar)
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+        return fallbackName;
     }
 
     static MediaCodec decoder(MediaFormat format, String mime, boolean tenBit) throws IOException {
@@ -323,24 +352,28 @@ final class VideoDecoderLink implements Closeable {
     }
 
     static boolean startDecoder(MediaCodec codec, MediaFormat format) {
-        return startDecoder(codec, format, false);
+        return startDecoder(codec, format, false, 0);
     }
 
     static boolean startDecoder(MediaCodec codec, MediaFormat format, boolean aerial) {
+        return startDecoder(codec, format, aerial, 0);
+    }
+
+    static boolean startDecoder(MediaCodec codec, MediaFormat format, boolean aerial, int flags) {
         try {
-            return startWithFormat(codec, format, aerial);
+            return startWithFormat(codec, format, aerial, flags);
         } catch (IllegalArgumentException | IllegalStateException e) {
-            if (!isSemiPlanar(format) || reclaimed(e)) throw e;
+            if (flags != 0 || !isSemiPlanar(format) || reclaimed(e)) throw e;
             Log.w(TAG, "Retrying decoder with flexible YUV output", e);
             codec.reset();
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
-            return startWithFormat(codec, format, aerial);
+            return startWithFormat(codec, format, aerial, 0);
         }
     }
 
     // The guest knows the presentation times. A player can wait for each
     // picture before it submits the next sample, even with B frames.
-    private static boolean startWithFormat(MediaCodec codec, MediaFormat format, boolean aerial) {
+    private static boolean startWithFormat(MediaCodec codec, MediaFormat format, boolean aerial, int flags) {
         String mime = format.getString(MediaFormat.KEY_MIME);
         if (Build.VERSION.SDK_INT >= 31
                 && (aerial || MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)
@@ -364,7 +397,7 @@ final class VideoDecoderLink implements Closeable {
                 MediaFormat ordered = new MediaFormat(format);
                 ordered.setInteger(param, value);
                 try {
-                    codec.configure(ordered, null, null, 0);
+                    codec.configure(ordered, null, null, flags);
                     codec.start();
                     return true;
                 } catch (IllegalArgumentException | IllegalStateException e) {
@@ -376,22 +409,70 @@ final class VideoDecoderLink implements Closeable {
             }
         }
         if (aerial) return false;
-        codec.configure(format, null, null, 0);
+        codec.configure(format, null, null, flags);
         codec.start();
         return false;
     }
 
+    private static final class OutputSlot {
+        final int index;
+        final MediaCodec.BufferInfo info;
+        final MediaFormat format;
+        final RuntimeException error;
+
+        OutputSlot(int index, MediaCodec.BufferInfo info, MediaFormat format, RuntimeException error) {
+            this.index = index;
+            this.info = info;
+            this.format = format;
+            this.error = error;
+        }
+    }
+
+    private static final class ReplayUnit {
+        final byte[] bytes;
+        final long pts;
+
+        ReplayUnit(byte[] bytes, long pts) {
+            this.bytes = bytes;
+            this.pts = pts;
+        }
+    }
+
     private final class Session {
         private boolean decodeOrder;
+        private boolean blockModel;
+        private boolean blockConfirmed;
+        private String blockKey;
+        private String[] codecNames;
+        private HandlerThread callbackThread;
+        private LinkedBlockingQueue<Integer> inputIds;
+        private LinkedBlockingQueue<OutputSlot> outputSlots;
+        private ArrayList<ReplayUnit> replayUnits;
+        private int replayBytes;
+        private boolean replayEos;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         private AvcProtocol stream;
         private MediaCodec codec;
+        private MediaFormat format;
         private CameraYuv packer;
         private byte[] pixels;
         private VideoFrames frames;
         private long delivered;
         private int decoderRange = AvcProtocol.COLOR_RANGE_UNKNOWN;
         private boolean outputEos, semiPlanar, p010;
+
+        private void stopCallbackThread() {
+            HandlerThread t = callbackThread;
+            callbackThread = null;
+            if (t != null) {
+                t.quitSafely();
+                try {
+                    t.join(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
 
         void run(LocalSocket socket, DataInputStream in, int magic, AerialDecoder aerial)
                 throws IOException, ErrnoException {
@@ -421,14 +502,79 @@ final class VideoDecoderLink implements Closeable {
             if (!stream.hevc && stream.pps != null) format.setByteBuffer("csd-1", stream.pps);
             // Only this worker accesses or releases the codec. close() just wakes the socket.
             if (closed) return;
+            this.format = format;
             codec = stream.aerial ? aerial.codec : decoder(format, mime, stream.tenBit);
+            if (!stream.aerial) {
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                blockKey = codec.getName() + ":" + mime + ":" + (p010 ? "10" : "8");
+            }
             try {
-                decodeOrder = stream.aerial || startDecoder(codec, format);
+                if (stream.aerial) {
+                    decodeOrder = true;
+                } else {
+                    // On API 30+, MediaCodec block model delivers P010 GraphicBlocks directly as
+                    // standard 3-plane HardwareBuffers, bypassing CCodec's ~25 MB/frame 4K 10-bit
+                    // ByteBuffer copy on CodecLooper. Keep 8-bit streams on the Image path because
+                    // Qualcomm 8-bit block buffers use vendor-opaque HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS
+                    // (0x7fa30c04, planes=1), which AHardwareBuffer_lockPlanes cannot unpack.
+                    if (Build.VERSION.SDK_INT >= 30 && DisplayLink.LOADED && p010
+                            && !BLOCK_MODEL_UNSUPPORTED.contains(blockKey)) {
+                        try {
+                            codecNames = new String[]{codec.getName()};
+                            MediaCodec.LinearBlock probe = MediaCodec.LinearBlock.obtain(64, codecNames);
+                            probe.recycle();
+                            final LinkedBlockingQueue<Integer> inQ = new LinkedBlockingQueue<>();
+                            final LinkedBlockingQueue<OutputSlot> outQ = new LinkedBlockingQueue<>();
+                            inputIds = inQ;
+                            outputSlots = outQ;
+                            replayUnits = new ArrayList<>();
+                            replayBytes = 0;
+                            replayEos = false;
+                            callbackThread = new HandlerThread("video-codec-cb");
+                            callbackThread.start();
+                            codec.setCallback(new MediaCodec.Callback() {
+                                @Override public void onInputBufferAvailable(MediaCodec mc, int index) {
+                                    inQ.offer(index);
+                                }
+                                @Override public void onOutputBufferAvailable(MediaCodec mc, int index,
+                                                                              MediaCodec.BufferInfo bi) {
+                                    MediaCodec.BufferInfo copy = new MediaCodec.BufferInfo();
+                                    copy.set(bi.offset, bi.size, bi.presentationTimeUs, bi.flags);
+                                    outQ.offer(new OutputSlot(index, copy, null, null));
+                                }
+                                @Override public void onError(MediaCodec mc, MediaCodec.CodecException e) {
+                                    outQ.offer(new OutputSlot(-1, null, null, e));
+                                }
+                                @Override public void onOutputFormatChanged(MediaCodec mc, MediaFormat fmt) {
+                                    outQ.offer(new OutputSlot(MediaCodec.INFO_OUTPUT_FORMAT_CHANGED, null, fmt, null));
+                                }
+                            }, new Handler(callbackThread.getLooper()));
+                            decodeOrder = startDecoder(codec, format, false,
+                                    MediaCodec.CONFIGURE_FLAG_USE_BLOCK_MODEL);
+                            blockModel = true;
+                        } catch (RuntimeException e) {
+                            if (reclaimed(e)) throw e;
+                            Log.w(TAG, "Block model unavailable, falling back to ByteBuffer", e);
+                            BLOCK_MODEL_UNSUPPORTED.add(blockKey);
+                            blockModel = false;
+                            replayUnits = null;
+                            codec.reset();
+                            codec.setCallback(null);
+                            stopCallbackThread();
+                            inputIds = null;
+                            outputSlots = null;
+                        }
+                    }
+                    if (!blockModel) {
+                        decodeOrder = startDecoder(codec, format, false, 0);
+                    }
+                }
                 semiPlanar = stream.aerial ? aerial.semiPlanar : !p010 && isSemiPlanar(format);
                 if (!p010) packer = new CameraYuv(stream.width, stream.height, 0);
                 int layers = stream.aerial ? aerial.configure(stream) : 0;
                 Log.i(TAG, name + " decoder=" + codec.getName() + " output=" + frames.width + "x" + frames.height
-                        + " decodeOrder=" + decodeOrder + " keepFull=" + stream.keepFullRange);
+                        + " decodeOrder=" + decodeOrder + " keepFull=" + stream.keepFullRange
+                        + " block=" + blockModel);
                 out.writeInt(p010 ? (stream.keepFullRange ? 11 : 10) : (stream.keepFullRange ? 1 : 0));
                 if (stream.aerial) {
                     out.writeInt(layers);
@@ -459,6 +605,7 @@ final class VideoDecoderLink implements Closeable {
             } finally {
                 frames.close();
                 if (!stream.aerial) codec.release();
+                stopCallbackThread();
                 Log.i(TAG, name + " frames=" + delivered + " submitted=" + stream.submitted()
                         + " direct=" + frames.direct);
             }
@@ -468,8 +615,25 @@ final class VideoDecoderLink implements Closeable {
             if (!closed) out.writeInt(0);
         }
 
-        private void submit(DataOutputStream out, int size) throws IOException, ErrnoException {
+        private int dequeueInput(DataOutputStream out) throws IOException, ErrnoException {
             long deadline = SystemClock.elapsedRealtime() + 2000;
+            while (blockModel) {
+                Integer id;
+                try {
+                    id = inputIds.poll(2, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted waiting for codec input");
+                }
+                if (id != null) return id;
+                receive(out, 0);
+                if (!blockModel) {
+                    deadline = SystemClock.elapsedRealtime() + 2000;
+                    break;
+                }
+                if (closed || outputEos || SystemClock.elapsedRealtime() >= deadline)
+                    throw new IOException("No codec input buffer");
+            }
             int index;
             while ((index = codec.dequeueInputBuffer(2000)) < 0) {
                 // The decoder may need an output buffer back before accepting input.
@@ -477,11 +641,104 @@ final class VideoDecoderLink implements Closeable {
                 if (closed || outputEos || SystemClock.elapsedRealtime() >= deadline)
                     throw new IOException("No codec input buffer");
             }
+            return index;
+        }
+
+        private void fallbackToImageDecoder(DataOutputStream out, boolean cacheUnsupported)
+                throws IOException, ErrnoException {
+            Log.w(TAG, "Block model failed before confirmation for " + blockKey
+                    + (cacheUnsupported ? "" : " (session-only)") + ", replaying on Image decoder");
+            if (cacheUnsupported && blockKey != null) BLOCK_MODEL_UNSUPPORTED.add(blockKey);
+            ArrayList<ReplayUnit> units = replayUnits;
+            boolean sendEos = replayEos;
+            replayUnits = null;
+            replayBytes = 0;
+            replayEos = false;
+            blockModel = false;
+            blockConfirmed = false;
+            outputEos = false;
+            fullRange = false;
+            codec.reset();
+            codec.setCallback(null);
+            stopCallbackThread();
+            inputIds = null;
+            outputSlots = null;
+            decodeOrder = startDecoder(codec, format, false, 0);
+            if (units != null) {
+                for (ReplayUnit u : units) {
+                    int idx = dequeueInput(out);
+                    ByteBuffer dst = codec.getInputBuffer(idx);
+                    if (dst == null || dst.remaining() < u.bytes.length)
+                        throw new IOException("No codec input buffer for replay");
+                    dst.put(u.bytes);
+                    codec.queueInputBuffer(idx, 0, u.bytes.length, u.pts, 0);
+                }
+            }
+            if (sendEos) {
+                int idx = dequeueInput(out);
+                codec.queueInputBuffer(idx, 0, 0, 0, EOS);
+            }
+        }
+
+        private void submit(DataOutputStream out, int size) throws IOException, ErrnoException {
             boolean eos = size == 0;
-            if (eos) {
+            byte[] pendingBytes = null;
+            long pendingPts = 0;
+            if (blockModel && !blockConfirmed && !eos) {
+                pendingBytes = new byte[size];
+                pendingPts = stream.putSample(ByteBuffer.wrap(pendingBytes));
+                if (replayBytes + size > maxReplayBytes) {
+                    fallbackToImageDecoder(out, false);
+                }
+            }
+            int index = dequeueInput(out);
+            if (blockModel) {
+                if (!blockConfirmed) {
+                    if (eos) {
+                        replayEos = true;
+                    } else if (pendingBytes != null && replayUnits != null) {
+                        replayUnits.add(new ReplayUnit(pendingBytes, pendingPts));
+                        replayBytes += size;
+                    }
+                }
+                try {
+                    MediaCodec.LinearBlock block = MediaCodec.LinearBlock.obtain(Math.max(size, 64), codecNames);
+                    try {
+                        if (eos) {
+                            codec.getQueueRequest(index)
+                                    .setLinearBlock(block, 0, 0)
+                                    .setFlags(EOS)
+                                    .queue();
+                        } else {
+                            ByteBuffer buf = block.map();
+                            buf.limit(size);
+                            long pts;
+                            if (pendingBytes != null) {
+                                buf.put(pendingBytes);
+                                pts = pendingPts;
+                            } else {
+                                pts = stream.putSample(buf);
+                            }
+                            codec.getQueueRequest(index)
+                                    .setLinearBlock(block, 0, size)
+                                    .setPresentationTimeUs(pts)
+                                    .setFlags(0)
+                                    .queue();
+                        }
+                    } finally {
+                        block.recycle();
+                    }
+                } catch (RuntimeException e) {
+                    if (reclaimed(e) || blockConfirmed) throw e;
+                    Log.w(TAG, "Block submission failed before confirmation, falling back to ByteBuffer", e);
+                    fallbackToImageDecoder(out, true);
+                }
+            } else if (eos) {
                 codec.queueInputBuffer(index, 0, 0, 0, EOS);
             } else {
-                long pts = stream.putSample(codec.getInputBuffer(index));
+                long pts = pendingBytes != null ? pendingPts : stream.putSample(codec.getInputBuffer(index));
+                ByteBuffer dst = codec.getInputBuffer(index);
+                if (pendingBytes != null) dst.put(pendingBytes);
                 codec.queueInputBuffer(index, 0, size, pts, 0);
             }
             // 普通请求只短等第一帧，后续取已就绪的输出。EOS 必须排空延迟帧。
@@ -491,16 +748,25 @@ final class VideoDecoderLink implements Closeable {
             boolean pipeline = (mac || surfaces) && stream.hevc && !decodeOrder && !eos;
             long waitMs = decodeOrder ? 1000 : stream.submitted() == 1 ? 250 : 18;
             long start = SystemClock.elapsedRealtime();
-            deadline = start + (eos ? 3000 : waitMs);
+            long deadline = start + (eos ? 3000 : waitMs);
             long before = delivered;
             boolean tryAgain = false;
             while (!closed && !outputEos) {
+                boolean wasBlock = blockModel;
                 long now = SystemClock.elapsedRealtime();
                 if (pipeline) {
                     if (delivered != before) break;
                     long waitUs = stream.hevcWaitUs(now - start, tryAgain);
                     if (waitUs < 0) break;
                     tryAgain = !receive(out, waitUs);
+                    if (wasBlock && !blockModel) {
+                        start = SystemClock.elapsedRealtime();
+                        waitMs = decodeOrder ? 1000 : 250;
+                        deadline = start + (eos ? 3000 : waitMs);
+                        pipeline = mac && stream.hevc && !decodeOrder && !eos;
+                        tryAgain = false;
+                        continue;
+                    }
                     // Avoid spinning on components returning before their timeout.
                     if (tryAgain && waitUs > 0 && SystemClock.elapsedRealtime() == now) SystemClock.sleep(1);
                     continue;
@@ -509,26 +775,40 @@ final class VideoDecoderLink implements Closeable {
                 if (left <= 0) break;
                 boolean waiting = decodeOrder ? stream.awaitingLatest() : delivered == before;
                 long waitUs = eos ? 10000 : waiting ? left * 1000 : 0;
-                if (!receive(out, waitUs) && !eos && !(decodeOrder && waiting)) break;
+                boolean got = receive(out, waitUs);
+                if (wasBlock && !blockModel) {
+                    start = SystemClock.elapsedRealtime();
+                    waitMs = decodeOrder ? 1000 : 250;
+                    deadline = start + (eos ? 3000 : waitMs);
+                    pipeline = mac && stream.hevc && !decodeOrder && !eos;
+                    tryAgain = false;
+                    continue;
+                }
+                if (!got && !eos && !(decodeOrder && waiting)) break;
             }
             if (closed) throw new IOException("Video link closed");
             stream.checkReply(outputEos, decodeOrder);
         }
 
+        private void updateOutputFormat(MediaFormat format) {
+            if (format == null) return;
+            if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                int cr = format.getInteger(MediaFormat.KEY_COLOR_RANGE);
+                decoderRange = cr == MediaFormat.COLOR_RANGE_FULL ? AvcProtocol.COLOR_RANGE_FULL
+                        : cr == MediaFormat.COLOR_RANGE_LIMITED ? AvcProtocol.COLOR_RANGE_LIMITED
+                        : AvcProtocol.COLOR_RANGE_UNKNOWN;
+            } else {
+                decoderRange = AvcProtocol.COLOR_RANGE_UNKNOWN;
+            }
+            if (!p010 && format.containsKey(MediaFormat.KEY_COLOR_FORMAT))
+                semiPlanar = isSemiPlanar(format);
+        }
+
         private boolean receive(DataOutputStream out, long waitUs) throws IOException, ErrnoException {
+            if (blockModel) return receiveBlock(out, waitUs);
             int index = codec.dequeueOutputBuffer(info, waitUs);
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                MediaFormat format = codec.getOutputFormat();
-                if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
-                    int cr = format.getInteger(MediaFormat.KEY_COLOR_RANGE);
-                    decoderRange = cr == MediaFormat.COLOR_RANGE_FULL ? AvcProtocol.COLOR_RANGE_FULL
-                            : cr == MediaFormat.COLOR_RANGE_LIMITED ? AvcProtocol.COLOR_RANGE_LIMITED
-                            : AvcProtocol.COLOR_RANGE_UNKNOWN;
-                } else {
-                    decoderRange = AvcProtocol.COLOR_RANGE_UNKNOWN;
-                }
-                if (!p010 && format.containsKey(MediaFormat.KEY_COLOR_FORMAT))
-                    semiPlanar = isSemiPlanar(format);
+                updateOutputFormat(codec.getOutputFormat());
                 return true;
             }
             if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER;
@@ -554,6 +834,76 @@ final class VideoDecoderLink implements Closeable {
                     ByteBuffer.wrap(pixels, luma, luma / 2), null);
             delivered++;
             return true;
+        }
+
+        private boolean receiveBlock(DataOutputStream out, long waitUs) throws IOException, ErrnoException {
+            OutputSlot slot;
+            try {
+                slot = waitUs > 0 ? outputSlots.poll(waitUs, TimeUnit.MICROSECONDS) : outputSlots.poll();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for codec output");
+            }
+            if (slot == null) return false;
+            if (slot.error != null) {
+                if (!blockConfirmed && !reclaimed(slot.error)) {
+                    fallbackToImageDecoder(out, true);
+                    return true;
+                }
+                throw slot.error;
+            }
+            if (slot.index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                updateOutputFormat(slot.format);
+                return true;
+            }
+            int index = slot.index;
+            boolean needFallback = false;
+            try {
+                MediaCodec.OutputFrame frame = codec.getOutputFrame(index);
+                int flags = frame.getFlags();
+                outputEos = (flags & EOS) != 0;
+                updateOutputFormat(frame.getFormat());
+                if ((flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) return true;
+                HardwareBuffer hb = frame.getHardwareBuffer();
+                if (hb == null) {
+                    if (!blockConfirmed && (!outputEos || (delivered == 0 && replayUnits != null && !replayUnits.isEmpty()))) {
+                        needFallback = true;
+                        return true;
+                    }
+                    if (outputEos) return true;
+                    throw new IOException("Block model frame had no HardwareBuffer");
+                }
+                try (HardwareBuffer buf = hb) {
+                    MediaFormat fmt = frame.getFormat();
+                    int cropLeft = fmt != null && fmt.containsKey("crop-left") ? fmt.getInteger("crop-left") : 0;
+                    int cropTop = fmt != null && fmt.containsKey("crop-top") ? fmt.getInteger("crop-top") : 0;
+                    int cropRight = fmt != null && fmt.containsKey("crop-right") ? fmt.getInteger("crop-right") : stream.width - 1;
+                    int cropBottom = fmt != null && fmt.containsKey("crop-bottom") ? fmt.getInteger("crop-bottom") : stream.height - 1;
+                    boolean cropOk = cropRight - cropLeft + 1 == stream.width
+                            && cropBottom - cropTop + 1 == stream.height
+                            && ((cropLeft | cropTop) & 1) == 0 && cropLeft >= 0 && cropTop >= 0;
+                    if (!blockConfirmed) {
+                        if (!cropOk || !frames.canWriteHardwareBuffer(buf, cropLeft, cropTop)) {
+                            needFallback = true;
+                            return true;
+                        }
+                        blockConfirmed = true;
+                        replayUnits = null;
+                        replayBytes = 0;
+                        replayEos = false;
+                    } else if (!cropOk) {
+                        throw new IOException("Unsupported block crop");
+                    }
+                    int tag = stream.takeTag(frame.getPresentationTimeUs());
+                    int rangeMode = AvcProtocol.rangeConversion(stream.keepFullRange, decoderRange);
+                    frames.writeHardwareBuffer(out, tag, buf, cropLeft, cropTop, rangeMode);
+                    delivered++;
+                    return true;
+                }
+            } finally {
+                codec.releaseOutputBuffer(index, false);
+                if (needFallback) fallbackToImageDecoder(out, true);
+            }
         }
 
         private boolean sendOrPack(DataOutputStream out, int tag, Image image, int rangeMode)

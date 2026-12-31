@@ -9,7 +9,7 @@ the link. No new Android permissions or network listeners are needed.
 ## Enable for one test boot
 
 Build the APK from this branch. Use the iPhone14,7 guest (24B156) and
-compatible hardware (Android 10+ for AVC, Android 13+ with P010 for HEVC).
+compatible hardware (Android 10+ for AVC, Android 13+ / API 33+ with P010 for HEVC; this bridge uses MediaCodec block mode with synchronous Image fallback on API 33+ for supported 10-bit P010 streams — Android introduced the block-model API in API 30).
 Add `--avc-decoder` for
 H.264, `--hevc-decoder` for H.265 or both flags on separate lines
 in [files/ikernel.args](../../docs/development.md#configuring-and-inspecting-the-apps-boot)
