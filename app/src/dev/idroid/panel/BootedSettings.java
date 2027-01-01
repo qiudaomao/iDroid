@@ -41,6 +41,7 @@ final class BootedSettings {
             MacDesktop.Config desktop = MacDesktopPrefs.load(c);
             now.put("desktop", !desktop.enabled ? "off"
                     : desktop.preset + " " + desktop.customWidth + "x" + desktop.customHeight);
+            now.put("lan_listen_ports", Kernel.lanListenPorts(c));
         }
         if (device.ios()) now.put("language", AppLanguage.guest(c));
         now.put("tweaks", "" + panel.getBoolean(DaemonClient.TWEAKS_ENABLED + device.key(), false));

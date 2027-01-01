@@ -927,7 +927,11 @@ the app's network access:
   leaves proxy management to macOS.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
-  Android device's network.
+  Android device's network. On macOS, `--lan-listen-ports` optionally allowlists specific
+  TCP ports (CLI: up to 32 ports in `1–65535`; Settings UI: up to 16 ports in
+  `1024–65535`) for peers on the receiving non-cellular, non-VPN interface's on-link
+  prefix, while keeping every other listener loopback-only and preserving CarPlay
+  callback restrictions.
 - A UDP socket bound to `127.0.0.1` at a port below 1024 (which Android does not let an app
   bind) is a local datagram socket in the boot's shared memory directory (`udp<port>`, beside
   the root or under `--scratch`), so other apps on the phone cannot reach it, as nothing

@@ -121,6 +121,10 @@ public class BootStatsTest {
             if (!filtered.equals(java.util.Arrays.asList(flag, "--gpu", "@host")))
                 throw new AssertionError("package flags after " + flag + " must be removed");
         }
+        filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                "--lan-listen-ports", "2222,8050", "--packages", "--tweaks", "--gpu", "@host"));
+        if (!filtered.equals(java.util.Arrays.asList("--lan-listen-ports", "2222,8050", "--gpu", "@host")))
+            throw new AssertionError("package flags after --lan-listen-ports must be removed");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--root", "dir", "--gpu", "@host")))
             throw new AssertionError("GPU host");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--packages", "--gpu", "@host")))
@@ -250,6 +254,20 @@ public class BootStatsTest {
                 || BootStats.dynamicIslandOverride(java.util.Arrays.asList("--only", "--dynamic-island")) != null
                 || !"always".equals(BootStats.dynamicIslandOverride(java.util.Arrays.asList("--dynamic-island", "always"))))
             throw new AssertionError("dynamic island mode resolution");
+        if (BootStats.optionWidth("--lan-listen-ports") != 2
+                || !BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--lan-listen-ports", "2222,8050", "--gpu", "@host"))
+                || !"".equals(BootStats.parseLanListenPorts(null))
+                || !"".equals(BootStats.parseLanListenPorts("   "))
+                || !"2222".equals(BootStats.parseLanListenPorts("2222"))
+                || !"2222,8050".equals(BootStats.parseLanListenPorts("8050, 2222 8050"))
+                || !"2222, 8050".equals(BootStats.formatLanListenPorts("8050,2222"))
+                || BootStats.parseLanListenPorts("22") != null
+                || BootStats.parseLanListenPorts("0") != null
+                || BootStats.parseLanListenPorts("65536") != null
+                || BootStats.parseLanListenPorts("abc") != null
+                || BootStats.parseLanListenPorts("-1") != null
+                || BootStats.parseLanListenPorts("1024,1025,1026,1027,1028,1029,1030,1031,1032,1033,1034,1035,1036,1037,1038,1039,1040") != null)
+            throw new AssertionError("lan listen ports validation");
         System.out.println("BootStats OK");
     }
 }

@@ -51,6 +51,46 @@ final class BootStats {
                 || "--vp9-decoder".equals(option) || "--av1-decoder".equals(option);
     }
 
+    static final int MAX_LAN_LISTEN_PORTS = 16;
+
+    static String parseLanListenPorts(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        java.util.TreeSet<Integer> ports = new java.util.TreeSet<>();
+        for (String token : trimmed.split("[,\\s]+")) {
+            if (token.isEmpty()) continue;
+            for (int i = 0; i < token.length(); i++) {
+                char c = token.charAt(i);
+                if (c < '0' || c > '9') return null;
+            }
+            int port;
+            try {
+                port = Integer.parseInt(token);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            if (port < 1024 || port > 65535) return null;
+            ports.add(port);
+            if (ports.size() > MAX_LAN_LISTEN_PORTS) return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int port : ports) {
+            if (sb.length() > 0) sb.append(',');
+            sb.append(port);
+        }
+        return sb.toString();
+    }
+
+    static String normalizeLanListenPorts(String raw) {
+        String parsed = parseLanListenPorts(raw);
+        return parsed == null ? "" : parsed;
+    }
+
+    static String formatLanListenPorts(String raw) {
+        return normalizeLanListenPorts(raw).replace(",", ", ");
+    }
+
     // Option widths from kernel/main.cpp: the number of argv entries an option and its
     // values take. The input-device options (--keyboard, --mouse, --gamepad) take six values.
     static int optionWidth(String arg) {

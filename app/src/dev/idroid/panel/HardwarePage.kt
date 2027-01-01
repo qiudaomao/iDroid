@@ -4,7 +4,9 @@ package dev.idroid.panel
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Typeface
 import android.os.Build
+import android.text.InputType
 import dev.idroid.panel.ui.Mark
 import dev.idroid.panel.ui.RowItem
 import dev.idroid.panel.ui.Section
@@ -26,7 +28,20 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
     override fun sections(): List<Section> = buildList {
         val device = device
         if (device.iphone()) phone(device)
-        if (device == Device.MAC) add(micSection(device))
+        if (device == Device.MAC) {
+            add(micSection(device))
+            val ports = BootStats.formatLanListenPorts(Kernel.lanListenPorts(a))
+            add(Section(
+                listOf(RowItem(
+                    text(R.string.net_lan_ports),
+                    mark = Mark.NEXT,
+                    value = ports.ifEmpty { text(R.string.net_disabled) },
+                    keywords = "lan ssh wechat server port local 局域网 端口 本地服务 微信",
+                    onClick = ::editLanPorts,
+                )),
+                footer = text(R.string.net_lan_ports_detail),
+            ))
+        }
         if (device.ios()) {
             add(Section(
                 listOf(switch(
@@ -72,6 +87,32 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
             ) { CellularLink.toggle(a, it); a.changed() }),
             footer = text(R.string.cellular_status_detail),
         ))
+    }
+
+    private fun editLanPorts() {
+        val current = BootStats.formatLanListenPorts(Kernel.lanListenPorts(a))
+        val field = Dialogs.field(a).apply {
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            hint = "2222, 8050"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setText(current)
+            setSelection(length())
+        }
+        val dialog = Dialogs.builder(a).setTitle(R.string.net_lan_ports)
+            .setMessage(R.string.net_lan_ports_dialog).setView(field)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok, null).show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
+            val parsed = BootStats.parseLanListenPorts(field.text.toString())
+            if (parsed == null) {
+                field.error = a.getString(R.string.net_lan_ports_invalid)
+                return@setOnClickListener
+            }
+            panel.edit().putString(Kernel.LAN_LISTEN_PORTS, parsed).apply()
+            dialog.dismiss()
+            a.changed()
+        }
     }
 
     private fun permissions(device: Device) = Section(buildList {

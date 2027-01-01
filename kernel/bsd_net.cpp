@@ -64,7 +64,187 @@
 #include "trap.h"
 #include "vm.h"
 
-namespace idroid { extern char g_exe_path[1024]; }
+namespace idroid {
+extern char g_exe_path[1024];
+
+static constexpr size_t kMaxLanListenPorts = 32;
+static uint16_t g_lan_listen_ports[kMaxLanListenPorts];
+static size_t g_lan_listen_port_count = 0;
+
+void clear_lan_listen_ports() {
+  g_lan_listen_port_count = 0;
+}
+
+bool lan_listen_port_allowed(uint16_t port) {
+  if (port == 0) return false;
+  for (size_t i = 0; i < g_lan_listen_port_count; ++i) {
+    if (g_lan_listen_ports[i] == port) return true;
+  }
+  return false;
+}
+
+void add_lan_listen_ports(const char* spec) {
+  if (!spec) return;
+  const char* p = spec;
+  while (*p) {
+    while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (!*p) break;
+    uint32_t port = 0;
+    bool digits = false;
+    bool valid = true;
+    while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+      if (*p < '0' || *p > '9') {
+        valid = false;
+      } else {
+        digits = true;
+        port = port * 10 + static_cast<uint32_t>(*p - '0');
+        if (port > 65535) valid = false;
+      }
+      ++p;
+    }
+    if (valid && digits && port >= 1 && port <= 65535 &&
+        !lan_listen_port_allowed(static_cast<uint16_t>(port)) &&
+        g_lan_listen_port_count < kMaxLanListenPorts) {
+      g_lan_listen_ports[g_lan_listen_port_count++] = static_cast<uint16_t>(port);
+    }
+  }
+}
+
+static bool is_local_network_v4(uint32_t ip_host) {
+  const uint32_t a = ip_host >> 24;
+  const uint32_t b = (ip_host >> 16) & 0xffu;
+  return a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) ||
+         (a == 192 && b == 168) || (a == 169 && b == 254);
+}
+
+static bool is_non_lan_iface(const char* name) {
+  if (!name || !*name) return true;
+  static constexpr const char* kExcluded[] = {
+      "rmnet", "ccmni", "wwan", "pdp", "tun", "tap", "ppp", "wg", "tailscale", "utun",
+      "dummy", "ifb", "lo",
+  };
+  for (const char* p : kExcluded) {
+    if (strncmp(name, p, strlen(p)) == 0) return true;
+  }
+  return false;
+}
+
+static bool is_v4_or_mapped(const sockaddr_storage& ss, uint32_t* out_host) {
+  if (ss.ss_family == AF_INET) {
+    *out_host = ntohl(reinterpret_cast<const sockaddr_in&>(ss).sin_addr.s_addr);
+    return true;
+  }
+  if (ss.ss_family == AF_INET6) {
+    const in6_addr& a6 = reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+      *out_host = (uint32_t(a6.s6_addr[12]) << 24) | (uint32_t(a6.s6_addr[13]) << 16) |
+                  (uint32_t(a6.s6_addr[14]) << 8) | uint32_t(a6.s6_addr[15]);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool is_local_network_v6(const in6_addr& a6) {
+  return IN6_IS_ADDR_LINKLOCAL(&a6) || (a6.s6_addr[0] & 0xfe) == 0xfc;  // fe80::/10 or ULA fc00::/7
+}
+
+static bool is_loopback_addr(const sockaddr_storage& ss) {
+  uint32_t ip4 = 0;
+  if (is_v4_or_mapped(ss, &ip4)) return (ip4 >> 24) == 127;
+  if (ss.ss_family == AF_INET6) {
+    return IN6_IS_ADDR_LOOPBACK(&reinterpret_cast<const sockaddr_in6&>(ss).sin6_addr);
+  }
+  return true;  // not an Internet socket
+}
+
+// Check that `peer` belongs to an active non-cellular, non-VPN interface's on-link prefix
+// matching `local`. Fails closed if membership cannot be established.
+bool peer_on_interface_subnet(const sockaddr_storage& local, const sockaddr_storage& peer,
+                              const ifaddrs* list) {
+  if (is_loopback_addr(peer)) return true;
+  if (!list) return false;
+  uint32_t local4 = 0, peer4 = 0;
+  const bool local_is_v4 = is_v4_or_mapped(local, &local4);
+  const bool peer_is_v4 = is_v4_or_mapped(peer, &peer4);
+  if (local_is_v4 != peer_is_v4) return false;
+
+  if (local_is_v4) {
+    if (!is_local_network_v4(local4) || !is_local_network_v4(peer4)) return false;
+    for (const ifaddrs* it = list; it; it = it->ifa_next) {
+      if (!it->ifa_name || !it->ifa_addr || !it->ifa_netmask) continue;
+      if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) continue;
+      if (is_non_lan_iface(it->ifa_name)) continue;
+      if (it->ifa_addr->sa_family != AF_INET || it->ifa_netmask->sa_family != AF_INET) continue;
+      const uint32_t if_ip = ntohl(reinterpret_cast<const sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr);
+      const uint32_t mask = ntohl(reinterpret_cast<const sockaddr_in*>(it->ifa_netmask)->sin_addr.s_addr);
+      if (if_ip != local4 || mask == 0 || mask == 0xffffffffu) continue;
+      if ((peer4 & mask) == (local4 & mask)) return true;
+    }
+    return false;
+  }
+
+  if (local.ss_family != AF_INET6 || peer.ss_family != AF_INET6) return false;
+  const auto& l6 = reinterpret_cast<const sockaddr_in6&>(local);
+  const auto& p6 = reinterpret_cast<const sockaddr_in6&>(peer);
+  if (!is_local_network_v6(l6.sin6_addr) || !is_local_network_v6(p6.sin6_addr)) return false;
+  const bool is_ll = IN6_IS_ADDR_LINKLOCAL(&l6.sin6_addr) && IN6_IS_ADDR_LINKLOCAL(&p6.sin6_addr);
+  if (is_ll && l6.sin6_scope_id && p6.sin6_scope_id && l6.sin6_scope_id != p6.sin6_scope_id) {
+    return false;
+  }
+  for (const ifaddrs* it = list; it; it = it->ifa_next) {
+    if (!it->ifa_name || !it->ifa_addr || !it->ifa_netmask) continue;
+    if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) continue;
+    if (is_non_lan_iface(it->ifa_name)) continue;
+    if (it->ifa_addr->sa_family != AF_INET6 || it->ifa_netmask->sa_family != AF_INET6) continue;
+    const auto& if6 = reinterpret_cast<const sockaddr_in6*>(it->ifa_addr)->sin6_addr;
+    const auto& m6 = reinterpret_cast<const sockaddr_in6*>(it->ifa_netmask)->sin6_addr;
+    if (memcmp(&if6, &l6.sin6_addr, 16) != 0) continue;
+    bool any_zero = false, any_one = false, match = true;
+    for (int i = 0; i < 16; ++i) {
+      if (m6.s6_addr[i] != 0xff) any_zero = true;
+      if (m6.s6_addr[i] != 0x00) any_one = true;
+      if ((p6.sin6_addr.s6_addr[i] & m6.s6_addr[i]) != (l6.sin6_addr.s6_addr[i] & m6.s6_addr[i])) {
+        match = false;
+        break;
+      }
+    }
+    if (any_zero && any_one && match) return true;
+  }
+  return false;
+}
+
+bool is_same_lan_peer(const sockaddr_storage& local, const sockaddr_storage& peer) {
+  if (is_loopback_addr(peer)) return true;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) != 0 || !list) return false;
+  const bool ok = peer_on_interface_subnet(local, peer, list);
+  freeifaddrs(list);
+  return ok;
+}
+
+static bool listener_lan_allowed(int fd) {
+  if (g_lan_listen_port_count == 0) return false;
+  int domain = 0;
+  socklen_t dlen = sizeof domain;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &dlen) != 0 ||
+      (domain != AF_INET && domain != AF_INET6))
+    return false;
+  int type = 0;
+  socklen_t tlen = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tlen) != 0 || type != SOCK_STREAM)
+    return false;
+  sockaddr_storage local{};
+  socklen_t llen = sizeof local;
+  if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) != 0) return false;
+  uint16_t port = 0;
+  if (local.ss_family == AF_INET)
+    port = ntohs(reinterpret_cast<const sockaddr_in&>(local).sin_port);
+  else if (local.ss_family == AF_INET6)
+    port = ntohs(reinterpret_cast<const sockaddr_in6&>(local).sin6_port);
+  return lan_listen_port_allowed(port);
+}
+}
 
 namespace idroid::trap {
 bool net_route_fd(int fd);
@@ -3758,11 +3938,12 @@ bool loopback(const sockaddr_storage& ss) {
   return true;  // not an Internet socket: nothing arrives from outside
 }
 
-// Except for a session-bound AirPlay callback, take only local connections. The firmware's launchd
-// listens for lockdownd (62078) and remote pairing on every interface; on the Android device
-// that would put them on its Wi-Fi. Bound to the loopback interface where the host allows it
-// (unprivileged since Linux 5.7), so that nothing from outside is even queued; accept_socket
-// turns away what arrives where it does not.
+// Except for a session-bound AirPlay callback or a TCP port explicitly allowlisted via
+// --lan-listen-ports, take only local connections. The firmware's launchd listens for
+// lockdownd (62078) and remote pairing on every interface; on the Android device that would
+// put them on its Wi-Fi. Unlisted listeners are bound to the loopback interface where the
+// host allows it (unprivileged since Linux 5.7), so nothing from outside is even queued;
+// accept_socket enforces the same allowlist and local-network peer filter.
 Sys listen_socket(int fd, int backlog) {
   int domain = 0;
   socklen_t len = sizeof domain;
@@ -3783,7 +3964,8 @@ Sys listen_socket(int fd, int backlog) {
       if (carplay_callback(fd, link, local.storage, nullptr)) return host(listen(fd, backlog));
     }
   }
-  if (!getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) && (domain == AF_INET || domain == AF_INET6) &&
+  if (!listener_lan_allowed(fd) && !getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &len) &&
+      (domain == AF_INET || domain == AF_INET6) &&
       setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) != 0)
     ILOG(kMissing, "listen fd %d: not bound to the loopback interface (%s)", fd, strerror(errno));
   return host(listen(fd, backlog));
@@ -3814,10 +3996,14 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   auto meta = socket_meta(fd, false);
   auto accepted = meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
   if (accepted) accepted->connect_attempted.store(true, std::memory_order_release);
-  if ((meta && meta->carplay_callback.load()) || (!local && !loopback(peer.storage))) {
-    Address here;
+  Address here;
+  const bool have_here = !getsockname(conn, here.ptr(), &here.len);
+  const bool lan_ok = !(meta && meta->carplay_callback.load()) &&
+                      listener_lan_allowed(fd) && have_here &&
+                      is_same_lan_peer(here.storage, peer.storage);
+  if ((meta && meta->carplay_callback.load()) || (!lan_ok && !local && !loopback(peer.storage))) {
     const auto link = wifi::carplay_link();
-    if (!accepted || getsockname(conn, here.ptr(), &here.len) ||
+    if (!accepted || !have_here ||
         !carplay_callback(fd, link, here.storage, &peer.storage) ||
         !wifi::watch_carplay_socket(conn, link)) {
       meta_close(conn);

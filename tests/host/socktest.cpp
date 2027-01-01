@@ -180,6 +180,10 @@ static uint64_t mock_time = 1000;
 
 namespace idroid {
 char g_exe_path[1024] = "/data/local/tmp/idroid/socktest";
+extern void add_lan_listen_ports(const char* spec);
+extern void clear_lan_listen_ports();
+extern bool peer_on_interface_subnet(const sockaddr_storage& local, const sockaddr_storage& peer,
+                                     const ifaddrs* list);
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -517,6 +521,235 @@ static void carplay_unfiltered() {
     }
     close_socket(listener);
   }
+  filter_error = 0;
+  wifi::active = {};
+  strcpy(g_exe_path, "/data/local/tmp/idroid/socktest");
+}
+
+static void lan_listen_policy() {
+  auto open = [](int type) { return static_cast<int>(call(B_socket, {2, uint64_t(type), 0}).v0); };
+  auto close_socket = [](int fd) {
+    trap::net_fd_closed(fd);
+    close(fd);
+  };
+  auto bind_any = [](int fd) {
+    darwin_in(kAddr, 0, 0);
+    return call(B_bind, {uint64_t(fd), G(kAddr), 16}).err;
+  };
+  auto bound_dev = [](int fd, char dev[16], socklen_t* len) {
+    memset(dev, 0, 16);
+    *len = 16;
+    return getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, len);
+  };
+  auto bound_port = [](int fd) -> uint16_t {
+    sockaddr_in local{};
+    socklen_t llen = sizeof local;
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) != 0) return 0;
+    return ntohs(local.sin_port);
+  };
+  auto peer_v4 = [](const char* ip) {
+    sockaddr_storage ss{};
+    auto& sin = reinterpret_cast<sockaddr_in&>(ss);
+    sin.sin_family = AF_INET;
+    inet_pton(AF_INET, ip, &sin.sin_addr);
+    return ss;
+  };
+  auto peer_v6 = [](const char* ip) {
+    sockaddr_storage ss{};
+    auto& sin6 = reinterpret_cast<sockaddr_in6&>(ss);
+    sin6.sin6_family = AF_INET6;
+    inet_pton(AF_INET6, ip, &sin6.sin6_addr);
+    return ss;
+  };
+
+  // Probe whether this host allows unprivileged SO_BINDTODEVICE("lo").
+  bool can_bind_lo = false;
+  {
+    int probe = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (probe >= 0) {
+      can_bind_lo = setsockopt(probe, SOL_SOCKET, SO_BINDTODEVICE, "lo", 3) == 0;
+      close(probe);
+    }
+  }
+
+  // 1. Default (empty allowlist): listener is pinned to loopback "lo" when supported.
+  clear_lan_listen_ports();
+  {
+    int fd = open(SOCK_STREAM);
+    char dev[16];
+    socklen_t dlen = 0;
+    bool ok = fd >= 0 && !bind_any(fd) && !call(B_listen, {uint64_t(fd), 4}).err;
+    if (can_bind_lo) ok = ok && bound_dev(fd, dev, &dlen) == 0 && !strcmp(dev, "lo");
+    check("default listen binds lo (when host allows)", ok);
+    close_socket(fd);
+  }
+
+  // 2. Allowlist only one TCP port: unlisted listener stays pinned to "lo" (when supported);
+  // allowlisted listener does not bind "lo" and accepts a local connection.
+  {
+    int allowed_fd = open(SOCK_STREAM);
+    int unlisted_fd = open(SOCK_STREAM);
+    check("bind allowed/unlisted sockets", allowed_fd >= 0 && unlisted_fd >= 0 &&
+          !bind_any(allowed_fd) && !bind_any(unlisted_fd));
+    uint16_t allowed_port = bound_port(allowed_fd);
+    uint16_t unlisted_port = bound_port(unlisted_fd);
+    char port_buf[16];
+    snprintf(port_buf, sizeof port_buf, "%u", allowed_port);
+    add_lan_listen_ports(port_buf);
+    char dev[16];
+    socklen_t dlen = 0;
+    bool unlisted_ok = allowed_port != unlisted_port && !call(B_listen, {uint64_t(unlisted_fd), 4}).err;
+    if (can_bind_lo) unlisted_ok = unlisted_ok && bound_dev(unlisted_fd, dev, &dlen) == 0 && !strcmp(dev, "lo");
+    check("unlisted TCP port still binds lo (when host allows)", unlisted_ok);
+    check("allowlisted TCP port does not bind lo",
+          !call(B_listen, {uint64_t(allowed_fd), 4}).err &&
+          bound_dev(allowed_fd, dev, &dlen) == 0 && (dlen == 0 || dev[0] == '\0'));
+    int peer = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(allowed_port);
+    bool connected = peer >= 0 && !connect(peer, reinterpret_cast<sockaddr*>(&dst), sizeof dst) &&
+                     readable(allowed_fd, 1000);
+    check("allowlisted peer connected", connected);
+    if (connected) {
+      auto r = call(B_accept, {uint64_t(allowed_fd), 0, 0});
+      check("allowlisted accept succeeds", !r.err && static_cast<int>(r.v0) >= 0);
+      if (!r.err) close_socket(static_cast<int>(r.v0));
+    }
+    if (peer >= 0) close(peer);
+    close_socket(unlisted_fd);
+    close_socket(allowed_fd);
+  }
+
+  // 2b. When SO_BINDTODEVICE("lo") is denied (older kernels), an unlisted TCP listener falls
+  // back cleanly and still accepts loopback while keeping accept-time isolation active.
+  {
+    filter_error = EPERM;
+    int fd = open(SOCK_STREAM);
+    check("fallback unlisted listener binds and listens",
+          fd >= 0 && !bind_any(fd) && !call(B_listen, {uint64_t(fd), 2}).err);
+    uint16_t p = bound_port(fd);
+    int peer = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(p);
+    bool connected = peer >= 0 && !connect(peer, reinterpret_cast<sockaddr*>(&dst), sizeof dst) &&
+                     readable(fd, 1000);
+    if (connected) {
+      auto r = call(B_accept, {uint64_t(fd), 0, 0});
+      check("fallback unlisted listener accepts loopback", !r.err && static_cast<int>(r.v0) >= 0);
+      if (!r.err) close_socket(static_cast<int>(r.v0));
+    } else {
+      check("fallback unlisted listener accepts loopback", false);
+    }
+    if (peer >= 0) close(peer);
+    close_socket(fd);
+    filter_error = 0;
+  }
+
+  // 3. On-link subnet filter: only peers sharing an active non-VPN/non-cellular interface's
+  // prefix with the receiving local endpoint are accepted (routed RFC 1918 / ULA are rejected).
+  {
+    struct SynthIf {
+      const char* name;
+      unsigned int flags;
+      sockaddr_storage addr;
+      sockaddr_storage mask;
+      ifaddrs node;
+    };
+    auto make_if_v4 = [&](SynthIf& s, const char* name, unsigned int flags, const char* ip, const char* m) {
+      s = {};
+      s.name = name;
+      s.flags = flags;
+      s.addr = peer_v4(ip);
+      s.mask = peer_v4(m);
+      s.node.ifa_name = const_cast<char*>(s.name);
+      s.node.ifa_flags = s.flags;
+      s.node.ifa_addr = reinterpret_cast<sockaddr*>(&s.addr);
+      s.node.ifa_netmask = reinterpret_cast<sockaddr*>(&s.mask);
+    };
+    auto make_if_v6 = [&](SynthIf& s, const char* name, unsigned int flags, const char* ip, const char* m) {
+      s = {};
+      s.name = name;
+      s.flags = flags;
+      s.addr = peer_v6(ip);
+      s.mask = peer_v6(m);
+      s.node.ifa_name = const_cast<char*>(s.name);
+      s.node.ifa_flags = s.flags;
+      s.node.ifa_addr = reinterpret_cast<sockaddr*>(&s.addr);
+      s.node.ifa_netmask = reinterpret_cast<sockaddr*>(&s.mask);
+    };
+    SynthIf ifs[6];
+    make_if_v4(ifs[0], "wlan0", IFF_UP | IFF_BROADCAST, "192.168.23.168", "255.255.255.0");
+    make_if_v4(ifs[1], "tun0", IFF_UP | IFF_POINTOPOINT, "10.8.0.1", "255.255.255.0");
+    make_if_v4(ifs[2], "rmnet_data0", IFF_UP | IFF_BROADCAST, "10.1.2.3", "255.255.255.0");
+    make_if_v6(ifs[3], "wlan0", IFF_UP | IFF_BROADCAST, "fd05::10", "ffff:ffff:ffff:ffff::");
+    make_if_v6(ifs[4], "wlan0", IFF_UP | IFF_BROADCAST, "fe80::1", "ffff:ffff:ffff:ffff::");
+    make_if_v4(ifs[5], "eth0", IFF_BROADCAST, "172.16.5.10", "255.255.255.0");  // down
+    for (int i = 0; i < 5; ++i) ifs[i].node.ifa_next = &ifs[i + 1].node;
+    const ifaddrs* list = &ifs[0].node;
+
+    const auto wlan_l4 = peer_v4("192.168.23.168");
+    const auto wlan_l6_ula = peer_v6("fd05::10");
+    const auto wlan_l6_ll = peer_v6("fe80::1");
+
+    check("on-link accepts loopback v4", peer_on_interface_subnet(wlan_l4, peer_v4("127.0.0.1"), list));
+    check("on-link accepts loopback v6", peer_on_interface_subnet(wlan_l6_ula, peer_v6("::1"), list));
+    check("on-link accepts same wlan0 v4 subnet", peer_on_interface_subnet(wlan_l4, peer_v4("192.168.23.50"), list));
+    check("on-link accepts v4-mapped same wlan0 subnet",
+          peer_on_interface_subnet(peer_v6("::ffff:192.168.23.168"), peer_v6("::ffff:192.168.23.50"), list));
+    check("on-link rejects routed RFC1918 10.0.0.5", !peer_on_interface_subnet(wlan_l4, peer_v4("10.0.0.5"), list));
+    check("on-link rejects adjacent 192.168.24.50", !peer_on_interface_subnet(wlan_l4, peer_v4("192.168.24.50"), list));
+    check("on-link rejects v4-mapped routed 10.0.0.5",
+          !peer_on_interface_subnet(peer_v6("::ffff:192.168.23.168"), peer_v6("::ffff:10.0.0.5"), list));
+    check("on-link rejects public 8.8.8.8", !peer_on_interface_subnet(wlan_l4, peer_v4("8.8.8.8"), list));
+    check("on-link rejects CGNAT 100.64.0.1", !peer_on_interface_subnet(wlan_l4, peer_v4("100.64.0.1"), list));
+    check("on-link rejects tun0 VPN peer", !peer_on_interface_subnet(peer_v4("10.8.0.1"), peer_v4("10.8.0.2"), list));
+    check("on-link rejects rmnet cellular peer", !peer_on_interface_subnet(peer_v4("10.1.2.3"), peer_v4("10.1.2.4"), list));
+    check("on-link accepts same ULA /64", peer_on_interface_subnet(wlan_l6_ula, peer_v6("fd05::20"), list));
+    check("on-link rejects routed ULA fd99::20", !peer_on_interface_subnet(wlan_l6_ula, peer_v6("fd99::20"), list));
+    check("on-link accepts same link-local /64", peer_on_interface_subnet(wlan_l6_ll, peer_v6("fe80::2"), list));
+    check("on-link rejects public v6", !peer_on_interface_subnet(wlan_l6_ula, peer_v6("2001:db8::2"), list));
+    check("on-link rejects down interface", !peer_on_interface_subnet(peer_v4("172.16.5.10"), peer_v4("172.16.5.20"), list));
+    check("on-link fails closed on null ifaddrs", !peer_on_interface_subnet(wlan_l4, peer_v4("192.168.23.50"), nullptr));
+  }
+
+  // 4. Even when the CarPlay callback port is allowlisted, strangers are still refused.
+  {
+    const uint32_t ip = htonl(INADDR_LOOPBACK);
+    wifi::active = {ip, htonl(0xff000000), ip, 9, 1};
+    wifi::bind_result = wifi::BindResult::kConfirmed;
+    strcpy(g_exe_path, "/usr/libexec/airplayd");
+    filter_error = EPERM;
+    int listener = open(SOCK_STREAM);
+    check("carplay callback binds", listener >= 0 && !bind_any(listener));
+    uint16_t cb_port = bound_port(listener);
+    char cb_buf[16];
+    snprintf(cb_buf, sizeof cb_buf, "%u", cb_port);
+    add_lan_listen_ports(cb_buf);
+    check("carplay callback listens", !call(B_listen, {uint64_t(listener), 2}).err);
+    sockaddr_in local{};
+    socklen_t llen = sizeof local;
+    sockaddr_in from{};
+    from.sin_family = AF_INET;
+    from.sin_addr.s_addr = htonl(0x7f000002);
+    int peer = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    bool arrived = peer >= 0 && !getsockname(listener, reinterpret_cast<sockaddr*>(&local), &llen) &&
+                   !bind(peer, reinterpret_cast<sockaddr*>(&from), sizeof from) &&
+                   !connect(peer, reinterpret_cast<sockaddr*>(&local), sizeof local) &&
+                   send(peer, "x", 1, MSG_NOSIGNAL) == 1 && readable(listener, 1000);
+    check("lan-listen carplay stranger arrived", arrived);
+    if (arrived) {
+      auto r = call(B_accept, {uint64_t(listener), 0, 0});
+      check("lan-listen still refuses carplay stranger", r.err == darwin::err(ECONNABORTED));
+    }
+    if (peer >= 0) close(peer);
+    close_socket(listener);
+  }
+
+  clear_lan_listen_ports();
   filter_error = 0;
   wifi::active = {};
   strcpy(g_exe_path, "/data/local/tmp/idroid/socktest");
@@ -5173,6 +5406,8 @@ int main() {
     close(dp[0]); close(dp[1]);
     close(unconn_s); close(unconn_d);
   }
+
+  lan_listen_policy();
 
   if (failures) {
     fprintf(stderr, "socktest: %d failed\n", failures);
