@@ -131,7 +131,17 @@ struct Api {
   }
 
   int connect(unsigned codec) const {
-    const char* path = codec == kVp9 ? kVp9Device : codec == kAv1 ? kAv1Device : codec == kHevc ? kHevcDevice : kDevice;
+    const char* src =
+        codec == kVp9 ? kVp9Device : codec == kAv1 ? kAv1Device : codec == kHevc ? kHevcDevice : kDevice;
+    // Stage the device path on the guest stack: libikernel.so is mapped below guest memory,
+    // so do_open's copy_in rejects pointers into ikernel's own .rodata with EFAULT.
+    char path[32];
+    Size i = 0;
+    while (i + 1 < sizeof(path) && src[i]) {
+      path[i] = src[i];
+      ++i;
+    }
+    path[i] = '\0';
     return open(path, 2);  // O_RDWR
   }
 };
@@ -754,16 +764,41 @@ int register_ios_hevc(unsigned type, Ref info, void* original_factory) {
   return rc;
 }
 
-int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
+static uintptr_t current_thread_tag() {
+#if defined(__aarch64__)
+  uintptr_t tp = 0;
+  asm volatile("mrs %0, tpidr_el0" : "=r"(tp));
+  return tp;
+#else
+  return 0;
+#endif
+}
+
+static void ensure_mac_decoders_registered() {
+  if (mac_reg_state.load(std::memory_order_acquire) == 2) return;
+  const uintptr_t self = current_thread_tag();
+  if (self && mac_reg_owner.load(std::memory_order_acquire) == self) return;
   int expected = 0;
   if (mac_reg_state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    mac_reg_owner.store(self, std::memory_order_release);
     register_mac_decoders();
+    mac_reg_owner.store(0, std::memory_order_release);
     mac_reg_state.store(2, std::memory_order_release);
   } else {
     while (mac_reg_state.load(std::memory_order_acquire) != 2) asm volatile("yield");
   }
+}
+
+int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
+  ensure_mac_decoders_registered();
   auto real_create =
       reinterpret_cast<int (*)(void*, void*, void*, void*, void*, void*, void*)>(active.create_session);
   return real_create(a0, a1, a2, a3, a4, a5, a6);
+}
+
+bool mac_is_hw_supported(unsigned codec) {
+  ensure_mac_decoders_registered();
+  auto real_fn = reinterpret_cast<bool (*)(unsigned)>(active.is_hw_supported);
+  return real_fn(codec);
 }
 }  // namespace idroid::avc

@@ -17,6 +17,7 @@ constexpr bool admitted(uint8_t reply, unsigned codec) {
 inline unsigned requested = 0;
 inline std::atomic<unsigned> registered{0};
 inline std::atomic<int> mac_reg_state{0};  // 0 = uninit, 1 = registering, 2 = done
+inline std::atomic<uintptr_t> mac_reg_owner{0};  // registering thread tag for re-entry escape
 inline std::atomic<bool> ios_hevc_hooked{false};
 inline constexpr char kService[] = "/usr/libexec/videocodecd";
 inline constexpr char kMacWebKitGpuSuffix[] =
@@ -55,7 +56,10 @@ inline unsigned mac_codecs(const char* exe) {
       path == "/System/Applications/QuickTime Player.app/Contents/MacOS/QuickTime Player" ||
       path == "/System/Applications/Photos.app/Contents/MacOS/Photos" ||
       path == "/System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/"
-              "QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService")
+              "QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService" ||
+      path.starts_with("/Applications/") ||
+      path.starts_with("/System/Volumes/Data/Applications/") ||
+      path.starts_with("/usr/local/bin/"))
     return kVideo;
   return 0;
 }
@@ -72,17 +76,20 @@ struct Target {
   uintptr_t factory;           // iOS built-in avc1 factory (0 on macOS: bundle fallback)
   uintptr_t hevc_factory;      // iOS built-in hvc1 factory (0 on macOS: bundle fallback)
   uintptr_t create_session;    // macOS VTDecompressionSessionCreateWithOptions (0 on iOS)
+  uintptr_t is_hw_supported = 0;  // macOS VTIsHardwareDecodeSupported (0 on iOS)
   unsigned mac_codecs = 0;
   bool aerial = false;
   unsigned panel_width = 0, panel_height = 0;
 };
 
 // iPhone14,7 24B156 and MacBookAir10,1 26B131. VTRegisterVideoDecoderWithInfo,
-// VTDecompressionSessionCreateWithOptions and dlsym are guest exports.
+// VTDecompressionSessionCreateWithOptions, VTIsHardwareDecodeSupported (0x196c42530,
+// resolved from VideoToolbox exports in the 26B131 dyld shared cache), and dlsym
+// are guest exports.
 // Never assume the same entry points or decoder ABI on another release or device.
 inline constexpr Target kTargets[] = {
     {false, 0x8f9fb4f80a791a26ull, 0x18e93db08, 0x18046058c, 0x245fc5234, 0x246181c98, 0},
-    {true, 0x26908b8edcb12448ull, 0x196e24f9c, 0x180461bcc, 0, 0, 0x196c23444},
+    {true, 0x26908b8edcb12448ull, 0x196e24f9c, 0x180461bcc, 0, 0, 0x196c23444, 0x196c42530},
 };
 
 // Active target selected by signals.cpp once the release cache UUID and code ranges match.
@@ -95,6 +102,8 @@ int create_hevc(unsigned codec, void* allocator, void** decoder);
 // keeps the built-in decoder registered for HEIC/alpha/still-image fallback and adds
 // create_hevc alongside it at a higher VTRating for hardware video playback.
 int register_ios_hevc(unsigned codec, void* info, void* original_factory);
-// Called in guest context once on the first VTDecompressionSessionCreateWithOptions in macOS.
+// Called in guest context once on the first VTDecompressionSessionCreateWithOptions or
+// VTIsHardwareDecodeSupported in macOS.
 int mac_create_session(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6);
+bool mac_is_hw_supported(unsigned codec);
 }  // namespace idroid::avc

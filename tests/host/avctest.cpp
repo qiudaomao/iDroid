@@ -70,11 +70,18 @@ void test_mac_codecs_and_is_service() {
   check(mac_codecs("/System/Library/Frameworks/QuickLookUI.framework/Versions/A/XPCServices/"
                    "QuickLookUIService.xpc/Contents/MacOS/QuickLookUIService") == kVideo,
         "QuickLookUIService gets full video set");
+  check(mac_codecs("/Applications/BytePlayer.app/Contents/MacOS/BytePlayer") == kVideo,
+        "/Applications app gets full video set");
+  check(mac_codecs("/System/Volumes/Data/Applications/Player.app/Contents/MacOS/Player") == kVideo,
+        "/System/Volumes/Data/Applications app gets full video set");
+  check(mac_codecs("/usr/local/bin/ffplay") == kVideo,
+        "/usr/local/bin player gets full video set");
   check(mac_codecs("/usr/bin/true") == 0, "unrelated binary gets 0");
 
   check(is_service(kService), "videocodecd is a service");
   check(is_service(kMacAerial), "WallpaperAerialsExtension is a service");
   check(is_service("/System/Applications/Photos.app/Contents/MacOS/Photos"), "Photos is a service");
+  check(is_service("/Applications/BytePlayer.app/Contents/MacOS/BytePlayer"), "BytePlayer is a service");
   check(!is_service(nullptr), "nullptr is not a service");
   check(!is_service("/System/Applications/Finder.app/Contents/MacOS/Finder"), "Finder is not a service");
 }
@@ -84,10 +91,12 @@ void test_targets() {
   check(!kTargets[0].mac && kTargets[1].mac, "target 0 is iOS, target 1 is macOS");
   check(kTargets[0].cache_fingerprint != kTargets[1].cache_fingerprint,
         "iOS and macOS fingerprints are distinct");
-  check(kTargets[0].factory != 0 && kTargets[0].hevc_factory != 0 && kTargets[0].create_session == 0,
+  check(kTargets[0].factory != 0 && kTargets[0].hevc_factory != 0 &&
+            kTargets[0].create_session == 0 && kTargets[0].is_hw_supported == 0,
         "iOS target provides built-in factories and no macOS hook");
-  check(kTargets[1].factory == 0 && kTargets[1].hevc_factory == 0 && kTargets[1].create_session != 0,
-        "macOS target provides create_session hook");
+  check(kTargets[1].factory == 0 && kTargets[1].hevc_factory == 0 &&
+            kTargets[1].create_session != 0 && kTargets[1].is_hw_supported != 0,
+        "macOS target provides create_session and is_hw_supported hooks");
 }
 
 }  // namespace

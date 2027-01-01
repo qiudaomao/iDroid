@@ -38,11 +38,13 @@ kernel. Software-only components such as Android's dav1d are excluded.
 Main 10 output needs Android 13+ and readable P010.
 
 macOS chooses a decoder in the client before starting a remote service.
-The first decompression session registers the requested factories in
-QuickTime Player, WebKit's GPU process, Photos and QuickLookUIService.
-WallpaperAerialsExtension only takes the HEVC path below. The bridge
-leaves file recognition and demuxing to the player. A player can reject
-an MP4 containing VP9 or AV1 before making any VideoToolbox call. Apps
+The first `VTIsHardwareDecodeSupported` or decompression session call
+registers the requested factories in QuickTime Player, WebKit's GPU process,
+Photos, QuickLookUIService, apps under `/Applications/` or
+`/System/Volumes/Data/Applications/`, and command-line tools under
+`/usr/local/bin/`. WallpaperAerialsExtension only takes the HEVC path below.
+The bridge leaves file recognition and demuxing to the player. A player can
+reject an MP4 containing VP9 or AV1 before making any VideoToolbox call. Apps
 using a bundled decoder are unaffected.
 
 To check a boot, play a local movie with B frames in QuickTime, pause,
