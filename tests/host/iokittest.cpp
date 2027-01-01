@@ -3954,6 +3954,39 @@ int main() {
                call_method(cont_conn, 44, {}, req, 16, 108).ret, bad_arg);
         expect("selector 44 short output -> BadArgument",
                call_method(cont_conn, 44, {}, req, sizeof req, 107).ret, bad_arg);
+        // Unlock-record selectors 55, 14, and 13 report unencrypted volumes (0 unlock records).
+        const uint8_t vol0[4] = {0, 0, 0, 0};
+        const uint8_t vol99[4] = {99, 0, 0, 0};
+        const auto r55 = call_method(cont_conn, 55, {}, vol0, sizeof vol0, 8);
+        expect("selector 55 unlock record count -> 8-byte 0",
+               r55.ret == 0 && inbandFrom(std::string(r55.payload.begin(), r55.payload.end())) == std::string(8, '\0'),
+               1);
+        expect("selector 55 out-of-range volume -> NotFound",
+               call_method(cont_conn, 55, {}, vol99, sizeof vol99, 8).ret, not_found);
+        expect("selector 55 short input -> BadArgument",
+               call_method(cont_conn, 55, {}, vol0, 3, 8).ret, bad_arg);
+        expect("selector 55 short output -> BadArgument",
+               call_method(cont_conn, 55, {}, vol0, sizeof vol0, 7).ret, bad_arg);
+        const uint8_t list_req[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t list_req99[8] = {99, 0, 0, 0, 0, 0, 0, 0};
+        const auto r14 = call_method(cont_conn, 14, {}, list_req, sizeof list_req, 8);
+        expect("selector 14 unlock record list -> 8-byte 0",
+               r14.ret == 0 && inbandFrom(std::string(r14.payload.begin(), r14.payload.end())) == std::string(8, '\0'),
+               1);
+        expect("selector 14 out-of-range volume -> NotFound",
+               call_method(cont_conn, 14, {}, list_req99, sizeof list_req99, 8).ret, not_found);
+        expect("selector 14 short input -> BadArgument",
+               call_method(cont_conn, 14, {}, list_req, 7, 8).ret, bad_arg);
+        expect("selector 14 short output -> BadArgument",
+               call_method(cont_conn, 14, {}, list_req, sizeof list_req, 7).ret, bad_arg);
+        uint8_t get_req[24] = {};
+        expect("selector 13 get unlock record -> unix_err(ENOENT)",
+               call_method(cont_conn, 13, {}, get_req, sizeof get_req, 0).ret, 0x0000c002);
+        expect("selector 13 short input -> BadArgument",
+               call_method(cont_conn, 13, {}, get_req, 23, 0).ret, bad_arg);
+        get_req[0] = 99;
+        expect("selector 13 out-of-range volume -> NotFound",
+               call_method(cont_conn, 13, {}, get_req, sizeof get_req, 0).ret, not_found);
       }
       fflush(stdout);
       _exit(failures ? 1 : 0);

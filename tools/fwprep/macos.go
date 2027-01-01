@@ -1923,10 +1923,12 @@ func removeLegacyMacDesktopBackdrop(root string) error {
 }
 
 const (
-	macDefaultUser           = "darwin"
-	macDefaultPassword       = "darwin"
-	macPasswordHint          = "Password: darwin"
-	macDarwinGUID            = "DAC00501-0000-4000-8000-000000000501"
+	macDefaultUser             = "darwin"
+	macDefaultPassword         = "darwin"
+	macPasswordHint            = "Password: darwin"
+	macShadowHashAuth          = ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>"
+	macDisabledSecureTokenAuth = ";DisabledTags;SecureToken"
+	macDarwinGUID              = "DAC00501-0000-4000-8000-000000000501"
 	macAdminGroupGUID        = "DAC00080-0000-4000-8000-000000000080"
 	macDeveloperGroupGUID    = "DAC00204-0000-4000-8000-000000000204"
 	macLoginHintStamp        = "System/Library/Caches/idroid/login-hint.version"
@@ -2167,7 +2169,8 @@ func macDefaultUserRecord() (map[string]any, error) {
 		"generateduid":          []string{macDarwinGUID},
 		"record_daemon_version": []string{"10070000"},
 		"authentication_authority": []string{
-			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+			macShadowHashAuth,
+			macDisabledSecureTokenAuth,
 		},
 		"ShadowHashData":    [][]byte{shadowBytes},
 		"accountPolicyData": [][]byte{macDefaultAccountPolicy()},
@@ -2261,18 +2264,27 @@ func refreshMacDarwinShadowHash(root string) error {
 		return errors.New("decode darwin.plist: empty user record")
 	}
 	changed := false
+	auths := plistStringSlice(userRec["authentication_authority"])
 	hasShadowAuth := false
-	for _, a := range plistStringSlice(userRec["authentication_authority"]) {
+	hasDisabledSecureToken := false
+	for _, a := range auths {
 		if strings.Contains(a, ";ShadowHash;") {
 			hasShadowAuth = true
-			break
+		}
+		if strings.HasPrefix(a, ";DisabledTags;") && strings.Contains(a, "SecureToken") {
+			hasDisabledSecureToken = true
 		}
 	}
 	if !hasShadowAuth {
-		userRec["authentication_authority"] = []string{
-			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
-		}
+		auths = append(auths, macShadowHashAuth)
 		changed = true
+	}
+	if !hasDisabledSecureToken {
+		auths = append(auths, macDisabledSecureTokenAuth)
+		changed = true
+	}
+	if changed {
+		userRec["authentication_authority"] = auths
 	}
 	if !macUserHasValidShadowHash(userRec) {
 		shadowBytes, err := macDefaultShadowHash()
@@ -2353,7 +2365,8 @@ func resetMacDarwinPassword(root string) error {
 			userRec["generateduid"] = []string{macDarwinGUID}
 		}
 		userRec["authentication_authority"] = []string{
-			";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>",
+			macShadowHashAuth,
+			macDisabledSecureTokenAuth,
 		}
 		userRec["ShadowHashData"] = [][]byte{shadowBytes}
 		userRec["accountPolicyData"] = [][]byte{macDefaultAccountPolicy()}
