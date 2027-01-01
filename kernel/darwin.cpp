@@ -139,6 +139,24 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 }
 
 
+}  // namespace idroid::darwin
+
+namespace idroid::proc {
+// proc.cpp's; weak, so that a program built with this file and not that one (the host
+// tests) shows a terminal as any other device.
+void pty_ids(unsigned n, uint32_t* uid_out, uint32_t* gid_out) __attribute__((weak));
+uint32_t pty_owner(unsigned n) __attribute__((weak));
+uint32_t pty_gid(unsigned n) __attribute__((weak));
+bool pty_mode(unsigned n, uint16_t* out) __attribute__((weak));
+bool set_pty_mode(unsigned n, uint32_t mode) __attribute__((weak));
+}  // namespace idroid::proc
+
+namespace idroid::darwin {
+
+static bool is_devpts(const struct ::stat& st) {
+  return S_ISCHR(st.st_mode) && major(st.st_rdev) == 136;
+}
+
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   struct ::stat st;
@@ -148,6 +166,18 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   if (S_ISLNK(st.st_mode)) {
     if (g_set_symlink_mode)
       g_set_symlink_mode(st.st_dev, st.st_ino, static_cast<uint16_t>(perms));
+    return 0;
+  }
+  if (is_devpts(st)) {
+    // Android SELinux denies untrusted apps setattr (chmod/fchmod) on devpts nodes
+    // with EACCES. Try host chmod best-effort (preserving owner rw) and store the
+    // guest-visible mode in the shared PTY table.
+    uint32_t host_perms = (perms & 0777) | 0600;
+    r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
+    if (r != 0 && errno != EACCES && errno != EPERM) return err(errno);
+    const int saved_errno = r != 0 ? errno : 0;
+    const bool stored = proc::set_pty_mode && proc::set_pty_mode(minor(st.st_rdev), perms);
+    if (r != 0 && !stored) return err(saved_errno);
     return 0;
   }
   uint32_t host_perms = (perms & 0777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
@@ -796,16 +826,6 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
   return 0;
 }
 
-}  // namespace idroid::darwin
-
-namespace idroid::proc {
-// proc.cpp's; weak, so that a program built with this file and not that one (the host
-// tests) shows a terminal as any other device.
-uint32_t pty_owner(unsigned n) __attribute__((weak));
-}  // namespace idroid::proc
-
-namespace idroid::darwin {
-
 // fgetxattr, also of an O_PATH descriptor: it has no xattrs of its own (EBADF), and its
 // /proc/self/fd/N name leads to the same open file.
 static ssize_t open_file_xattr(int fd, const char* key, void* data, size_t size) {
@@ -837,12 +857,25 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     }
   }
   if (!need_owner && !need_mode) return;
-  if (need_owner && proc::pty_owner && S_ISCHR(st.st_mode) && major(st.st_rdev) == 136) {
-    // A pseudo-terminal's far end (Linux's devpts major; the minor is its number): the
-    // user grantpt gave it to, with the group tty, as XNU's pty_grant makes it. The host's
-    // node is the app's user's, whom the guest sees as root. Its mode is the host's.
-    st.st_uid = proc::pty_owner(minor(st.st_rdev));
-    st.st_gid = 4;
+  if (is_devpts(st)) {
+    // A pseudo-terminal's far end (Linux's devpts major; the minor is its number):
+    // owner/group from grantpt or chown, and mode from chmod (kept in shm because
+    // Android SELinux denies chmod on devpts).
+    const unsigned ptn = minor(st.st_rdev);
+    if (need_owner) {
+      if (proc::pty_ids) {
+        uint32_t u = 0, g = 4;
+        proc::pty_ids(ptn, &u, &g);
+        st.st_uid = u;
+        st.st_gid = g;
+      } else if (proc::pty_owner) {
+        st.st_uid = proc::pty_owner(ptn);
+        st.st_gid = proc::pty_gid ? proc::pty_gid(ptn) : 4;
+      }
+    }
+    uint16_t m = 0;
+    if (need_mode && proc::pty_mode && proc::pty_mode(ptn, &m))
+      st.st_mode = (st.st_mode & S_IFMT) | (m & 07777);
     return;
   }
   if (immutable) {

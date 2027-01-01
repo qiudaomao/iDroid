@@ -9,6 +9,7 @@
 // allowed for anyone holding the descriptor.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -362,6 +363,76 @@ int main() {
     if (lost_updates) fprintf(stderr, "  lost_updates=%d chown_errs=%d\n", lost_updates, chown_errs);
     close(race_fd);
     unlink(race_path);
+  }
+
+  // Production shared PTY metadata table: coherent uid/gid pair, boundary rejection, and reset.
+  {
+    uint32_t puid = 0, pgid = 0;
+    uint16_t pmode = 0;
+    proc::set_pty_ids(7, 501, 20);
+    proc::pty_ids(7, &puid, &pgid);
+    check(puid == 501 && pgid == 20, "PTY shared slot publishes coherent uid/gid pair");
+    check(proc::set_pty_mode(7, 02620) && proc::pty_mode(7, &pmode) && pmode == 02620,
+          "PTY shared slot records and reports mode including S_ISGID");
+    check(!proc::set_pty_mode(proc::kMaxPtys, 0600), "PTY shared slot rejects index == kMaxPtys");
+    proc::forget_pty_owner(7);
+    check(!proc::pty_mode(7, &pmode), "forget_pty_owner clears PTY mode");
+    proc::pty_ids(7, &puid, &pgid);
+    check(pgid == 4, "forget_pty_owner resets PTY gid to tty (4)");
+
+    int ptmx = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int unlock = 0;
+    unsigned int ptn = 0;
+    if (ptmx >= 0 && ioctl(ptmx, 0x40045431u, &unlock) == 0 &&
+        ioctl(ptmx, 0x80045430u, &ptn) == 0 && ptn < proc::kMaxPtys) {
+      char slave[64];
+      snprintf(slave, sizeof slave, "/dev/pts/%u", ptn);
+      int slave_fd = open(slave, O_RDWR | O_NOCTTY | O_CLOEXEC);
+      if (slave_fd >= 0) {
+        check(fchmod_extended(slave_fd, 4321, 502, 02620) == 0 &&
+                  guest_state(slave_fd, &mode, &uid, &gid) &&
+                  uid == 4321 && gid == 502 && mode == 02620,
+              "root sets PTY owner, group, and setgid mode via fchmod_extended");
+        check(proc::assume_identity(9999, 9999) == 0, "non-owner assumes 9999:9999 for PTY test");
+        check(chmod_fd_or_path(nullptr, slave_fd, 0666, true) == EPERM,
+              "non-owner fchmod on PTY is EPERM");
+        check(chmod_fd_or_path(slave, -1, 0666, true) == EPERM,
+              "non-owner chmod on PTY path is EPERM");
+        check(fchmod_extended(slave_fd, proc::kAuthIdNone, proc::kAuthIdNone, 0666) == EPERM,
+              "non-owner fchmod_extended mode-only change on PTY is EPERM");
+        check(guest_state(slave_fd, &mode, &uid, &gid) &&
+                  uid == 4321 && gid == 502 && mode == 02620,
+              "denied non-owner PTY mode changes leave metadata untouched");
+        check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0 &&
+                  proc::assume_identity(4321, 4321) == 0,
+              "PTY owner assumes 4321:4321");
+        check(chown_fd_or_path(nullptr, slave_fd, 0xffffffffu, 4321, true) == 0 &&
+                  guest_state(slave_fd, &mode, &uid, &gid) &&
+                  uid == 4321 && gid == 4321 && mode == 0620,
+              "PTY owner group-only chown clears S_ISGID");
+        check(fchmod_extended(slave_fd, proc::kAuthIdNone, proc::kAuthIdNone, 0600) == 0 &&
+                  guest_state(slave_fd, &mode, &uid, &gid) && mode == 0600,
+              "PTY owner may change mode via fchmod_extended");
+        int opath_fd = open(slave, O_PATH | O_CLOEXEC);
+        if (opath_fd >= 0) {
+          int opath_rc = darwin::set_guest_mode(nullptr, opath_fd, 0777);
+          if (opath_rc != 0) {
+            check(opath_rc == EBADF && guest_state(slave_fd, &mode, &uid, &gid) && mode == 0600,
+                  "unexpected host fchmod failure preserves previous PTY mode");
+          } else {
+            // Android Bionic's fchmod() handles O_PATH descriptors via /proc/self/fd.
+            check(fchmod_extended(slave_fd, proc::kAuthIdNone, proc::kAuthIdNone, 0600) == 0,
+                  "restore PTY mode when host fchmod accepts O_PATH");
+          }
+          close(opath_fd);
+        }
+        check(proc::assume_identity(proc::kAuthIdNone, proc::kAuthIdNone) == 0,
+              "caller returns to root after PTY test");
+        close(slave_fd);
+      }
+      proc::forget_pty_owner(ptn);
+    }
+    if (ptmx >= 0) close(ptmx);
   }
 
   // Drop the process credentials (keeping supplementary group 505) to confirm non-root

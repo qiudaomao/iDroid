@@ -37,10 +37,15 @@ void* shared_slot(const char* name, size_t size);
 // numbered kMaxPtys and above, and one not granted, are the caller's own.
 inline constexpr unsigned kMaxPtys = 1024;
 void set_pty_owner(unsigned n, uint32_t uid);
+void set_pty_ids(unsigned n, uint32_t uid, uint32_t gid);
+bool set_pty_mode(unsigned n, uint32_t mode);
 // A new pair took number n (an open of /dev/ptmx): the grant of the pair that had it before
 // is gone with that pair.
 void forget_pty_owner(unsigned n);
+void pty_ids(unsigned n, uint32_t* uid_out, uint32_t* gid_out);
 uint32_t pty_owner(unsigned n);
+uint32_t pty_gid(unsigned n);
+bool pty_mode(unsigned n, uint16_t* out);
 
 // The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
 // futex-woken after the events it follows: exec, fork and exit of the processes it has

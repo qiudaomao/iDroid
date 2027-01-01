@@ -6,6 +6,7 @@
 // sealed System volume path/time handling, and xattr-backed guest mode/flags/crtime.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -41,6 +42,27 @@ bool is_immutable(const char*) { return false; }
 
 namespace proc {
 Cred& cred() { return g_cred; }
+static uint32_t g_pty_uid = 501;
+static uint32_t g_pty_gid = 4;
+static bool g_pty_has_mode[1024]{};
+static uint16_t g_pty_mode[1024]{};
+void pty_ids(unsigned, uint32_t* uid_out, uint32_t* gid_out) {
+  if (uid_out) *uid_out = g_pty_uid;
+  if (gid_out) *gid_out = g_pty_gid;
+}
+uint32_t pty_owner(unsigned) { return g_pty_uid; }
+uint32_t pty_gid(unsigned) { return g_pty_gid; }
+bool set_pty_mode(unsigned n, uint32_t mode) {
+  if (n >= 1024) return false;
+  g_pty_has_mode[n] = true;
+  g_pty_mode[n] = static_cast<uint16_t>(mode & 07777u);
+  return true;
+}
+bool pty_mode(unsigned n, uint16_t* out) {
+  if (n >= 1024 || !g_pty_has_mode[n]) return false;
+  if (out) *out = g_pty_mode[n];
+  return true;
+}
 }  // namespace proc
 
 void logf(const char*, ...) {}
@@ -337,6 +359,40 @@ void test_guest_xattr_metadata() {
   rmdir(dir);
 }
 
+void test_devpts_metadata() {
+  proc::g_pty_uid = 501;
+  proc::g_pty_gid = 4;
+  check(proc::set_pty_mode(7, 0620), "set_pty_mode records in-range slot");
+  check(!proc::set_pty_mode(1024, 0600), "set_pty_mode rejects slot >= kMaxPtys");
+
+  struct stat st{};
+  st.st_mode = S_IFCHR | 0600;
+  st.st_rdev = makedev(136, 7);
+  d::apply_guest_mode(st, "/dev/pts/7", -1, true, true, true);
+  check(st.st_uid == 501, "devpts applies pty_owner");
+  check(st.st_gid == 4, "devpts applies pty_gid");
+  check(S_ISCHR(st.st_mode) && (st.st_mode & 07777) == 0620, "devpts applies pty_mode preserving S_IFCHR");
+
+  int ptmx = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+  if (ptmx >= 0) {
+    int unlock = 0;
+    unsigned int ptn = 0;
+    if (ioctl(ptmx, 0x40045431u, &unlock) == 0 && ioctl(ptmx, 0x80045430u, &ptn) == 0 && ptn < 1024) {
+      char slave[64];
+      snprintf(slave, sizeof slave, "/dev/pts/%u", ptn);
+      check(d::set_guest_mode(slave, -1, 0620) == 0, "set_guest_mode on live devpts succeeds");
+      uint16_t recorded = 0;
+      check(proc::pty_mode(ptn, &recorded) && recorded == 0620, "set_guest_mode records devpts mode");
+      struct stat pst{};
+      if (stat(slave, &pst) == 0) {
+        d::apply_guest_mode(pst, slave, -1, true, true, true);
+        check((pst.st_mode & 07777) == 0620, "apply_guest_mode reports recorded devpts mode");
+      }
+    }
+    close(ptmx);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -348,6 +404,7 @@ int main() {
   test_stat_and_rusage();
   test_sealed_volume_and_times();
   test_guest_xattr_metadata();
+  test_devpts_metadata();
   if (g_failures) {
     fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

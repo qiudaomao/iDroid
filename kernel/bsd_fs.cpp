@@ -3103,6 +3103,14 @@ int32_t volume_dev(int fd) {
 // Passing a uid or gid other than -1 clears S_ISUID and S_ISGID on non-symlinks, matching XNU.
 // The target is pinned with O_PATH and mutated through /proc/self/fd/N under AttrHold so
 // concurrent path replacement, descriptor reuse, or chmod cannot lose updates or retarget writes.
+static bool is_devpts_stat(const struct stat& st) {
+  return S_ISCHR(st.st_mode) && major(st.st_rdev) == 136;
+}
+
+static bool pty_mode_allowed(const struct stat& st, const proc::Cred& cr) {
+  return !is_devpts_stat(st) || cr.euid == 0 || cr.euid == st.st_uid;
+}
+
 int chown_fd_or_path(const char* hp, int fd, uint32_t uid, uint32_t gid, bool follow,
                      bool as_dir = false) {
   const bool by_fd = hp == nullptr;
@@ -3135,8 +3143,14 @@ int chown_fd_or_path(const char* hp, int fd, uint32_t uid, uint32_t gid, bool fo
       } else if (d::is_read_only_fd(held)) {
         err_own = d::EROFS_;
       } else if (!is_link) {
-        err_own = d::set_owner(proc_path, -1, uid == 0xffffffffu ? st.st_uid : uid,
-                               gid == 0xffffffffu ? st.st_gid : gid, true);
+        if (is_devpts_stat(st)) {
+          proc::set_pty_ids(minor(st.st_rdev), uid == 0xffffffffu ? st.st_uid : uid,
+                            gid == 0xffffffffu ? st.st_gid : gid);
+          err_own = 0;
+        } else {
+          err_own = d::set_owner(proc_path, -1, uid == 0xffffffffu ? st.st_uid : uid,
+                                 gid == 0xffffffffu ? st.st_gid : gid, true);
+        }
         if (!err_own && (uid != 0xffffffffu || gid != 0xffffffffu) &&
             (st.st_mode & (S_ISUID | S_ISGID))) {
           err_own = d::set_guest_mode(
@@ -3175,8 +3189,17 @@ int chmod_fd_or_path(const char* hp, int fd, uint32_t mode, bool follow, bool as
   int r;
   {
     AttrHold attr_hold(st);
-    r = S_ISLNK(st.st_mode) ? d::set_guest_mode(nullptr, held, mode, false)
-                            : d::set_guest_mode(proc_path, -1, mode, true);
+    if (is_devpts_stat(st)) {
+      struct stat gst = st;
+      d::apply_guest_mode(gst, proc_path, -1, true, true, false);
+      const proc::Cred& cr = proc::cred();
+      r = !pty_mode_allowed(gst, cr)
+              ? d::EPERM_
+              : d::set_guest_mode(proc_path, -1, mode, true);
+    } else {
+      r = S_ISLNK(st.st_mode) ? d::set_guest_mode(nullptr, held, mode, false)
+                              : d::set_guest_mode(proc_path, -1, mode, true);
+    }
   }
   close(held);
   return r;
@@ -3210,10 +3233,16 @@ int fchmod_extended(int held, uint32_t uid, uint32_t gid, int32_t mode, const vo
     return d::EPERM_;
   if (acl && ((cr.euid != 0 && st.st_uid != cr.euid) || (d::get_guest_flags(file, -1) & kNoChange)))
     return d::EPERM_;
+  if (mode != -1 && !pty_mode_allowed(st, cr)) return d::EPERM_;
   int r = acl ? d::set_guest_acl(file, -1, true, acl, acl_len) : 0;
-  if (!r && (uid != 0xffffffffu || gid != 0xffffffffu))
-    r = d::set_owner(file, -1, uid == 0xffffffffu ? st.st_uid : uid,
-                     gid == 0xffffffffu ? st.st_gid : gid);
+  if (!r && (uid != 0xffffffffu || gid != 0xffffffffu)) {
+    if (S_ISCHR(st.st_mode) && major(st.st_rdev) == 136)
+      proc::set_pty_ids(minor(st.st_rdev), uid == 0xffffffffu ? st.st_uid : uid,
+                        gid == 0xffffffffu ? st.st_gid : gid);
+    else
+      r = d::set_owner(file, -1, uid == 0xffffffffu ? st.st_uid : uid,
+                       gid == 0xffffffffu ? st.st_gid : gid);
+  }
   if (!r && mode != -1) r = d::set_guest_mode(file, -1, static_cast<uint32_t>(mode));
   return r;
 }
