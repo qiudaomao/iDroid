@@ -16,14 +16,17 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
 
     /** A permission taken back in Android's settings turns off what it was for, as the switches show it. */
     override fun shown() {
-        if (!device.iphone()) return
-        if (MicLink.optedIn(a) && !MicLink.enabled(a)) MicLink.toggle(a, false)
-        if (CellularLink.optedIn(a) && !CellularLink.granted(a)) CellularLink.toggle(a, false)
+        val device = device
+        if (MicLink.supported(device) && MicLink.optedIn(a, device) && !MicLink.enabled(a, device)) {
+            MicLink.toggle(a, false)
+        }
+        if (device.iphone() && CellularLink.optedIn(a) && !CellularLink.granted(a)) CellularLink.toggle(a, false)
     }
 
     override fun sections(): List<Section> = buildList {
         val device = device
-        if (device.iphone()) phone()
+        if (device.iphone()) phone(device)
+        if (device == Device.MAC) add(micSection(device))
         if (device.ios()) {
             add(Section(
                 listOf(switch(
@@ -39,7 +42,14 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
         add(permissions(device))
     }
 
-    private fun MutableList<Section>.phone() {
+    private fun micSection(device: Device) = Section(listOf(
+        SwitchItem(text(R.string.mic_input), MicLink.enabled(a, device), "audio 录音 语音") {
+            MicLink.toggle(a, it)
+            a.changed()
+        },
+    ))
+
+    private fun MutableList<Section>.phone(device: Device) {
         add(Section(
             listOfNotNull(
                 switch(R.string.settings_camera, CameraLink.ENABLED, unset = true, keywords = "相机 摄像头"),
@@ -48,12 +58,7 @@ internal class HardwarePage(a: SettingsActivity) : SettingsPage(a) {
             ),
             footer = text(R.string.settings_camera_detail),
         ))
-        add(Section(listOf(
-            SwitchItem(text(R.string.mic_input), MicLink.enabled(a), "audio 录音 语音") {
-                MicLink.toggle(a, it)
-                a.changed()
-            },
-        )))
+        add(micSection(device))
         add(Section(
             listOf(switch(
                 R.string.settings_audio_effects, MainActivity.AUDIO_EFFECTS, keywords = "sound dolby equalizer 音效 均衡器",

@@ -461,12 +461,24 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+// On macOS 15+, CoreAudio hosts third-party HAL plug-ins out-of-process in
+// com.apple.audio.Core-Audio-Driver-Service.helper.
+bool audio_server_allowed() {
+  static constexpr const char* kMacDriverHelper =
+      "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
+      "com.apple.audio.Core-Audio-Driver-Service.helper";
+  if (identity::mac())
+    return !strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper);
+  return !strcmp(g_exe_path, "/usr/libexec/audiomxd");
+}
+
 // Guest processes share the host UID. Keep both FIFOs outside the guest root and
-// restrict the device nodes to the iPhone audio service.
+// restrict the device nodes to the iPhone or macOS audio service.
 Sys open_microphone(int dflags, bool demand) {
   // Keep a reader on the demand pipe even when the panel loses focus. PCM is read-only.
   const int mode = demand ? d::O_RDWR_ : d::O_RDONLY_;
-  if (!identity::phone() || strcmp(g_exe_path, "/usr/libexec/audiomxd") ||
+  if (!(identity::phone() || identity::mac()) || !audio_server_allowed() ||
       dflags != (mode | d::O_NONBLOCK_ | d::O_CLOEXEC_))
     return Sys::fail(d::EACCES_);
   char fifo[path::kMax];
@@ -1350,16 +1362,8 @@ Sys do_open_impl(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode
   if (!strcmp(host_path, "/dev/idroid-mic-demand")) return open_microphone(dflags, true);
   if (!strcmp(host_path, hostlink::kAudioDevice)) {
     // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
-    // so nothing else may hold it first. On macOS 15+, CoreAudio hosts third-party HAL plug-ins
-    // out-of-process in com.apple.audio.Core-Audio-Driver-Service.helper.
-    static constexpr const char* kMacDriverHelper =
-        "/System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
-        "com.apple.audio.Core-Audio-Driver-Service.helper.xpc/Contents/MacOS/"
-        "com.apple.audio.Core-Audio-Driver-Service.helper";
-    bool allowed = identity::mac()
-                       ? (!strcmp(g_exe_path, "/usr/sbin/coreaudiod") || !strcmp(g_exe_path, kMacDriverHelper))
-                       : !strcmp(g_exe_path, "/usr/libexec/audiomxd");
-    if (!allowed) return Sys::fail(d::EPERM_);
+    // so nothing else may hold it first.
+    if (!audio_server_allowed()) return Sys::fail(d::EPERM_);
     return host(hostlink::audio_open(lflags & O_CLOEXEC));
   }
   if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
