@@ -53,6 +53,15 @@ static inline int idroid_installed_look_in_owner(int is_extension, int bundle_fo
   return is_extension && !bundle_found && owner_named;
 }
 
+// Whether an install may proceed once an installed bundle has been looked up: if an installed
+// bundle was found (`bundle_found != 0`) but its executable cannot be identified (`exe_found == 0`),
+// refuse rather than falling back to the fresh-install path or signing with a generated group.
+static inline enum idroid_installed_choice idroid_installed_bundle_exe(int bundle_found,
+                                                                       int exe_found) {
+  if (!bundle_found) return IDROID_INSTALLED_NONE;
+  return exe_found ? IDROID_INSTALLED_FOUND : IDROID_INSTALLED_REFUSE;
+}
+
 #ifdef __cplusplus
 }
 #endif

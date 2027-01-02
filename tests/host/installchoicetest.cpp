@@ -86,6 +86,18 @@ int main() {
     check(idroid_installed_choose(NULL) == IDROID_INSTALLED_REFUSE,
           "no facts at all refuses rather than sign a fresh install");
   }
+  {
+    // An installed bundle whose executable cannot be identified must stop rather than enter the
+    // fresh-install path.
+    check(idroid_installed_bundle_exe(0, 0) == IDROID_INSTALLED_NONE,
+          "absent installed bundle is a fresh install");
+    check(idroid_installed_bundle_exe(1, 1) == IDROID_INSTALLED_FOUND,
+          "installed bundle with executable proceeds as update");
+    check(idroid_installed_bundle_exe(1, 0) == IDROID_INSTALLED_REFUSE,
+          "installed bundle without identifiable executable refuses rather than fresh install");
+    check(idroid_installed_bundle_exe(0, 1) == IDROID_INSTALLED_NONE,
+          "no bundle found stays fresh install");
+  }
 
   if (failures) {
     printf("%d checks failed\n", failures);

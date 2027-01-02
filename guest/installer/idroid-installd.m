@@ -526,6 +526,8 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
   // arm64_32, is left as it shipped: replacement is required only where it can happen.
   const BOOL replace = main && allowResign && adhoc_file_has_arm64(path.fileSystemRepresentation);
   NSString *installedExePath = nil;
+  NSString *scopeId = ident;
+  BOOL ownerInstalled = NO;
   if (replace) {
     LSApplicationProxy *installed =
         [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:ident];
@@ -544,6 +546,7 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
         LSApplicationProxy *container =
             [NSClassFromString(@"LSApplicationProxy") applicationProxyForIdentifier:containerId];
         NSString *containerPath = container.bundleURL.path;
+        if (isAppex && containerPath.length) ownerInstalled = YES;
         NSString *plugins = [containerPath stringByAppendingPathComponent:@"PlugIns"];
         NSFileManager *files = NSFileManager.defaultManager;
         for (NSString *entry in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
@@ -559,6 +562,7 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
     NSDictionary *ownerInfo = (isAppex && appDir.length) ? bundleInfo(appDir, cache) : nil;
     id ownerName = ownerInfo[@"CFBundleIdentifier"];
     NSString *ownerId = [ownerName isKindOfClass:NSString.class] ? ownerName : nil;
+    if (ownerId.length) scopeId = ownerId;
     if (idroid_installed_look_in_owner(isAppex ? 1 : 0, bundle.length ? 1 : 0,
                                        ownerId.length ? 1 : 0)) {
       BOOL ownerExisted = NO;
@@ -568,17 +572,23 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
                                                                                    error:nil] url];
       if (ownerExisted && ownerURL.path.length) {
         NSFileManager *files = NSFileManager.defaultManager;
-        for (NSString *file in [files contentsOfDirectoryAtPath:ownerURL.path error:NULL]) {
-          if (![file.pathExtension isEqualToString:@"app"]) continue;
-          NSString *plugins = [[ownerURL.path stringByAppendingPathComponent:file]
-              stringByAppendingPathComponent:@"PlugIns"];
-          for (NSString *ext in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
-            if (![ext.pathExtension isEqualToString:@"appex"]) continue;
-            NSString *candidate = [plugins stringByAppendingPathComponent:ext];
-            NSDictionary *candidateInfo = bundleInfo(candidate, cache);
-            if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+        NSArray *ownerContents = [files contentsOfDirectoryAtPath:ownerURL.path error:NULL];
+        if (!ownerContents) {
+          ownerInstalled = YES;
+        } else {
+          for (NSString *file in ownerContents) {
+            if (![file.pathExtension isEqualToString:@"app"]) continue;
+            ownerInstalled = YES;
+            NSString *ownerAppPath = [ownerURL.path stringByAppendingPathComponent:file];
+            NSString *plugins = [ownerAppPath stringByAppendingPathComponent:@"PlugIns"];
+            for (NSString *ext in [files contentsOfDirectoryAtPath:plugins error:NULL]) {
+              if (![ext.pathExtension isEqualToString:@"appex"]) continue;
+              NSString *candidate = [plugins stringByAppendingPathComponent:ext];
+              NSDictionary *candidateInfo = bundleInfo(candidate, cache);
+              if ([candidateInfo[@"CFBundleIdentifier"] isEqual:ident]) { bundle = candidate; break; }
+            }
+            if (bundle.length) break;
           }
-          if (bundle.length) break;
         }
       }
     }
@@ -617,16 +627,22 @@ static enum AdhocSignResult signBinary(NSString* path, NSMutableDictionary<NSStr
     id installedExe = installedInfo[@"CFBundleExecutable"];
     if ([installedExe isKindOfClass:NSString.class] && [installedExe length])
       installedExePath = [bundle stringByAppendingPathComponent:installedExe];
+    if (idroid_installed_bundle_exe(bundle.length ? 1 : 0, installedExePath.length ? 1 : 0) ==
+        IDROID_INSTALLED_REFUSE)
+      return ADHOC_SIGN_ERROR;
   }
   struct AdhocSignInfo sign = {ident.UTF8String, kSideloadTeam, NULL, 0, NULL, 0, !allowResign,
                                 replace};
   uint8_t *xml = NULL, *der = NULL;
-  // One call: the installer's set, the keychain groups the installed copy carries, and the shared
-  // application group the replacement carries over.
-  if (main && !adhoc_update_entitlements(kSideloadTeam, ident.UTF8String,
-                                         installedExePath.length ? installedExePath.fileSystemRepresentation : NULL,
-                                         NULL, cloudkit, siri, &xml, &sign.ents_xml_len, &der,
-                                         &sign.ents_der_len))
+  // One call: the installer's set, the keychain groups the installed copy carries (or safe
+  // app-scoped original groups on a fresh install), and the shared application group the
+  // replacement carries over.
+  const char *payloadPath = (replace && !ownerInstalled) ? path.fileSystemRepresentation : NULL;
+  if (main && !adhoc_install_entitlements(
+                  kSideloadTeam, ident.UTF8String, scopeId.UTF8String,
+                  installedExePath.length ? installedExePath.fileSystemRepresentation : NULL,
+                  payloadPath, NULL, cloudkit, siri, &xml, &sign.ents_xml_len,
+                  &der, &sign.ents_der_len))
     return ADHOC_SIGN_ERROR;
   sign.ents_xml = xml;
   sign.ents_der = der;

@@ -2912,6 +2912,277 @@ static inline bool adhoc_update_entitlements(const char* team, const char* bundl
   return ok;
 }
 
+static inline bool adhoc_is_apple_team_id(const char* s) {
+  if (!s) return false;
+  for (int i = 0; i < 10; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+  }
+  return s[10] == '\0';
+}
+
+static inline bool adhoc_bundle_scoped_suffix(const char* suffix, const char* bundle_id) {
+  if (!suffix || !bundle_id || !bundle_id[0]) return false;
+  size_t len = strlen(bundle_id);
+  return strcmp(suffix, bundle_id) == 0 || (strncmp(suffix, bundle_id, len) == 0 && suffix[len] == '.');
+}
+
+static inline unsigned char adhoc_ascii_tolower(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static inline int adhoc_strncasecmp_ascii(const char* a, const char* b, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char ca = adhoc_ascii_tolower((unsigned char)a[i]);
+    unsigned char cb = adhoc_ascii_tolower((unsigned char)b[i]);
+    if (ca != cb) return (int)ca - (int)cb;
+    if (ca == 0) return 0;
+  }
+  return 0;
+}
+
+static inline int adhoc_strcasecmp_ascii(const char* a, const char* b) {
+  for (size_t i = 0;; ++i) {
+    unsigned char ca = adhoc_ascii_tolower((unsigned char)a[i]);
+    unsigned char cb = adhoc_ascii_tolower((unsigned char)b[i]);
+    if (ca != cb) return (int)ca - (int)cb;
+    if (ca == 0) return 0;
+  }
+}
+
+static inline bool adhoc_label_eq(const char* p, size_t len, const char* lit) {
+  return strlen(lit) == len && adhoc_strncasecmp_ascii(p, lit, len) == 0;
+}
+
+static inline bool adhoc_is_apple_keychain_suffix(const char* suffix) {
+  if (!suffix || !suffix[0]) return true;
+  if (adhoc_strcasecmp_ascii(suffix, "apple") == 0) return true;
+  if (adhoc_strncasecmp_ascii(suffix, "com.apple.", 10u) == 0) return true;
+  if (adhoc_strncasecmp_ascii(suffix, "group.com.apple.", 16u) == 0) return true;
+  return false;
+}
+
+static inline bool adhoc_needs_three_label_vendor_prefix(const char* l0, size_t l0_len,
+                                                         const char* l1, size_t l1_len) {
+  static const char* const kGeneric2nd[] = {
+      "co",  "com", "org", "net", "edu", "gov", "ac",  "ne",  "or",  "go",  "id",   "me",  "in",
+      "gr",  "ed",  "ad",  "lg",  "sch", "mil", "nom", "asn", "gen", "web", "info", "biz",
+  };
+  static const char* const kCountryTlds[] = {
+      "cn", "hk", "tw", "au", "br", "sg", "my", "tr", "mx", "ar", "ua", "ru", "vn", "sa", "ph",
+      "pk", "ng", "co", "pe", "ec", "eg", "il", "jp", "kr", "uk", "de", "fr", "it", "es", "nl",
+      "pl", "nz", "za", "in", "id", "th", "pt", "se", "no", "fi", "dk", "ch", "at", "be", "ie",
+      "cz", "gr", "ro", "hu", "cl", "ve", "uy", "py", "bo", "cr", "pa", "do", "gt", "hn", "sv",
+      "ni", "cu", "pr", "ca", "us",
+  };
+  static const struct {
+    const char* l0;
+    const char* l1;
+  } kSharedHosts[] = {
+      {"io", "github"},      {"io", "gitlab"},      {"io", "bitbucket"},  {"com", "github"},
+      {"com", "gitlab"},     {"com", "herokuapp"},  {"com", "appspot"},   {"com", "amazonaws"},
+      {"com", "firebaseapp"}, {"app", "web"},       {"app", "vercel"},    {"app", "netlify"},
+      {"dev", "pages"},
+  };
+  if (l0_len == 2u) {
+    for (size_t i = 0; i < sizeof kGeneric2nd / sizeof kGeneric2nd[0]; ++i) {
+      if (adhoc_label_eq(l1, l1_len, kGeneric2nd[i])) return true;
+    }
+  }
+  if (adhoc_label_eq(l0, l0_len, "co") && l1_len == 2u) return true;
+  if (adhoc_label_eq(l0, l0_len, "com") || adhoc_label_eq(l0, l0_len, "net") ||
+      adhoc_label_eq(l0, l0_len, "org") || adhoc_label_eq(l0, l0_len, "gov") ||
+      adhoc_label_eq(l0, l0_len, "edu") || adhoc_label_eq(l0, l0_len, "ac")) {
+    for (size_t i = 0; i < sizeof kCountryTlds / sizeof kCountryTlds[0]; ++i) {
+      if (adhoc_label_eq(l1, l1_len, kCountryTlds[i])) return true;
+    }
+  }
+  for (size_t i = 0; i < sizeof kSharedHosts / sizeof kSharedHosts[0]; ++i) {
+    if (adhoc_label_eq(l0, l0_len, kSharedHosts[i].l0) &&
+        adhoc_label_eq(l1, l1_len, kSharedHosts[i].l1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline size_t adhoc_vendor_prefix_len(const char* bundle_id) {
+  if (!bundle_id || !bundle_id[0]) return 0;
+  const char* lbl_start[4] = {0};
+  size_t lbl_len[4] = {0};
+  size_t lbl_end[4] = {0};
+  size_t n_lbl = 0;
+  size_t cur_start = 0;
+  for (size_t i = 0;; ++i) {
+    char c = bundle_id[i];
+    if (c == '*' || adhoc_xml_ws(c)) return 0;
+    if (c == '.' || c == '\0') {
+      size_t len = i - cur_start;
+      if (len == 0) return 0;
+      if (n_lbl < 4u) {
+        lbl_start[n_lbl] = bundle_id + cur_start;
+        lbl_len[n_lbl] = len;
+        lbl_end[n_lbl] = i;
+      }
+      ++n_lbl;
+      if (c == '\0') break;
+      cur_start = i + 1u;
+    }
+  }
+  if (n_lbl < 3u) return 0;
+  if (adhoc_label_eq(lbl_start[0], lbl_len[0], "com") &&
+      adhoc_label_eq(lbl_start[1], lbl_len[1], "apple")) {
+    return 0;
+  }
+  size_t need = adhoc_needs_three_label_vendor_prefix(lbl_start[0], lbl_len[0], lbl_start[1],
+                                                      lbl_len[1])
+                    ? 3u
+                    : 2u;
+  if (n_lbl <= need) return 0;
+  return lbl_end[need - 1u];
+}
+
+static inline bool adhoc_vendor_scoped_suffix(const char* suffix, const char* bundle_id) {
+  if (!suffix || !bundle_id) return false;
+  size_t plen = adhoc_vendor_prefix_len(bundle_id);
+  if (plen == 0) return false;
+  return strlen(suffix) > plen + 1u && adhoc_strncasecmp_ascii(suffix, bundle_id, plen) == 0 &&
+         suffix[plen] == '.' && suffix[plen + 1u] != '\0';
+}
+
+static inline bool adhoc_suffix_matches_scope(const char* suffix, const char* scope_bundle_id) {
+  return adhoc_bundle_scoped_suffix(suffix, scope_bundle_id) ||
+         adhoc_vendor_scoped_suffix(suffix, scope_bundle_id);
+}
+
+static inline bool adhoc_allowed_carried_keychain_group(const char* g, const char* orig_team,
+                                                        const char* scope_bundle_id) {
+  if (!g || !orig_team || !adhoc_is_apple_team_id(orig_team)) return false;
+  if (strlen(g) <= 11u || strncmp(g, orig_team, 10u) != 0 || g[10] != '.') return false;
+  if (strchr(g, '*') != NULL) return false;
+  const char* suffix = g + 11;
+  if (!suffix[0] || adhoc_is_apple_keychain_suffix(suffix)) return false;
+  if (adhoc_suffix_matches_scope(suffix, scope_bundle_id)) return true;
+  if (strncmp(suffix, "group.", 6u) == 0 && suffix[6] != '\0' &&
+      adhoc_suffix_matches_scope(suffix + 6, scope_bundle_id)) {
+    return true;
+  }
+  return false;
+}
+
+static inline bool adhoc_strlist_push_unique(char*** list, int* n, int* cap, const char* s) {
+  if (!list || !n || !cap || !s || !s[0]) return false;
+  for (int i = 0; i < *n; ++i) {
+    if (strcmp((*list)[i], s) == 0) return true;
+  }
+  if (*n >= *cap) {
+    int new_cap = *cap > 0 ? (*cap * 2) : 4;
+    char** grown = (char**)realloc(*list, (size_t)new_cap * sizeof *grown);
+    if (!grown) return false;
+    *list = grown;
+    *cap = new_cap;
+  }
+  char* copy = adhoc_strdup_len(s, strlen(s));
+  if (!copy) return false;
+  (*list)[(*n)++] = copy;
+  return true;
+}
+
+// The entitlements an install signs an app's or extension's main executable with.
+// For an update (installed_path != NULL), delegates strictly to adhoc_update_entitlements so an
+// incoming payload can never replace or widen the installed copy's keychain groups (failing closed
+// if the installed binary's entitlements cannot be read).
+// For a fresh install (installed_path == NULL), starts with "<team>.<bundle_id>" and best-effort
+// preserves app-scoped and vendor-org-scoped keychain-access-groups from the payload's declared
+// 10-character [A-Z0-9] Apple Team ID (excluding wildcards, apple/com.apple.*, multi-tenant
+// cross-org siblings, foreign vendors, and `team` itself). Note: checking the 10-character team
+// identifier validates the format and internal consistency of the payload's declared entitlements
+// and does not independently establish cryptographic publisher identity. Each allowed group is
+// emitted under both `<team>.<suffix>` (for SDKs resolving the current Team ID at runtime, e.g.
+// Google SSO / Microsoft MSAL) and `<orig_team>.<suffix>` (for apps baking $(AppIdentifierPrefix)
+// at build time, e.g. Bitwarden); an absent, zero-sized placeholder, or unparseable optional
+// payload signature simply falls back to `<team>.<bundle_id>` alone.
+static inline bool adhoc_install_entitlements(
+    const char* team, const char* bundle_id, const char* scope_bundle_id,
+    const char* installed_path, const char* payload_path, const char* group,
+    bool cloudkit, bool siri, uint8_t** xml, size_t* xml_len, uint8_t** der,
+    size_t* der_len) {
+  if (installed_path != NULL) {
+    return adhoc_update_entitlements(team, bundle_id, installed_path, group, cloudkit, siri, xml,
+                                     xml_len, der, der_len);
+  }
+  if (!team || !bundle_id || !team[0] || !bundle_id[0]) return false;
+  size_t def_len = strlen(team) + 1u + strlen(bundle_id) + 1u;
+  char* default_kc = (char*)malloc(def_len);
+  if (!default_kc) return false;
+  snprintf(default_kc, def_len, "%s.%s", team, bundle_id);
+
+  const size_t cap = 1u << 20;
+  char* buf = NULL;
+  char** list = NULL;
+  int n = 0;
+  int list_cap = 0;
+  bool ok = false;
+
+  if (!adhoc_strlist_push_unique(&list, &n, &list_cap, default_kc)) goto done;
+
+  if (payload_path != NULL) {
+    char orig_team[128] = {0};
+    char team_buf[1024] = {0};
+    int tc = adhoc_file_entitlement_strings(payload_path, "com.apple.developer.team-identifier",
+                                            team_buf, sizeof team_buf);
+    if (tc > 0) {
+      snprintf(orig_team, sizeof orig_team, "%s", team_buf);
+    } else {
+      team_buf[0] = 0;
+      tc = adhoc_file_entitlement_strings(payload_path, "application-identifier", team_buf,
+                                          sizeof team_buf);
+      if (tc > 0) {
+        const char* dot = strchr(team_buf, '.');
+        if (dot && (size_t)(dot - team_buf) < sizeof orig_team) {
+          memcpy(orig_team, team_buf, (size_t)(dot - team_buf));
+          orig_team[dot - team_buf] = '\0';
+        }
+      }
+    }
+    if (adhoc_is_apple_team_id(orig_team) && strcmp(orig_team, team) != 0) {
+      buf = (char*)malloc(cap);
+      if (!buf) goto done;
+      buf[0] = 0;
+      int count = adhoc_file_entitlement_strings(payload_path, "keychain-access-groups", buf, cap);
+      if (count == 0)
+        count = adhoc_file_entitlement_strings(payload_path, "application-identifier", buf, cap);
+      if (count > 0) {
+        const char* scope = (scope_bundle_id && scope_bundle_id[0]) ? scope_bundle_id : bundle_id;
+        size_t team_len = strlen(team);
+        for (const char* g = buf; count > 0 && *g; g += strlen(g) + 1) {
+          --count;
+          if (!adhoc_allowed_carried_keychain_group(g, orig_team, scope)) continue;
+          const char* suffix = g + 11;
+          size_t rlen = team_len + 1u + strlen(suffix) + 1u;
+          char* reprefixed = (char*)malloc(rlen);
+          if (!reprefixed) goto done;
+          snprintf(reprefixed, rlen, "%s.%s", team, suffix);
+          bool pushed_reprefixed = adhoc_strlist_push_unique(&list, &n, &list_cap, reprefixed);
+          free(reprefixed);
+          if (!pushed_reprefixed) goto done;
+          if (!adhoc_strlist_push_unique(&list, &n, &list_cap, g)) goto done;
+        }
+      }
+    }
+  }
+
+  ok = adhoc_app_entitlements_full(team, bundle_id, group, (const char* const*)list, n, cloudkit,
+                                   siri, xml, xml_len, der, der_len);
+
+done:
+  for (int i = 0; i < n; ++i) free(list[i]);
+  free(list);
+  free(buf);
+  free(default_kc);
+  return ok;
+}
+
 // Ad-hoc signs `path` with only an identifier: no team ID, no entitlements.
 static inline enum AdhocSignResult adhoc_sign_file(const char* path, const char* identifier) {
   struct AdhocSignInfo info = {identifier, NULL, NULL, 0, NULL, 0, false};

@@ -69,6 +69,46 @@ static bool build_macho_cpu(const char* path, uint32_t cputype) {
 
 static bool build_macho(const char* path) { return build_macho_cpu(path, 0x0100000Cu); }
 
+// An arm64 MH_EXECUTE with a zero-sized LC_CODE_SIGNATURE placeholder, as linkers leave for
+// later signing: adhoc_sign_file_info() reuses the command in place.
+static bool build_macho_empty_cs(const char* path) {
+  const uint64_t kPage = 0x4000;
+  std::vector<uint8_t> f(kPage, 0);
+  uint8_t* h = f.data();
+  put_le32(h + 0, 0xFEEDFACFu);   // MH_MAGIC_64
+  put_le32(h + 4, 0x0100000Cu);   // CPU_TYPE_ARM64
+  put_le32(h + 8, 0);             // cpusubtype
+  put_le32(h + 12, 2);            // MH_EXECUTE
+  put_le32(h + 16, 3);            // ncmds
+  put_le32(h + 20, 2 * 72 + 16);  // sizeofcmds
+  put_le32(h + 24, 0x00200000u);  // MH_PIE
+  uint8_t* c = h + 32;
+  auto seg = [&](const char* name, uint64_t vmaddr, uint64_t vmsize, uint64_t fileoff,
+                 uint64_t filesize, uint32_t prot) {
+    put_le32(c + 0, 0x19);  // LC_SEGMENT_64
+    put_le32(c + 4, 72);
+    memcpy(c + 8, name, strlen(name));
+    put_le64(c + 24, vmaddr);
+    put_le64(c + 32, vmsize);
+    put_le64(c + 40, fileoff);
+    put_le64(c + 48, filesize);
+    put_le32(c + 56, prot);
+    put_le32(c + 60, prot);
+    c += 72;
+  };
+  seg("__TEXT", 0x100000000ull, kPage, 0, kPage, 5);
+  seg("__LINKEDIT", 0x100000000ull + kPage, 0, kPage, 0, 1);
+  put_le32(c + 0, 0x1D);  // LC_CODE_SIGNATURE
+  put_le32(c + 4, 16);
+  put_le32(c + 8, (uint32_t)kPage);
+  put_le32(c + 12, 0);
+  FILE* out = fopen(path, "wb");
+  if (!out) return false;
+  bool ok = fwrite(f.data(), 1, f.size(), out) == f.size();
+  fclose(out);
+  return ok;
+}
+
 // What an app ships in its own signature: its identifier, and a private entitlement.
 static const char* kAppEnts =
     "<plist version=\"1.0\"><dict>"
@@ -509,6 +549,419 @@ int main() {
       check(adhoc_file_entitlement_strings(path, "keychain-access-groups", whole, sizeof whole) ==
                 40,
             "the same list is read whole when the buffer holds it");
+    }
+  }
+  {
+    // Fresh install of an IPA signed with a 10-char Apple Team ID (e.g. Bitwarden): keeps safe,
+    // app-scoped original keychain access groups while stripping private entitlements, wildcards,
+    // foreign bundles, apple/com.apple.*, and spoofed IDROIDAPPS groups.
+    const char* bw_ents =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>LTZ2PFU5D6.com.8bit.bitwarden</string>"
+        "<key>com.apple.developer.team-identifier</key><string>LTZ2PFU5D6</string>"
+        "<key>keychain-access-groups</key><array>"
+        "<string>LTZ2PFU5D6.com.8bit.bitwarden</string>"
+        "<string>LTZ2PFU5D6.com.8bit.bitwarden.bitwarden-shared</string>"
+        "<string>LTZ2PFU5D6.*</string>"
+        "<string>LTZ2PFU5D6.com.other.app</string>"
+        "<string>apple</string>"
+        "<string>com.apple.token</string>"
+        "<string>IDROIDAPPS.com.victim.app</string>"
+        "</array>"
+        "<key>com.apple.private.security.no-sandbox</key><true/>"
+        "</dict></plist>";
+    if (sign_payload(payload, "LTZ2PFU5D6", bw_ents)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.8bit.bitwarden",
+                                                    "com.8bit.bitwarden", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      AdhocSignInfo installer = {"com.8bit.bitwarden", "IDROIDAPPS", xml, xml_len, der, der_len,
+                                 false, true};
+      enum AdhocSignResult r = built ? adhoc_sign_file_info(payload, &installer) : ADHOC_SIGN_ERROR;
+      free(xml);
+      free(der);
+      const std::string out = signed_entitlements(payload);
+      char kc[2048] = {0};
+      const int n = adhoc_file_entitlement_strings(payload, "keychain-access-groups", kc, sizeof kc);
+      std::vector<std::string> got;
+      for (const char* p = kc; n > 0 && (int)got.size() < n && *p; p += strlen(p) + 1)
+        got.emplace_back(p);
+      check(r == ADHOC_SIGN_SIGNED && !contains(out, "no-sandbox") &&
+                got.size() == 4 &&
+                got[0] == "IDROIDAPPS.com.8bit.bitwarden" &&
+                got[1] == "LTZ2PFU5D6.com.8bit.bitwarden" &&
+                got[2] == "IDROIDAPPS.com.8bit.bitwarden.bitwarden-shared" &&
+                got[3] == "LTZ2PFU5D6.com.8bit.bitwarden.bitwarden-shared",
+            "fresh install keeps only safe app-scoped original keychain groups under both teams");
+    }
+    // Fresh install of an extension keeps host-app and extension-scoped groups only.
+    const char* ext_ents =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>LTZ2PFU5D6.com.8bit.bitwarden.autofill</string>"
+        "<key>com.apple.developer.team-identifier</key><string>LTZ2PFU5D6</string>"
+        "<key>keychain-access-groups</key><array>"
+        "<string>LTZ2PFU5D6.com.8bit.bitwarden</string>"
+        "<string>LTZ2PFU5D6.com.8bit.bitwarden.autofill</string>"
+        "<string>LTZ2PFU5D6.com.other.app</string>"
+        "</array></dict></plist>";
+    if (sign_payload(payload, "LTZ2PFU5D6", ext_ents)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.8bit.bitwarden.autofill",
+                                                    "com.8bit.bitwarden", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[2048] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      std::vector<std::string> got;
+      for (const char* p = kc; n > 0 && (int)got.size() < n && *p; p += strlen(p) + 1)
+        got.emplace_back(p);
+      check(built && got.size() == 4 &&
+                got[0] == "IDROIDAPPS.com.8bit.bitwarden.autofill" &&
+                got[1] == "IDROIDAPPS.com.8bit.bitwarden" &&
+                got[2] == "LTZ2PFU5D6.com.8bit.bitwarden" &&
+                got[3] == "LTZ2PFU5D6.com.8bit.bitwarden.autofill",
+            "fresh extension install keeps host-app and extension keychain groups under both teams");
+      free(xml);
+      free(der);
+    }
+    // Fresh install of a YouTube-style multi-app vendor-SSO IPA: keeps app and vendor-scoped
+    // groups under both IDROIDAPPS.<suffix> and <orig_team>.<suffix> in XML and DER, while
+    // dropping bare vendor prefixes, foreign vendors, wildcards, apple/com.apple.*, and spoofed
+    // IDROIDAPPS groups.
+    const char* yt_ents =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>EQHXZ8M8AV.com.google.ios.youtube</string>"
+        "<key>com.apple.developer.team-identifier</key><string>EQHXZ8M8AV</string>"
+        "<key>keychain-access-groups</key><array>"
+        "<string>EQHXZ8M8AV.com.google.ios.youtube</string>"
+        "<string>EQHXZ8M8AV.com.google.common.SSO</string>"
+        "<string>EQHXZ8M8AV.com.google.common.folsom</string>"
+        "<string>EQHXZ8M8AV.*</string>"
+        "<string>EQHXZ8M8AV.com.google</string>"
+        "<string>EQHXZ8M8AV.com.other.SSO</string>"
+        "<string>apple</string>"
+        "<string>com.apple.token</string>"
+        "<string>IDROIDAPPS.com.victim.app</string>"
+        "</array>"
+        "<key>com.apple.private.security.no-sandbox</key><true/>"
+        "</dict></plist>";
+    if (sign_payload(payload, "EQHXZ8M8AV", yt_ents)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.google.ios.youtube",
+                                                    "com.google.ios.youtube", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      AdhocSignInfo installer = {"com.google.ios.youtube", "IDROIDAPPS", xml, xml_len, der, der_len,
+                                 false, true};
+      enum AdhocSignResult r = built ? adhoc_sign_file_info(payload, &installer) : ADHOC_SIGN_ERROR;
+      free(xml);
+      free(der);
+      const std::string out_xml = signed_entitlements(payload);
+      const std::string out_der = signed_der_entitlements(payload);
+      char kc[4096] = {0};
+      const int n = adhoc_file_entitlement_strings(payload, "keychain-access-groups", kc, sizeof kc);
+      std::vector<std::string> got;
+      for (const char* p = kc; n > 0 && (int)got.size() < n && *p; p += strlen(p) + 1)
+        got.emplace_back(p);
+      check(r == ADHOC_SIGN_SIGNED && !contains(out_xml, "no-sandbox") && got.size() == 6 &&
+                got[0] == "IDROIDAPPS.com.google.ios.youtube" &&
+                got[1] == "EQHXZ8M8AV.com.google.ios.youtube" &&
+                got[2] == "IDROIDAPPS.com.google.common.SSO" &&
+                got[3] == "EQHXZ8M8AV.com.google.common.SSO" &&
+                got[4] == "IDROIDAPPS.com.google.common.folsom" &&
+                got[5] == "EQHXZ8M8AV.com.google.common.folsom" &&
+                contains(out_der, "IDROIDAPPS.com.google.common.SSO") &&
+                contains(out_der, "EQHXZ8M8AV.com.google.common.SSO") &&
+                contains(out_der, "IDROIDAPPS.com.google.common.folsom") &&
+                contains(out_der, "EQHXZ8M8AV.com.google.common.folsom"),
+            "fresh YouTube install keeps vendor-shared SSO/folsom groups under both teams");
+    }
+    // YouTube extension fresh install keeps vendor-shared SSO/folsom groups via scope_bundle_id.
+    const char* yt_ext_ents =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key>"
+        "<string>EQHXZ8M8AV.com.google.ios.youtube.NotificationServiceExtension</string>"
+        "<key>com.apple.developer.team-identifier</key><string>EQHXZ8M8AV</string>"
+        "<key>keychain-access-groups</key><array>"
+        "<string>EQHXZ8M8AV.com.google.common.SSO</string>"
+        "<string>EQHXZ8M8AV.com.google.common.folsom</string>"
+        "</array></dict></plist>";
+    if (sign_payload(payload, "EQHXZ8M8AV", yt_ext_ents)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements(
+          "IDROIDAPPS", "com.google.ios.youtube.NotificationServiceExtension",
+          "com.google.ios.youtube", NULL, payload, NULL, false, false, &xml, &xml_len, &der,
+          &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[4096] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      std::vector<std::string> got;
+      for (const char* p = kc; n > 0 && (int)got.size() < n && *p; p += strlen(p) + 1)
+        got.emplace_back(p);
+      check(built && got.size() == 5 &&
+                got[0] == "IDROIDAPPS.com.google.ios.youtube.NotificationServiceExtension" &&
+                got[1] == "IDROIDAPPS.com.google.common.SSO" &&
+                got[2] == "EQHXZ8M8AV.com.google.common.SSO" &&
+                got[3] == "IDROIDAPPS.com.google.common.folsom" &&
+                got[4] == "EQHXZ8M8AV.com.google.common.folsom",
+            "YouTube extension install keeps vendor-shared SSO/folsom groups under both teams");
+      free(xml);
+      free(der);
+    }
+    // group.-prefixed vendor keychain groups are preserved safely while rejecting foreign/Apple.
+    check(adhoc_allowed_carried_keychain_group("ABCD123456.group.com.example.shared", "ABCD123456",
+                                               "com.example.reader") &&
+              !adhoc_allowed_carried_keychain_group("ABCD123456.group.com.other.shared",
+                                                    "ABCD123456", "com.example.reader") &&
+              !adhoc_allowed_carried_keychain_group("ABCD123456.group.com.apple.secret",
+                                                    "ABCD123456", "com.example.reader"),
+          "group.-prefixed vendor keychain groups allow own vendor and block foreign/apple");
+    const char* grp_ents =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>ABCD123456.com.example.reader</string>"
+        "<key>com.apple.developer.team-identifier</key><string>ABCD123456</string>"
+        "<key>keychain-access-groups</key><array>"
+        "<string>ABCD123456.group.com.example.shared</string>"
+        "<string>ABCD123456.group.com.other.shared</string>"
+        "<string>ABCD123456.group.com.apple.secret</string>"
+        "</array></dict></plist>";
+    if (sign_payload(payload, "ABCD123456", grp_ents)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.example.reader",
+                                                    "com.example.reader", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[2048] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      std::vector<std::string> got;
+      for (const char* p = kc; n > 0 && (int)got.size() < n && *p; p += strlen(p) + 1)
+        got.emplace_back(p);
+      check(built && got.size() == 3 &&
+                got[0] == "IDROIDAPPS.com.example.reader" &&
+                got[1] == "IDROIDAPPS.group.com.example.shared" &&
+                got[2] == "ABCD123456.group.com.example.shared",
+            "install keeps group.-prefixed own vendor keychain groups under both teams");
+      free(xml);
+      free(der);
+    }
+    // Multi-tenant & ccTLD isolation: shared hosting / ccTLDs enforce 3-label org prefixes while
+    // genuine 2-label ccTLD and brand prefixes still work.
+    check(adhoc_allowed_carried_keychain_group("EVIL123456.io.github.evil.shared", "EVIL123456",
+                                               "io.github.evil.app") &&
+              !adhoc_allowed_carried_keychain_group("EVIL123456.io.github.victim.shared",
+                                                    "EVIL123456", "io.github.evil.app") &&
+              !adhoc_allowed_carried_keychain_group("EVIL123456.io.github.victim",
+                                                    "EVIL123456", "io.github.short") &&
+              adhoc_allowed_carried_keychain_group("EVIL123456.com.cn.evil.shared", "EVIL123456",
+                                                   "com.cn.evil.app") &&
+              !adhoc_allowed_carried_keychain_group("EVIL123456.com.cn.victim.shared",
+                                                    "EVIL123456", "com.cn.evil.app") &&
+              adhoc_allowed_carried_keychain_group("EVIL123456.co.uk.evil.shared", "EVIL123456",
+                                                   "co.uk.evil.app") &&
+              !adhoc_allowed_carried_keychain_group("EVIL123456.co.uk.victim.shared",
+                                                    "EVIL123456", "co.uk.evil.app") &&
+              adhoc_allowed_carried_keychain_group("EVIL123456.uk.co.evil.shared", "EVIL123456",
+                                                   "uk.co.evil.app") &&
+              !adhoc_allowed_carried_keychain_group("EVIL123456.uk.co.victim.shared",
+                                                    "EVIL123456", "uk.co.evil.app") &&
+              adhoc_allowed_carried_keychain_group("EVIL123456.jp.co.evil.shared", "EVIL123456",
+                                                   "jp.co.evil.app") &&
+              !adhoc_allowed_carried_keychain_group("EVIL123456.jp.co.victim.shared",
+                                                    "EVIL123456", "jp.co.evil.app") &&
+              adhoc_allowed_carried_keychain_group("NAVR123456.jp.naver.shared", "NAVR123456",
+                                                   "jp.naver.line") &&
+              !adhoc_allowed_carried_keychain_group("NAVR123456.jp.other.shared", "NAVR123456",
+                                                    "jp.naver.line") &&
+              adhoc_allowed_carried_keychain_group("TENC123456.com.qq.shared", "TENC123456",
+                                                   "com.qq.mqq") &&
+              !adhoc_allowed_carried_keychain_group("TENC123456.com.other.shared", "TENC123456",
+                                                    "com.qq.mqq") &&
+              !adhoc_allowed_carried_keychain_group("EVIL123456.com.apple.keychain", "EVIL123456",
+                                                    "com.apple.fake"),
+          "multi-tenant hosting and ccTLD vendor isolation blocks sibling orgs and apple");
+    // Fresh install of an unsigned Mach-O succeeds with the default IDROIDAPPS group.
+    remove(payload);
+    if (build_macho(payload)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.example.app",
+                                                    "com.example.app", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[512] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      check(built && n == 1 && !strcmp(kc, "IDROIDAPPS.com.example.app"),
+            "fresh unsigned install uses default IDROIDAPPS keychain group");
+      free(xml);
+      free(der);
+    }
+    // Fresh install of a Mach-O with a zero-sized LC_CODE_SIGNATURE placeholder still succeeds
+    // with the default IDROIDAPPS group and can be signed in place.
+    remove(payload);
+    if (build_macho_empty_cs(payload)) {
+      char kc_read[256] = {0};
+      check(adhoc_file_entitlement_strings(payload, "keychain-access-groups", kc_read,
+                                           sizeof kc_read) == -1,
+            "zero-sized LC_CODE_SIGNATURE placeholder reports -1 from entitlement reader");
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.example.app",
+                                                    "com.example.app", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      if (built) adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[512] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      AdhocSignInfo installer = {"com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len,
+                                 false, true};
+      enum AdhocSignResult r = built ? adhoc_sign_file_info(payload, &installer) : ADHOC_SIGN_ERROR;
+      free(xml);
+      free(der);
+      check(built && n == 1 && !strcmp(kc, "IDROIDAPPS.com.example.app") &&
+                r == ADHOC_SIGN_SIGNED,
+            "fresh install with empty LC_CODE_SIGNATURE slot uses default group and signs cleanly");
+    }
+    // Fresh install whose optional incoming signature uses an unsupported XML plist type (<data>)
+    // still falls back to the default IDROIDAPPS group and succeeds when replace_entitlements=true.
+    const char* data_ents =
+        "<plist version=\"1.0\"><dict>"
+        "<key>com.example.blob</key><data>AAAA</data>"
+        "</dict></plist>";
+    if (sign_payload(payload, "LTZ2PFU5D6", data_ents)) {
+      char kc_read[256] = {0};
+      check(adhoc_file_entitlement_strings(payload, "keychain-access-groups", kc_read,
+                                           sizeof kc_read) == -1,
+            "unsupported <data> XML entitlement reports -1 from entitlement reader");
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.example.app",
+                                                    "com.example.app", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      if (built) adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[512] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      AdhocSignInfo installer = {"com.example.app", "IDROIDAPPS", xml, xml_len, der, der_len,
+                                 false, true};
+      enum AdhocSignResult r = built ? adhoc_sign_file_info(payload, &installer) : ADHOC_SIGN_ERROR;
+      free(xml);
+      free(der);
+      check(built && n == 1 && !strcmp(kc, "IDROIDAPPS.com.example.app") &&
+                r == ADHOC_SIGN_SIGNED,
+            "fresh install with unsupported <data> entitlement uses default group and signs cleanly");
+    }
+    // Update (installed_path != NULL) ignores incoming payload's original & vendor keychain groups.
+    const char* upd_payload =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>LTZ2PFU5D6.com.example.app</string>"
+        "<key>com.apple.developer.team-identifier</key><string>LTZ2PFU5D6</string>"
+        "<key>keychain-access-groups</key><array>"
+        "<string>LTZ2PFU5D6.com.example.app</string>"
+        "<string>LTZ2PFU5D6.com.example.common.SSO</string>"
+        "</array></dict></plist>";
+    enum AdhocSignResult r_inst = ADHOC_SIGN_ERROR;
+    install(path, /*replace=*/false, kInstallerEnts, strlen(kInstallerEnts), &r_inst, kInstalledEnts);
+    if (sign_payload(payload, "LTZ2PFU5D6", upd_payload)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.example.app",
+                                                    "com.example.app", path, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[512] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      check(built && n == 1 && !strcmp(kc, "EVILTEAM.com.example.app"),
+            "update ignores incoming payload keychain groups (including vendor-shared) and keeps installed copy's");
+      free(xml);
+      free(der);
+    }
+    // Rogue extension claiming another app's CFBundleIdentifier cannot carry that app's group
+    // or vendor-scoped group when scoped to its actual containing app.
+    const char* rogue_ext =
+        "<plist version=\"1.0\"><dict>"
+        "<key>application-identifier</key><string>LTZ2PFU5D6.com.8bit.bitwarden</string>"
+        "<key>com.apple.developer.team-identifier</key><string>LTZ2PFU5D6</string>"
+        "<key>keychain-access-groups</key><array>"
+        "<string>LTZ2PFU5D6.com.8bit.bitwarden</string>"
+        "<string>LTZ2PFU5D6.com.8bit.shared</string>"
+        "</array></dict></plist>";
+    if (sign_payload(payload, "LTZ2PFU5D6", rogue_ext)) {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.8bit.bitwarden",
+                                                    "com.evil.app", NULL, payload, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[512] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      check(built && n == 1 && !strcmp(kc, "IDROIDAPPS.com.8bit.bitwarden"),
+            "rogue extension cannot carry app or vendor keychain groups outside containing app scope");
+      free(xml);
+      free(der);
+    }
+    // Fresh install with payload_path == NULL (e.g. non-replaced or new ext in existing app).
+    {
+      uint8_t* xml = NULL;
+      uint8_t* der = NULL;
+      size_t xml_len = 0, der_len = 0;
+      const bool built = adhoc_install_entitlements("IDROIDAPPS", "com.example.newext",
+                                                    "com.example.app", NULL, NULL, NULL,
+                                                    false, false, &xml, &xml_len, &der, &der_len);
+      struct AdhocPlistVal* dict = NULL;
+      adhoc_plist_parse_xml(xml, xml_len, &dict);
+      char kc[512] = {0};
+      const int n = dict ? adhoc_plist_value_strings(
+                               adhoc_plist_dict_find(dict, "keychain-access-groups"), kc, sizeof kc)
+                         : 0;
+      adhoc_plist_free(dict);
+      check(built && n == 1 && !strcmp(kc, "IDROIDAPPS.com.example.newext"),
+            "fresh install with NULL payload_path uses default IDROIDAPPS keychain group");
+      free(xml);
+      free(der);
     }
   }
   remove(path);
